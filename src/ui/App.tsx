@@ -289,6 +289,22 @@ export function AppView() {
   const [autoPacingMode, setAutoPacingMode] = useState<'focus' | 'round'>('focus');
   const [autoRandomIntensity, setAutoRandomIntensity] = useState<'off' | 'low' | 'medium' | 'high'>('low');
   const [autoWriterModel, setAutoWriterModel] = useState<'inherit' | 'flash_lite' | 'flash' | 'pro'>('inherit');
+  const autoDefaultsHydratedRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    if (!data?.config || autoDefaultsHydratedRef.current) return;
+    autoDefaultsHydratedRef.current = true;
+    const defs = data.config.autoDirectorDefaults;
+    if (defs) {
+      if (defs.turnMode) setAutoTurnMode(defs.turnMode);
+      if (typeof defs.maxTurns === 'number' && defs.maxTurns >= 1) setAutoTurnCount(defs.maxTurns);
+      if (defs.pacingMode) setAutoPacingMode(defs.pacingMode);
+      if (defs.randomIntensity) setAutoRandomIntensity(defs.randomIntensity);
+    }
+    if (data.config.autoDirectorModel) {
+      setAutoWriterModel(data.config.autoDirectorModel);
+    }
+  }, [data?.config]);
 
   useEffect(() => {
     const app = new App({ name: 'TavernInAGY', version: '0.7.0' }, {});

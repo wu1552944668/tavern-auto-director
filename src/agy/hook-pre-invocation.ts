@@ -348,10 +348,11 @@ export function handlePreInvocation(
     // so the main Director can invoke story_prepare_auto_run / story_stage_auto_turn / story_stop_auto_run directly.
     const isAutoDirectorControl =
       !hasFreshStagedInput &&
-      /^(\[Auto-Director\]|\/auto\b|开始自动推进|自动推进|自动导演|自动跑|停止自动|回滚本段)/i.test(
+      /^(\[Auto-Director\]|\/auto\b|(?:帮我|请|先|继续)?(?:开始)?(?:自动推进|自动导演|自动跑)|停止自动|回滚本段)/i.test(
         lastUserInput.trim(),
       );
     if (isAutoDirectorControl) {
+      session.lastUserInputHash = inputHash;
       session.lastDispatchedUserStep = currentUserStepStamp ?? undefined;
       storage.saveSession(session);
       const writerType = config.directorSubagentType === 'self' ? 'self' : 'story-writer';

@@ -1499,14 +1499,33 @@ server.registerTool(
     inputSchema: {
       projectId: z.string().min(1),
       proposalId: z.string().min(1),
+      force: z.boolean().optional(),
     },
   },
-  async ({ projectId, proposalId }) => {
+  async ({ projectId, proposalId, force }) => {
     const proposal = forgeStore.getProposal(projectId, proposalId);
     if (!proposal) {
       return {
         content: [{ type: 'text', text: `未找到提案：${proposalId}` }],
         structuredContent: { ok: false, error: 'PROPOSAL_NOT_FOUND' },
+      };
+    }
+    if (proposal.status === 'applied' && !force) {
+      return {
+        content: [{ type: 'text', text: `提案 ${proposalId} 已于 ${proposal.appliedAt ?? '此前'} 应用过，无需重复写入（如需强制覆盖请传 force=true）。` }],
+        structuredContent: { ok: false, error: 'ALREADY_APPLIED', appliedAt: proposal.appliedAt ?? null },
+      };
+    }
+    const blockingErrors = (proposal.lintWarnings ?? []).filter((w) => w.severity === 'error');
+    if (blockingErrors.length > 0 && !force) {
+      return {
+        content: [
+          {
+            type: 'text',
+            text: `⛔ 提案 ${proposalId} 存在 ${blockingErrors.length} 条阻断级体检错误，已中止写入：\n${blockingErrors.map((e) => `- ${e.message}`).join('\n')}\n请修正后重新 stage，或显式传 force=true 强制写入。`,
+          },
+        ],
+        structuredContent: { ok: false, error: 'LINT_ERRORS_BLOCKED', blockingErrors },
       };
     }
 
