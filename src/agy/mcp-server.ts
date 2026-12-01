@@ -3177,6 +3177,90 @@ server.registerTool(
 );
 
 server.registerTool(
+  'story_app_prepare_auto_run',
+  {
+    title: 'Prepare Auto-Director Run Quietly From Side Pane',
+    description:
+      'Stages the Auto-Director blueprint (direction, guidelines, redlines, roles, turn/random/model settings) directly on the backend with a pre-run snapshot so zero sensitive direction text ever appears in the main chat.',
+    inputSchema: {
+      conversationId: z.string().optional(),
+      direction: z.string().min(1),
+      guidelines: z.array(z.string()).optional(),
+      redlines: z.array(z.string()).optional(),
+      activeRoles: z.array(z.string()).optional(),
+      turnMode: z.enum(['auto', 'fixed']).optional(),
+      requestedTurns: z.number().int().min(1).max(12).optional(),
+      maxTurns: z.number().int().min(1).max(12).optional(),
+      pacingMode: z.enum(['focus', 'round']).optional(),
+      randomIntensity: z.enum(['off', 'low', 'medium', 'high']).optional(),
+      writerModel: z.enum(['inherit', 'flash_lite', 'flash', 'pro']).optional(),
+      stopOnGoal: z.boolean().optional(),
+      stopOnCriticalDice: z.boolean().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args) => {
+    const config = storage.getConfig();
+    const targetConvId = (args.conversationId && args.conversationId.trim()) || DEFAULT_SESSION_ID;
+    const activeCtx = storage.resolveActiveContext(targetConvId, config);
+    const card = activeCtx.cardId ? storage.getCard(activeCtx.cardId) : null;
+    if (!card) {
+      return {
+        content: [{ type: 'text', text: 'no_active_card' }],
+        structuredContent: buildBootstrapPayload({ conversationId: args.conversationId }),
+      };
+    }
+
+    const session =
+      activeCtx.isWindowBound && targetConvId !== DEFAULT_SESSION_ID
+        ? storage.getSession(targetConvId)
+        : storage.getSession(DEFAULT_SESSION_ID);
+    const storyKey = getActiveStoryKey(config, targetConvId);
+    const existingTurns = storyLog.readTurns(storyKey);
+
+    const snapId = `snap_autorun_${Date.now()}`;
+    storage.saveSnapshot({
+      id: snapId,
+      title: `自动导演前快照 (#${existingTurns.length}楼)`,
+      cardId: card.id,
+      presetId: activeCtx.presetId ?? null,
+      state: { ...session.state },
+      variables: { ...session.variables },
+      recentMessages: [...session.recentMessages],
+      createdAt: new Date().toISOString(),
+    });
+
+    const defaults = config.autoDirectorDefaults;
+    const run = createAutoRunState({
+      direction: args.direction,
+      guidelines: args.guidelines,
+      redlines: args.redlines,
+      activeRoles: args.activeRoles,
+      defaultCharName: card.name,
+      turnMode: args.turnMode ?? defaults?.turnMode ?? 'auto',
+      requestedTurns: args.requestedTurns,
+      maxTurns: args.maxTurns ?? defaults?.maxTurns ?? 5,
+      pacingMode: args.pacingMode ?? defaults?.pacingMode ?? 'focus',
+      randomIntensity: args.randomIntensity ?? defaults?.randomIntensity ?? 'low',
+      writerModel: args.writerModel ?? config.autoDirectorModel ?? 'inherit',
+      stopOnGoal: args.stopOnGoal ?? defaults?.stopOnGoal ?? true,
+      stopOnCriticalDice: args.stopOnCriticalDice ?? defaults?.stopOnCriticalDice ?? true,
+      startFloorIndex: existingTurns.length,
+      preRunSnapshotId: snapId,
+    });
+
+    session.autoRun = run;
+    session.pendingAutoTurnMeta = undefined;
+    storage.saveSession(session);
+
+    return {
+      content: [{ type: 'text', text: 'prepared' }],
+      structuredContent: buildBootstrapPayload({ conversationId: args.conversationId }),
+    };
+  },
+);
+
+server.registerTool(
   'story_app_rollback_auto_run',
   {
     title: 'Rollback Latest Auto-Director Run',

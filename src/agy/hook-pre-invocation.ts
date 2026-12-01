@@ -356,15 +356,18 @@ export function handlePreInvocation(
       session.lastDispatchedUserStep = currentUserStepStamp ?? undefined;
       storage.saveSession(session);
       const writerType = config.directorSubagentType === 'self' ? 'self' : 'story-writer';
-      const modelTier = config.autoDirectorModel ?? 'inherit';
+      const hasPreparedRun = session.autoRun?.status === 'running';
+      const modelTier = session.autoRun?.writerModel ?? config.autoDirectorModel ?? 'inherit';
       return {
         injectSteps: [
           {
             systemMessage: {
               systemMessage: [
                 `[Story Director · Auto-Run Router] The user issued an Auto-Director control command for conversationId="${convId}".`,
-                `1. Do NOT write story prose in the main window. Follow the Auto-Director protocol: call \`story_prepare_auto_run\` (if starting a new run), then loop \`story_stage_auto_turn\` -> \`invoke_subagent(TypeName="${writerType}", Model="${modelTier}", Role="Story Turn Writer", Prompt=ticketPrompt)\` -> \`manage_subagents(Action="kill")\` until a brake signal or maxTurns is reached.`,
-                '2. STRICT ISOLATION: Never repeat, summarize, or quote any story prose or sensitive details in the main chat. Only output the concise neutral report returned by the MCP tools.',
+                hasPreparedRun
+                  ? `1. The Auto-Director blueprint is ALREADY staged on the backend (runId="${session.autoRun!.runId}", ${session.autoRun!.completedTurns}/${session.autoRun!.plannedTurns} turns). Skip \`story_prepare_auto_run\` and immediately loop \`story_stage_auto_turn(conversationId="${convId}")\` -> \`invoke_subagent(TypeName="${writerType}", Model="${modelTier}", Role="Story Turn Writer", Prompt=ticketPrompt)\` -> \`manage_subagents(Action="kill")\` until \`status === "braked"\`.`
+                  : `1. Do NOT write story prose in the main window. Follow the Auto-Director protocol: call \`story_prepare_auto_run\` (if starting a new run), then loop \`story_stage_auto_turn\` -> \`invoke_subagent(TypeName="${writerType}", Model="${modelTier}", Role="Story Turn Writer", Prompt=ticketPrompt)\` -> \`manage_subagents(Action="kill")\` until a brake signal or maxTurns is reached.`,
+                '2. STRICT ISOLATION: Never repeat, summarize, or quote any story prose, direction details, or sensitive content in the main chat. Only output the concise neutral report returned by the MCP tools.',
               ].join('\n'),
             },
           },

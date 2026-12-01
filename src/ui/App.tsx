@@ -1720,6 +1720,11 @@ export function AppView() {
                       onClick={async () => {
                         const app = appRef.current;
                         if (!app || !autoDirection.trim()) return;
+                        const splitList = (raw: string) =>
+                          raw
+                            .split(/[,，\n；;]+/)
+                            .map((s) => s.trim())
+                            .filter(Boolean);
                         await callTool('story_app_update_config', {
                           autoDirectorModel: autoWriterModel,
                           autoDirectorDefaults: {
@@ -1731,19 +1736,27 @@ export function AppView() {
                             stopOnCriticalDice: true,
                           },
                         });
-                        const lines = [
-                          `[Auto-Director] 开始自动推进`,
-                          `- 方向：${autoDirection.trim()}`,
-                          autoGuidelines.trim() ? `- 注意事项：${autoGuidelines.trim()}` : '',
-                          autoRedlines.trim() ? `- 红线：${autoRedlines.trim()}` : '',
-                          autoRoles.trim() ? `- 角色：${autoRoles.trim()}` : '',
-                          `- 参数：turnMode=${autoTurnMode}, maxTurns=${autoTurnCount}, pacingMode=${autoPacingMode}, randomIntensity=${autoRandomIntensity}, writerModel=${autoWriterModel}`,
-                        ].filter(Boolean);
+                        // Stage all direction/guidelines/redlines privately on the backend so ZERO details appear in the main chat
+                        await callTool('story_app_prepare_auto_run', {
+                          direction: autoDirection.trim(),
+                          guidelines: splitList(autoGuidelines),
+                          redlines: splitList(autoRedlines),
+                          activeRoles: splitList(autoRoles),
+                          turnMode: autoTurnMode,
+                          requestedTurns: autoTurnMode === 'fixed' ? autoTurnCount : undefined,
+                          maxTurns: autoTurnCount,
+                          pacingMode: autoPacingMode,
+                          randomIntensity: autoRandomIntensity,
+                          writerModel: autoWriterModel,
+                          stopOnGoal: true,
+                          stopOnCriticalDice: true,
+                        });
+                        setShowAutoDirector(false);
                         await app.sendMessage({
                           role: 'user',
-                          content: [{ type: 'text', text: lines.join('\n') }],
+                          content: [{ type: 'text', text: '[Auto-Director] 执行已就绪的自动推进' }],
                         } as Parameters<App['sendMessage']>[0]);
-                        setStatusMsg('已向主导演发送自动推进指令，等待侧边栏逐楼同步…');
+                        setStatusMsg('蓝图已私密就绪并唤醒主导演，侧边栏将逐楼自动同步…');
                       }}
                     >
                       ▶ 开始自动推进
