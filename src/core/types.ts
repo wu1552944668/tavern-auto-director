@@ -119,6 +119,91 @@ export interface LiveCharacterState {
   updatedAt: string;
 }
 
+export type RandomIntensity = 'off' | 'low' | 'medium' | 'high';
+
+export type DiceTier =
+  | 'crit_fail'
+  | 'minor_twist'
+  | 'normal'
+  | 'minor_boon'
+  | 'crit_success';
+
+export interface DiceEventRecord {
+  roll: number;
+  sides: number;
+  intensity: RandomIntensity;
+  tier: DiceTier;
+  label: string;
+  directive: string;
+  triggersBrake: boolean;
+  suggestNarratorTurn: boolean;
+}
+
+export type AutoTurnMode = 'auto' | 'fixed';
+export type AutoPacingMode = 'focus' | 'round';
+export type AutoWriterModel = 'inherit' | 'flash_lite' | 'flash' | 'pro';
+export type AutoBrakeReason =
+  | 'none'
+  | 'goal_reached'
+  | 'major_choice'
+  | 'critical_dice'
+  | 'redline'
+  | 'max_turns'
+  | 'user_stopped';
+
+export interface AutoTurnMeta {
+  runId: string;
+  turnIndex: number;
+  plannedTurns: number;
+  maxTurns: number;
+  pacingMode: AutoPacingMode;
+  focusRole: string;
+  isNarratorTurn: boolean;
+  direction: string;
+  beatInstruction: string;
+  guidelines: string[];
+  redlines: string[];
+  diceEvent?: DiceEventRecord;
+}
+
+export interface AutoRunTurnSummary {
+  turnIndex: number;
+  floorNumber: number;
+  focusRole: string;
+  isNarratorTurn: boolean;
+  diceRoll?: number;
+  diceTier?: DiceTier;
+  diceLabel?: string;
+  neutralBrief?: string;
+  brakeReason?: AutoBrakeReason;
+}
+
+export interface AutoRunState {
+  runId: string;
+  status: 'running' | 'paused' | 'completed' | 'rolled_back';
+  direction: string;
+  guidelines: string[];
+  redlines: string[];
+  beats: string[];
+  activeRoles: string[];
+  turnMode: AutoTurnMode;
+  pacingMode: AutoPacingMode;
+  randomIntensity: RandomIntensity;
+  writerModel: AutoWriterModel;
+  plannedTurns: number;
+  maxTurns: number;
+  completedTurns: number;
+  startFloorIndex: number;
+  preRunSnapshotId?: string;
+  stopOnGoal: boolean;
+  stopOnCriticalDice: boolean;
+  brakeReason: AutoBrakeReason;
+  brakeNote?: string;
+  turnSummaries: AutoRunTurnSummary[];
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface StoryTurn {
   turnId: string;
   index: number;
@@ -137,6 +222,14 @@ export interface StoryTurn {
   /** Per-floor MVU stat_data snapshot for exact rollback on Swipe/Re-roll */
   statData?: Record<string, unknown>;
   options?: Array<{ label: string; category: string; text: string }>;
+  /** Auto-Director metadata (displayed as side-pane badges; never echoed with prose in main chat) */
+  isAutoTurn?: boolean;
+  autoRunId?: string;
+  focusRole?: string;
+  isNarratorTurn?: boolean;
+  diceEvent?: DiceEventRecord;
+  neutralBrief?: string;
+  brakeReason?: AutoBrakeReason;
   createdAt: string;
 }
 
@@ -176,6 +269,8 @@ export interface DispatchTicket {
   presetId?: string | null;
   input: string;
   dispatchedAt: number;
+  /** Optional Auto-Director metadata attached when staged via story_stage_auto_turn */
+  autoTurnMeta?: AutoTurnMeta;
 }
 
 export interface SessionRuntime {
@@ -230,6 +325,10 @@ export interface SessionRuntime {
   /** Most recently `/rp`-activated conversationId (stored on shared 'default' session) for auto-binding story_open_panel */
   lastRpActivatedConversationId?: string;
   lastRpActivatedAt?: number;
+  /** Active or most recent Auto-Director run state for this conversation window */
+  autoRun?: AutoRunState;
+  /** Pending Auto-Director turn metadata awaiting story_commit_turn from the spawned writer subagent */
+  pendingAutoTurnMeta?: AutoTurnMeta;
 }
 
 export interface SessionSnapshot {
@@ -274,8 +373,19 @@ export interface TavernConfig {
   statelessPerTurn?: boolean;
   /** When true, main window PreInvocation skips heavy injection and relays user input to a disposable writer subagent */
   directorMode?: boolean;
-  /** Locked writer subagent type dispatched by Director Mode per turn */
-  directorSubagentType?: 'story-writer';
+  /** Writer subagent type dispatched by Director Mode per turn ('story-writer' isolated or built-in 'self') */
+  directorSubagentType?: 'story-writer' | 'self';
+  /** Preferred model tier for Auto-Director writer subagent dispatches */
+  autoDirectorModel?: AutoWriterModel;
+  /** Default Auto-Director preferences persisted across sessions */
+  autoDirectorDefaults?: {
+    turnMode: AutoTurnMode;
+    maxTurns: number;
+    pacingMode: AutoPacingMode;
+    randomIntensity: RandomIntensity;
+    stopOnGoal: boolean;
+    stopOnCriticalDice: boolean;
+  };
   /** UI visual scale percentage (80 - 130, default 100) */
   uiScale?: number;
   /** Narrative prose font size in px (12 - 22, default 14) */
@@ -335,6 +445,15 @@ export function createDefaultConfig(): TavernConfig {
     statelessPerTurn: false,
     directorMode: true,
     directorSubagentType: 'story-writer',
+    autoDirectorModel: 'inherit',
+    autoDirectorDefaults: {
+      turnMode: 'auto',
+      maxTurns: 5,
+      pacingMode: 'focus',
+      randomIntensity: 'low',
+      stopOnGoal: true,
+      stopOnCriticalDice: true,
+    },
     uiScale: 100,
     proseFontSize: 14,
     proseLineHeight: 1.7,

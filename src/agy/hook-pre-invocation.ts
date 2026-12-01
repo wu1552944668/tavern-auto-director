@@ -326,6 +326,33 @@ export function handlePreInvocation(
       dispatchedAt = now;
     }
 
+    // Allow explicit Auto-Director control commands (from chat or side-pane) to bypass single-turn ticket staging
+    // so the main Director can invoke story_prepare_auto_run / story_stage_auto_turn / story_stop_auto_run directly.
+    const isAutoDirectorControl =
+      !hasFreshStagedInput &&
+      /^(\[Auto-Director\]|\/auto\b|开始自动推进|自动推进|自动导演|自动跑|停止自动|回滚本段)/i.test(
+        lastUserInput.trim(),
+      );
+    if (isAutoDirectorControl) {
+      session.lastDispatchedUserStep = currentUserStepStamp ?? undefined;
+      storage.saveSession(session);
+      const writerType = config.directorSubagentType === 'self' ? 'self' : 'story-writer';
+      const modelTier = config.autoDirectorModel ?? 'inherit';
+      return {
+        injectSteps: [
+          {
+            systemMessage: {
+              systemMessage: [
+                `[Story Director · Auto-Run Router] The user issued an Auto-Director control command for conversationId="${convId}".`,
+                `1. Do NOT write story prose in the main window. Follow the Auto-Director protocol: call \`story_prepare_auto_run\` (if starting a new run), then loop \`story_stage_auto_turn\` -> \`invoke_subagent(TypeName="${writerType}", Model="${modelTier}", Role="Story Turn Writer", Prompt=ticketPrompt)\` -> \`manage_subagents(Action="kill")\` until a brake signal or maxTurns is reached.`,
+                '2. STRICT ISOLATION: Never repeat, summarize, or quote any story prose or sensitive details in the main chat. Only output the concise neutral report returned by the MCP tools.',
+              ].join('\n'),
+            },
+          },
+        ],
+      };
+    }
+
     // Issue a one-time per-turn dispatch ticket (`dispatches/<ticket>.json`) — zero shared `default.json` mutation!
     const ticket = storage.createDispatchTicket({
       conversationId: convId,
@@ -345,7 +372,7 @@ export function handlePreInvocation(
     session.lastDispatchedStagedAt = hasFreshStagedInput ? stagedSource.stagedSidePaneInputAt : undefined;
     storage.saveSession(session);
 
-    const writerType = 'story-writer';
+    const writerType = config.directorSubagentType === 'self' ? 'self' : 'story-writer';
     return {
       injectSteps: [
         {

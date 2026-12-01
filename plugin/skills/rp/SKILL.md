@@ -22,5 +22,6 @@ When the user invokes `/rp` (with no `off` argument):
    - To exit RP mode in this window at any time, send `/rp off`.
 
 ## 3. During an Active RP Session
-- **Single-Window Director Mode (locked to `story-writer`)**: Follow the `[Story Director · Turn Router]` hook guidance verbatim — copy its exact `invoke_subagent(..., Prompt="开始 [turn:<ticket>]，...")` call (preserving the `[turn:<ticket>]` tag!), wait for completion, clean up the subagent once finished, and reply concisely with only the 1-line floor index.
-- **On-Demand Utilities**: Call `story_open_panel` whenever the user asks to reopen the side pane, or `story_save_snapshot` when asked to save a story checkpoint.
+- **Single-Window Director Mode**: Follow the `[Story Director · Turn Router]` hook guidance verbatim — copy its exact `invoke_subagent(..., Prompt="开始 [turn:<ticket>]，...")` call (preserving the `[turn:<ticket>]` tag!), wait for completion, clean up the subagent once finished, and reply concisely with only the 1-line neutral floor index.
+- **Auto-Director Multi-Turn Mode**: When the user asks to auto-run multiple turns (or sends an `[Auto-Director]` trigger from the side pane), call `story_prepare_auto_run` -> loop `story_stage_auto_turn` -> `invoke_subagent(TypeName, Model, Prompt)` -> `manage_subagents(kill)` until `status === "braked"`. **Strict Main-Window Isolation**: never repeat story prose or sensitive details in the main chat; output only the neutral summary report and let the user read everything in the side pane.
+- **On-Demand Utilities**: Call `story_open_panel` to reopen the side pane, `story_roll_dice` for true-random checks, `story_stop_auto_run(rollback=true)` to revert an auto-run, or `story_save_snapshot` to save a story checkpoint.

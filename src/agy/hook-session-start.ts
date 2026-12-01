@@ -57,10 +57,22 @@ export function buildWriterTicketInjection(
     writerSession.statData = { ...(parentSession.statData ?? {}) };
   }
 
-  // Clear stagedSidePaneInput on the parent window now that the ticket has been claimed
+  // Clear stagedSidePaneInput on the parent window now that the ticket has been claimed;
+  // also attach pendingAutoTurnMeta if this ticket belongs to an Auto-Director run.
+  let parentDirty = false;
   if (parentSession.stagedSidePaneInput || parentSession.stagedSidePaneInputAt) {
     parentSession.stagedSidePaneInput = undefined;
     parentSession.stagedSidePaneInputAt = undefined;
+    parentDirty = true;
+  }
+  if (ticket.autoTurnMeta) {
+    parentSession.pendingAutoTurnMeta = ticket.autoTurnMeta;
+    parentDirty = true;
+  } else if (parentSession.pendingAutoTurnMeta) {
+    parentSession.pendingAutoTurnMeta = undefined;
+    parentDirty = true;
+  }
+  if (parentDirty) {
     storage.saveSession(parentSession);
   }
 
@@ -123,6 +135,7 @@ export function buildWriterTicketInjection(
     currentUserInput: ticket.input || undefined,
     slotId: ticket.slotId,
     commitConversationId: targetConvId !== 'default' ? targetConvId : undefined,
+    autoTurnMeta: ticket.autoTurnMeta,
   });
 
   writerSession.variables = bundle.variables;

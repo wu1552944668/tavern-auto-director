@@ -172,11 +172,14 @@ export class TavernStorage {
   // --- Config ---
   getConfig(): TavernConfig {
     const saved = readJsonSafe<Partial<TavernConfig>>(this.subPath('config.json'));
-    return { ...createDefaultConfig(), ...(saved ?? {}), directorSubagentType: 'story-writer' };
+    const merged: TavernConfig = { ...createDefaultConfig(), ...(saved ?? {}) };
+    merged.directorSubagentType = merged.directorSubagentType === 'self' ? 'self' : 'story-writer';
+    return merged;
   }
 
   saveConfig(patch: Partial<TavernConfig>): TavernConfig {
-    const merged: TavernConfig = { ...this.getConfig(), ...patch, directorSubagentType: 'story-writer' };
+    const merged: TavernConfig = { ...this.getConfig(), ...patch };
+    merged.directorSubagentType = merged.directorSubagentType === 'self' ? 'self' : 'story-writer';
     writeJsonAtomic(this.subPath('config.json'), merged);
     return merged;
   }

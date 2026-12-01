@@ -113,6 +113,32 @@ interface WaveOption {
   text: string;
 }
 
+interface DiceEventItem {
+  roll: number;
+  sides: number;
+  intensity: 'off' | 'low' | 'medium' | 'high';
+  tier: 'crit_fail' | 'minor_twist' | 'normal' | 'minor_boon' | 'crit_success';
+  label: string;
+  directive: string;
+  triggersBrake: boolean;
+  suggestNarratorTurn: boolean;
+}
+
+interface AutoRunSummary {
+  runId: string;
+  status: 'running' | 'paused' | 'completed' | 'rolled_back';
+  direction: string;
+  turnMode: 'auto' | 'fixed';
+  pacingMode: 'focus' | 'round';
+  randomIntensity: 'off' | 'low' | 'medium' | 'high';
+  writerModel: 'inherit' | 'flash_lite' | 'flash' | 'pro';
+  plannedTurns: number;
+  maxTurns: number;
+  completedTurns: number;
+  startFloorIndex: number;
+  brakeReason: string;
+}
+
 interface StoryTurnItem {
   turnId: string;
   index: number;
@@ -125,6 +151,12 @@ interface StoryTurnItem {
     outfit?: string;
     affection?: number;
   };
+  isAutoTurn?: boolean;
+  focusRole?: string;
+  isNarratorTurn?: boolean;
+  diceEvent?: DiceEventItem;
+  neutralBrief?: string;
+  brakeReason?: string;
   createdAt: string;
 }
 
@@ -148,7 +180,16 @@ interface TavernConfig {
   enablePostHistoryInjection: boolean;
   statelessPerTurn?: boolean;
   directorMode?: boolean;
-  directorSubagentType?: 'story-writer';
+  directorSubagentType?: 'story-writer' | 'self';
+  autoDirectorModel?: 'inherit' | 'flash_lite' | 'flash' | 'pro';
+  autoDirectorDefaults?: {
+    turnMode: 'auto' | 'fixed';
+    maxTurns: number;
+    pacingMode: 'focus' | 'round';
+    randomIntensity: 'off' | 'low' | 'medium' | 'high';
+    stopOnGoal: boolean;
+    stopOnCriticalDice: boolean;
+  };
   uiScale?: number;
   proseFontSize?: number;
   proseLineHeight?: number;
@@ -181,6 +222,7 @@ interface BootstrapData {
   sessionState: LiveState;
   statData?: Record<string, unknown>;
   latestOptions: WaveOption[];
+  autoRun?: AutoRunSummary | null;
   storyTurns: StoryTurnItem[];
   chatSlots?: ChatSlotSummary[];
   activeChatSlot?: string;
@@ -237,6 +279,16 @@ export function AppView() {
   const [visibleFloorLimitDraft, setVisibleFloorLimitDraft] = useState<string>('10');
   const [editingSummaryTurnId, setEditingSummaryTurnId] = useState<string | null>(null);
   const [editingSummaryDraft, setEditingSummaryDraft] = useState<string>('');
+  const [showAutoDirector, setShowAutoDirector] = useState<boolean>(false);
+  const [autoDirection, setAutoDirection] = useState<string>('');
+  const [autoGuidelines, setAutoGuidelines] = useState<string>('');
+  const [autoRedlines, setAutoRedlines] = useState<string>('');
+  const [autoRoles, setAutoRoles] = useState<string>('');
+  const [autoTurnMode, setAutoTurnMode] = useState<'auto' | 'fixed'>('auto');
+  const [autoTurnCount, setAutoTurnCount] = useState<number>(4);
+  const [autoPacingMode, setAutoPacingMode] = useState<'focus' | 'round'>('focus');
+  const [autoRandomIntensity, setAutoRandomIntensity] = useState<'off' | 'low' | 'medium' | 'high'>('low');
+  const [autoWriterModel, setAutoWriterModel] = useState<'inherit' | 'flash_lite' | 'flash' | 'pro'>('inherit');
 
   useEffect(() => {
     const app = new App({ name: 'TavernInAGY', version: '0.7.0' }, {});
@@ -255,6 +307,7 @@ export function AppView() {
             sessionState?: LiveState;
             statData?: Record<string, unknown>;
             latestOptions?: WaveOption[];
+            autoRun?: AutoRunSummary | null;
           }
         | undefined;
       if (!sc) return;
@@ -286,6 +339,7 @@ export function AppView() {
             sessionState: sc.sessionState ?? prev.sessionState,
             statData: sc.statData ?? prev.statData,
             latestOptions: sc.latestOptions ?? prev.latestOptions,
+            autoRun: sc.autoRun !== undefined ? sc.autoRun : prev.autoRun,
           };
         });
         if (applied) {
@@ -1238,9 +1292,52 @@ export function AppView() {
                   )}
                   <div className="story-paper">
                     <div className="row">
-                      <span className="muted">
-                        #{t.index} · {activeCard?.name ?? '角色'}
-                        {t.statsSnapshot?.location ? ` · ${t.statsSnapshot.location}` : ''}
+                      <span className="muted" style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
+                        <span>
+                          #{t.index} · {activeCard?.name ?? '角色'}
+                          {t.statsSnapshot?.location ? ` · ${t.statsSnapshot.location}` : ''}
+                        </span>
+                        {t.isAutoTurn && (
+                          <span
+                            className="badge"
+                            style={{ fontSize: 10, padding: '1px 6px', background: 'rgba(99,102,241,0.16)', color: '#a5b4fc' }}
+                            title={t.neutralBrief || '自动导演推进楼层'}
+                          >
+                            🎬 {t.isNarratorTurn ? '旁白/环境' : t.focusRole || '自动推进'}
+                          </span>
+                        )}
+                        {t.diceEvent && (
+                          <span
+                            className="badge"
+                            style={{
+                              fontSize: 10,
+                              padding: '1px 6px',
+                              background:
+                                t.diceEvent.tier === 'crit_success' || t.diceEvent.tier === 'minor_boon'
+                                  ? 'rgba(16,185,129,0.18)'
+                                  : t.diceEvent.tier === 'crit_fail' || t.diceEvent.tier === 'minor_twist'
+                                    ? 'rgba(244,63,94,0.18)'
+                                    : 'rgba(148,163,184,0.16)',
+                              color:
+                                t.diceEvent.tier === 'crit_success' || t.diceEvent.tier === 'minor_boon'
+                                  ? '#6ee7b7'
+                                  : t.diceEvent.tier === 'crit_fail' || t.diceEvent.tier === 'minor_twist'
+                                    ? '#fda4af'
+                                    : '#cbd5e1',
+                            }}
+                            title={t.diceEvent.directive}
+                          >
+                            🎲 {t.diceEvent.roll}/{t.diceEvent.sides} · {t.diceEvent.label}
+                          </span>
+                        )}
+                        {t.brakeReason && t.brakeReason !== 'none' && (
+                          <span
+                            className="badge"
+                            style={{ fontSize: 10, padding: '1px 6px', background: 'rgba(245,158,11,0.18)', color: '#fcd34d' }}
+                          >
+                            🛑 已刹车
+                          </span>
+                        )}
                       </span>
                       <div className="floor-actions floor-actions-visible">
                         {!isEditing ? (
@@ -1367,6 +1464,189 @@ export function AppView() {
           </div>
 
           <div className="composer-dock">
+            {showAutoDirector && (
+              <div
+                style={{
+                  border: '1px solid rgba(99,102,241,0.35)',
+                  borderRadius: 8,
+                  padding: '8px 10px',
+                  marginBottom: 8,
+                  background: 'rgba(15,23,42,0.55)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 6,
+                  fontSize: 12,
+                }}
+              >
+                <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+                  <span style={{ fontWeight: 600, color: '#c7d2fe' }}>🎬 自动导演控制台（主窗口零正文隔离）</span>
+                  <button className="btn btn-xs" onClick={() => setShowAutoDirector(false)}>
+                    收起
+                  </button>
+                </div>
+                <input
+                  className="input"
+                  style={{ fontSize: 12, padding: '4px 8px' }}
+                  placeholder="本幕剧情方向 / 阶段目标（例如：放学后社团排练闲聊，自然引出周末合宿计划）"
+                  value={autoDirection}
+                  onChange={(e) => setAutoDirection(e.target.value)}
+                />
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+                  <input
+                    className="input"
+                    style={{ fontSize: 11, padding: '4px 8px' }}
+                    placeholder="注意事项（逗号分隔，如：轻日常基调,节奏自然）"
+                    value={autoGuidelines}
+                    onChange={(e) => setAutoGuidelines(e.target.value)}
+                  />
+                  <input
+                    className="input"
+                    style={{ fontSize: 11, padding: '4px 8px' }}
+                    placeholder="红线禁区（逗号分隔，如：不替主角表白,不强行发刀）"
+                    value={autoRedlines}
+                    onChange={(e) => setAutoRedlines(e.target.value)}
+                  />
+                </div>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
+                  <input
+                    className="input"
+                    style={{ fontSize: 11, padding: '3px 6px', width: 150 }}
+                    placeholder="出场角色（逗号分隔，留空默认主卡）"
+                    value={autoRoles}
+                    onChange={(e) => setAutoRoles(e.target.value)}
+                  />
+                  <select
+                    className="input"
+                    style={{ fontSize: 11, padding: '2px 6px', height: 24, width: 'auto' }}
+                    value={autoTurnMode}
+                    onChange={(e) => setAutoTurnMode(e.target.value as 'auto' | 'fixed')}
+                    title="轮数模式：自动评估会在达成目标时提前刹车"
+                  >
+                    <option value="auto">轮数：自动评估</option>
+                    <option value="fixed">轮数：固定指定</option>
+                  </select>
+                  <select
+                    className="input"
+                    style={{ fontSize: 11, padding: '2px 6px', height: 24, width: 'auto' }}
+                    value={autoTurnCount}
+                    onChange={(e) => setAutoTurnCount(Number(e.target.value))}
+                    title={autoTurnMode === 'auto' ? '最大安全轮数上限' : '固定推进轮数'}
+                  >
+                    {[2, 3, 4, 5, 6, 8, 10].map((n) => (
+                      <option key={n} value={n}>
+                        {autoTurnMode === 'auto' ? `上限 ${n} 轮` : `${n} 轮`}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    className="input"
+                    style={{ fontSize: 11, padding: '2px 6px', height: 24, width: 'auto' }}
+                    value={autoPacingMode}
+                    onChange={(e) => setAutoPacingMode(e.target.value as 'focus' | 'round')}
+                    title="排班模式：叙述和环境默认融入角色轮，突发事件由旁白插队"
+                  >
+                    <option value="focus">焦点流</option>
+                    <option value="round">大回合流</option>
+                  </select>
+                  <select
+                    className="input"
+                    style={{ fontSize: 11, padding: '2px 6px', height: 24, width: 'auto' }}
+                    value={autoRandomIntensity}
+                    onChange={(e) => setAutoRandomIntensity(e.target.value as 'off' | 'low' | 'medium' | 'high')}
+                    title="密码学真随机 1d100 意外事件档位"
+                  >
+                    <option value="off">🎲 随机事件：关</option>
+                    <option value="low">🎲 随机：轻度日常</option>
+                    <option value="medium">🎲 随机：标准跑团</option>
+                    <option value="high">🎲 随机：高能安科</option>
+                  </select>
+                  <select
+                    className="input"
+                    style={{ fontSize: 11, padding: '2px 6px', height: 24, width: 'auto' }}
+                    value={data.config.directorSubagentType ?? 'story-writer'}
+                    onChange={(e) =>
+                      callTool('story_app_update_config', {
+                        directorSubagentType: e.target.value as 'story-writer' | 'self',
+                      })
+                    }
+                    title="子智能体类型开关"
+                  >
+                    <option value="story-writer">子体：story-writer</option>
+                    <option value="self">子体：self</option>
+                  </select>
+                  <select
+                    className="input"
+                    style={{ fontSize: 11, padding: '2px 6px', height: 24, width: 'auto' }}
+                    value={autoWriterModel}
+                    onChange={(e) => {
+                      const nextModel = e.target.value as 'inherit' | 'flash_lite' | 'flash' | 'pro';
+                      setAutoWriterModel(nextModel);
+                      callTool('story_app_update_config', { autoDirectorModel: nextModel });
+                    }}
+                    title="自动连跑使用的写手模型档位"
+                  >
+                    <option value="inherit">模型：跟随主对话</option>
+                    <option value="pro">模型：pro</option>
+                    <option value="flash">模型：flash</option>
+                    <option value="flash_lite">模型：flash_lite</option>
+                  </select>
+                </div>
+                <div className="row" style={{ gap: 6, justifyContent: 'space-between', alignItems: 'center' }}>
+                  <span className="muted" style={{ fontSize: 11 }}>
+                    {data.autoRun
+                      ? `上次任务：${data.autoRun.completedTurns}/${data.autoRun.plannedTurns}轮（${data.autoRun.status}）`
+                      : '提示：开跑前自动存快照，跑偏可随时一键回滚'}
+                  </span>
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    {data.autoRun && data.autoRun.status !== 'rolled_back' && data.autoRun.completedTurns > 0 && (
+                      <button
+                        className="btn btn-xs btn-danger"
+                        onClick={async () => {
+                          await callTool('story_app_rollback_auto_run', {});
+                          setStatusMsg('已一键回滚本段自动推进并恢复快照状态');
+                        }}
+                      >
+                        ↩ 一键回滚本段
+                      </button>
+                    )}
+                    <button
+                      className="btn btn-xs btn-primary"
+                      disabled={!canMessage || !autoDirection.trim()}
+                      onClick={async () => {
+                        const app = appRef.current;
+                        if (!app || !autoDirection.trim()) return;
+                        await callTool('story_app_update_config', {
+                          autoDirectorModel: autoWriterModel,
+                          autoDirectorDefaults: {
+                            turnMode: autoTurnMode,
+                            maxTurns: autoTurnCount,
+                            pacingMode: autoPacingMode,
+                            randomIntensity: autoRandomIntensity,
+                            stopOnGoal: true,
+                            stopOnCriticalDice: true,
+                          },
+                        });
+                        const lines = [
+                          `[Auto-Director] 开始自动推进`,
+                          `- 方向：${autoDirection.trim()}`,
+                          autoGuidelines.trim() ? `- 注意事项：${autoGuidelines.trim()}` : '',
+                          autoRedlines.trim() ? `- 红线：${autoRedlines.trim()}` : '',
+                          autoRoles.trim() ? `- 角色：${autoRoles.trim()}` : '',
+                          `- 参数：turnMode=${autoTurnMode}, maxTurns=${autoTurnCount}, pacingMode=${autoPacingMode}, randomIntensity=${autoRandomIntensity}, writerModel=${autoWriterModel}`,
+                        ].filter(Boolean);
+                        await app.sendMessage({
+                          role: 'user',
+                          content: [{ type: 'text', text: lines.join('\n') }],
+                        } as Parameters<App['sendMessage']>[0]);
+                        setStatusMsg('已向主导演发送自动推进指令，等待侧边栏逐楼同步…');
+                      }}
+                    >
+                      ▶ 开始自动推进
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
             <div className="composer-row">
               <textarea
                 id="send_textarea"
@@ -1407,6 +1687,13 @@ export function AppView() {
 
             <div className="row" style={{ flexWrap: 'wrap', gap: 6 }}>
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5, alignItems: 'center' }}>
+                <button
+                  className={`btn btn-xs ${showAutoDirector ? 'btn-primary' : ''}`}
+                  onClick={() => setShowAutoDirector((v) => !v)}
+                  title="展开/收起自动导演控制台（定方向、轮数、真随机事件、一键回滚）"
+                >
+                  🎬 自动导演
+                </button>
                 {activeCard && (data.chatSlots?.length ?? 0) > 0 && (
                   <select
                     className="input"

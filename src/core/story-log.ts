@@ -243,6 +243,14 @@ export class StoryLogStore {
     return reindexed;
   }
 
+  truncateToCount(storyKey: string, keepCount: number): StoryTurn[] {
+    const turns = this.readTurns(storyKey);
+    const safeKeep = Math.max(0, Math.min(turns.length, Math.floor(keepCount)));
+    const reindexed = turns.slice(0, safeKeep).map((t, i) => ({ ...t, index: i + 1 }));
+    this.rewrite(storyKey, reindexed);
+    return reindexed;
+  }
+
   formatForForkResume(
     turns: StoryTurn[],
     charName: string,

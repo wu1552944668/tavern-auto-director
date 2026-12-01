@@ -23,7 +23,21 @@ import {
   mergeInitVarDefaults,
 } from '../core/mvu-engine.js';
 import { extractMemorySummary, resolveMemoryPluginConfig } from '../core/memory-engine.js';
-import { createDefaultState, type CharacterCard, type Lorebook, type TavernConfig } from '../core/types.js';
+import { rollAutoTurnEvent, rollDice } from '../core/dice-engine.js';
+import {
+  buildAutoTurnMeta,
+  createAutoRunState,
+  describeBrakeReason,
+  formatNeutralAutoRunReport,
+  selectFocusRoleForTurn,
+} from '../core/auto-director.js';
+import {
+  createDefaultState,
+  type AutoBrakeReason,
+  type CharacterCard,
+  type Lorebook,
+  type TavernConfig,
+} from '../core/types.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -402,6 +416,7 @@ function buildBootstrapPayload(opts?: {
     sessionState: session.state,
     statData: session.statData ?? {},
     latestOptions: session.latestOptions,
+    autoRun: session.autoRun ?? null,
     storyTurns: storyTurns.slice(-200).map(({ statData: _omitStat, ...slimTurn }) => slimTurn),
     chatSlots,
     activeChatSlot,
@@ -554,6 +569,11 @@ server.registerTool(
           ]),
         )
         .nullish(),
+      focusRole: z.string().nullish(),
+      neutralBrief: z.string().nullish(),
+      brakeSignal: z
+        .enum(['none', 'goal_reached', 'major_choice', 'critical_dice', 'redline'])
+        .nullish(),
     },
     _meta: {
       ui: { resourceUri: APP_URI },
@@ -627,6 +647,9 @@ server.registerTool(
     session.directorCommittedAt = Date.now();
     storage.saveSession(session);
 
+    const pendingAutoMeta = session.pendingAutoTurnMeta;
+    session.pendingAutoTurnMeta = undefined;
+
     const storyKey = getActiveStoryKey(config, targetConvId);
     const cleanedNarrative = mvuRes.cleanedText || args.narrative;
     const extractedMem = extractMemorySummary(cleanedNarrative);
@@ -636,6 +659,21 @@ server.registerTool(
       extractedMem.summary ||
       (args.summary && args.summary.trim()) ||
       undefined;
+
+    const resolvedFocusRole =
+      (args.focusRole && args.focusRole.trim()) || pendingAutoMeta?.focusRole || undefined;
+    const resolvedNeutralBrief =
+      (args.neutralBrief && args.neutralBrief.trim()) || undefined;
+    const rawBrake: AutoBrakeReason = args.brakeSignal ?? 'none';
+
+    let computedBrake: AutoBrakeReason = rawBrake;
+    if (
+      pendingAutoMeta?.diceEvent?.triggersBrake &&
+      (computedBrake === 'none' || !computedBrake)
+    ) {
+      computedBrake = 'critical_dice';
+    }
+
     const turn = storyLog.appendTurn(storyKey, {
       userMessage: resolvedUserMessage,
       narrative: persistedNarrative,
@@ -650,7 +688,61 @@ server.registerTool(
       },
       statData: session.statData,
       options: normalizedOptions.length > 0 ? normalizedOptions : undefined,
+      isAutoTurn: pendingAutoMeta ? true : undefined,
+      autoRunId: pendingAutoMeta?.runId,
+      focusRole: resolvedFocusRole,
+      isNarratorTurn: pendingAutoMeta?.isNarratorTurn,
+      diceEvent: pendingAutoMeta?.diceEvent,
+      neutralBrief: resolvedNeutralBrief,
+      brakeReason: computedBrake !== 'none' ? computedBrake : undefined,
     });
+
+    // Update Auto-Director run progression & evaluate brake condition
+    let autoRunBrakeLine = '';
+    if (pendingAutoMeta && session.autoRun && session.autoRun.runId === pendingAutoMeta.runId) {
+      const run = session.autoRun;
+      run.completedTurns += 1;
+      run.updatedAt = new Date().toISOString();
+
+      let effectiveBrake: AutoBrakeReason = computedBrake;
+      if (effectiveBrake === 'goal_reached' && !run.stopOnGoal) {
+        effectiveBrake = 'none';
+      }
+      if (effectiveBrake === 'critical_dice' && !run.stopOnCriticalDice) {
+        effectiveBrake = 'none';
+      }
+      if (effectiveBrake === 'none' && run.completedTurns >= run.maxTurns) {
+        effectiveBrake = 'max_turns';
+      }
+      if (
+        effectiveBrake === 'none' &&
+        run.turnMode === 'fixed' &&
+        run.completedTurns >= run.plannedTurns
+      ) {
+        effectiveBrake = 'max_turns';
+      }
+
+      run.turnSummaries.push({
+        turnIndex: pendingAutoMeta.turnIndex,
+        floorNumber: turn.index,
+        focusRole: resolvedFocusRole || pendingAutoMeta.focusRole,
+        isNarratorTurn: pendingAutoMeta.isNarratorTurn,
+        diceRoll: pendingAutoMeta.diceEvent?.roll,
+        diceTier: pendingAutoMeta.diceEvent?.tier,
+        diceLabel: pendingAutoMeta.diceEvent?.label,
+        neutralBrief: resolvedNeutralBrief,
+        brakeReason: effectiveBrake !== 'none' ? effectiveBrake : undefined,
+      });
+
+      if (effectiveBrake !== 'none') {
+        run.status = 'paused';
+        run.brakeReason = effectiveBrake;
+        autoRunBrakeLine = ` [AUTO-RUN BRAKE: ${effectiveBrake} (${describeBrakeReason(effectiveBrake)})]`;
+      } else {
+        autoRunBrakeLine = ` [AUTO-RUN CONTINUE: ${run.completedTurns}/${run.plannedTurns}, cap ${run.maxTurns}]`;
+      }
+      storage.saveSession(session);
+    }
 
     // Return a slim delta payload (~1 KB instead of full bootstrap) to keep conversation trajectory lean;
     // include window & storyKey identity so other open side-pane windows strictly ignore foreign deltas.
@@ -659,7 +751,7 @@ server.registerTool(
       content: [
         {
           type: 'text',
-          text: `Committed turn #${turn.index} (${turn.turnId}). MVU patches applied: ${mvuRes.appliedCount}.`,
+          text: `Committed turn #${turn.index} (${turn.turnId}). MVU patches applied: ${mvuRes.appliedCount}.${autoRunBrakeLine}`,
         },
       ],
       structuredContent: {
@@ -672,6 +764,7 @@ server.registerTool(
         sessionState: session.state,
         statData: session.statData ?? {},
         latestOptions: session.latestOptions,
+        autoRun: session.autoRun ?? null,
       },
     };
   },
@@ -852,6 +945,350 @@ server.registerTool(
     return {
       content: [{ type: 'text', text: `Saved snapshot "${snap.title}" (${snap.id}).` }],
       structuredContent: { snapshot: snap },
+    };
+  },
+);
+
+// --- Auto-Director & True-Random Dice Tools (Model-Visible, Prose-Isolated) ---
+
+server.registerTool(
+  'story_roll_dice',
+  {
+    title: 'Cryptographic True-Random Dice & Event Roller',
+    description:
+      'Roll cryptographically true-random dice (Node crypto.randomInt) for TRPG checks or random plot events. Always use this tool instead of inventing dice results.',
+    inputSchema: {
+      sides: z.number().int().min(2).max(10000).optional(),
+      count: z.number().int().min(1).max(50).optional(),
+      intensity: z.enum(['off', 'low', 'medium', 'high']).optional(),
+      label: z.string().optional(),
+    },
+  },
+  async ({ sides, count, intensity, label }) => {
+    if (intensity && intensity !== 'off') {
+      const ev = rollAutoTurnEvent(intensity);
+      return {
+        content: [
+          {
+            type: 'text',
+            text: ev
+              ? `🎲 ${label ? `[${label}] ` : ''}1d100 = ${ev.roll} (${ev.label})${ev.triggersBrake ? ' [触发刹车]' : ''}`
+              : 'Random event intensity is off.',
+          },
+        ],
+        structuredContent: ev ? { event: ev } : { event: null },
+      };
+    }
+    const res = rollDice(sides ?? 100, count ?? 1);
+    return {
+      content: [
+        {
+          type: 'text',
+          text: `🎲 ${label ? `[${label}] ` : ''}${res.count}d${res.sides} = ${res.total}${res.count > 1 ? ` (${res.rolls.join(' + ')})` : ''}`,
+        },
+      ],
+      structuredContent: res as unknown as Record<string, unknown>,
+    };
+  },
+);
+
+server.registerTool(
+  'story_prepare_auto_run',
+  {
+    title: 'Prepare Auto-Director Story Run',
+    description:
+      'Initialize an Auto-Director multi-turn run for the bound RP window. Automatically saves a pre-run rollback snapshot, estimates turn count if turnMode="auto", and persists the run blueprint. Returns neutral metadata only (no story prose).',
+    inputSchema: {
+      conversationId: z.string().optional(),
+      direction: z.string().min(1),
+      guidelines: z.array(z.string()).optional(),
+      redlines: z.array(z.string()).optional(),
+      beats: z.array(z.string()).optional(),
+      activeRoles: z.array(z.string()).optional(),
+      turnMode: z.enum(['auto', 'fixed']).optional(),
+      requestedTurns: z.number().int().min(1).max(12).optional(),
+      maxTurns: z.number().int().min(1).max(12).optional(),
+      pacingMode: z.enum(['focus', 'round']).optional(),
+      randomIntensity: z.enum(['off', 'low', 'medium', 'high']).optional(),
+      writerModel: z.enum(['inherit', 'flash_lite', 'flash', 'pro']).optional(),
+      stopOnGoal: z.boolean().optional(),
+      stopOnCriticalDice: z.boolean().optional(),
+    },
+  },
+  async (args) => {
+    const config = storage.getConfig();
+    const targetConvId = (args.conversationId && args.conversationId.trim()) || DEFAULT_SESSION_ID;
+    const activeCtx = storage.resolveActiveContext(targetConvId, config);
+    const card = activeCtx.cardId ? storage.getCard(activeCtx.cardId) : null;
+    if (!card) {
+      return {
+        content: [{ type: 'text', text: '未激活角色卡，请先在侧边栏选择或导入角色卡后再启动自动导演。' }],
+        structuredContent: { ok: false, error: 'NO_ACTIVE_CARD' },
+      };
+    }
+
+    const session =
+      activeCtx.isWindowBound && targetConvId !== DEFAULT_SESSION_ID
+        ? storage.getSession(targetConvId)
+        : storage.getSession(DEFAULT_SESSION_ID);
+    const storyKey = getActiveStoryKey(config, targetConvId);
+    const existingTurns = storyLog.readTurns(storyKey);
+
+    // Save automatic rollback snapshot before the auto-run modifies turns or state
+    const snapId = `snap_autorun_${Date.now()}`;
+    storage.saveSnapshot({
+      id: snapId,
+      title: `自动导演前快照 (#${existingTurns.length}楼 · ${args.direction.slice(0, 18)})`,
+      cardId: card.id,
+      presetId: activeCtx.presetId ?? null,
+      state: { ...session.state },
+      variables: { ...session.variables },
+      recentMessages: [...session.recentMessages],
+      createdAt: new Date().toISOString(),
+    });
+
+    const defaults = config.autoDirectorDefaults;
+    const run = createAutoRunState({
+      direction: args.direction,
+      guidelines: args.guidelines,
+      redlines: args.redlines,
+      beats: args.beats,
+      activeRoles: args.activeRoles,
+      defaultCharName: card.name,
+      turnMode: args.turnMode ?? defaults?.turnMode ?? 'auto',
+      requestedTurns: args.requestedTurns,
+      maxTurns: args.maxTurns ?? defaults?.maxTurns ?? 5,
+      pacingMode: args.pacingMode ?? defaults?.pacingMode ?? 'focus',
+      randomIntensity: args.randomIntensity ?? defaults?.randomIntensity ?? 'low',
+      writerModel: args.writerModel ?? config.autoDirectorModel ?? 'inherit',
+      stopOnGoal: args.stopOnGoal ?? defaults?.stopOnGoal ?? true,
+      stopOnCriticalDice: args.stopOnCriticalDice ?? defaults?.stopOnCriticalDice ?? true,
+      startFloorIndex: existingTurns.length,
+      preRunSnapshotId: snapId,
+    });
+
+    session.autoRun = run;
+    session.pendingAutoTurnMeta = undefined;
+    storage.saveSession(session);
+
+    const writerType = config.directorSubagentType === 'self' ? 'self' : 'story-writer';
+    return {
+      content: [
+        {
+          type: 'text',
+          text: `${formatNeutralAutoRunReport(run)}\n已保存回滚快照 ${snapId}，可调用 story_stage_auto_turn 开始第 1 轮（writerType=${writerType}, model=${run.writerModel}）。`,
+        },
+      ],
+      structuredContent: {
+        ok: true,
+        runId: run.runId,
+        writerType,
+        writerModel: run.writerModel,
+        autoRun: run,
+      },
+    };
+  },
+);
+
+server.registerTool(
+  'story_stage_auto_turn',
+  {
+    title: 'Stage Next Auto-Director Turn Ticket',
+    description:
+      'Rolls the cryptographic random event die for the next Auto-Director turn, selects the focus role (or narrator on global events), and issues a one-time DispatchTicket so the main Director can dispatch an isolated writer subagent without ever reading story prose.',
+    inputSchema: {
+      conversationId: z.string().optional(),
+      beatInstruction: z.string().optional(),
+      focusRole: z.string().optional(),
+      forceNarratorTurn: z.boolean().optional(),
+    },
+  },
+  async ({ conversationId, beatInstruction, focusRole, forceNarratorTurn }) => {
+    const config = storage.getConfig();
+    const targetConvId = (conversationId && conversationId.trim()) || DEFAULT_SESSION_ID;
+    const activeCtx = storage.resolveActiveContext(targetConvId, config);
+    const card = activeCtx.cardId ? storage.getCard(activeCtx.cardId) : null;
+    const session =
+      activeCtx.isWindowBound && targetConvId !== DEFAULT_SESSION_ID
+        ? storage.getSession(targetConvId)
+        : storage.getSession(DEFAULT_SESSION_ID);
+
+    const run = session.autoRun;
+    if (!card || !run) {
+      return {
+        content: [{ type: 'text', text: '当前窗口没有正在进行的自动导演任务，请先调用 story_prepare_auto_run。' }],
+        structuredContent: { status: 'error', error: 'NO_ACTIVE_AUTO_RUN' },
+      };
+    }
+
+    if (run.status !== 'running') {
+      return {
+        content: [
+          {
+            type: 'text',
+            text: `自动导演已停止（${describeBrakeReason(run.brakeReason)}）。\n${formatNeutralAutoRunReport(run)}`,
+          },
+        ],
+        structuredContent: {
+          status: 'braked',
+          brakeReason: run.brakeReason,
+          report: formatNeutralAutoRunReport(run),
+          autoRun: run,
+        },
+      };
+    }
+
+    if (run.completedTurns >= run.maxTurns) {
+      run.status = 'paused';
+      run.brakeReason = 'max_turns';
+      run.updatedAt = new Date().toISOString();
+      storage.saveSession(session);
+      return {
+        content: [{ type: 'text', text: formatNeutralAutoRunReport(run) }],
+        structuredContent: {
+          status: 'braked',
+          brakeReason: 'max_turns',
+          report: formatNeutralAutoRunReport(run),
+          autoRun: run,
+        },
+      };
+    }
+
+    const nextTurnIndex = run.completedTurns + 1;
+    const diceEvent = rollAutoTurnEvent(run.randomIntensity, {
+      stopOnCriticalDice: run.stopOnCriticalDice,
+    });
+    const focus = selectFocusRoleForTurn(run, nextTurnIndex, {
+      explicitFocusRole: focusRole,
+      forceNarratorTurn,
+      diceEvent,
+    });
+    const autoTurnMeta = buildAutoTurnMeta({
+      run,
+      turnIndex: nextTurnIndex,
+      focusRole: focus.focusRole,
+      isNarratorTurn: focus.isNarratorTurn,
+      beatInstruction,
+      diceEvent,
+    });
+
+    const ticket = storage.createDispatchTicket({
+      conversationId: targetConvId,
+      cardId: card.id,
+      slotId: activeCtx.slotId || 'default',
+      presetId: activeCtx.presetId ?? null,
+      input: `[自动导演第 ${nextTurnIndex}/${run.plannedTurns} 轮 · 焦点：${focus.focusRole}] ${autoTurnMeta.beatInstruction}`,
+      dispatchedAt: Date.now(),
+      autoTurnMeta,
+    });
+
+    session.pendingAutoTurnMeta = autoTurnMeta;
+    session.lastUserInputForCommit = undefined;
+    session.directorTurnState = 'dispatched';
+    session.directorCommittedAt = undefined;
+    storage.saveSession(session);
+
+    const writerType = config.directorSubagentType === 'self' ? 'self' : 'story-writer';
+    const promptToDispatch = `开始 [turn:${ticket.ticket}]，按本轮自动导演节拍与真随机检定落笔，完整内容通过 story_commit_turn 提交至侧边栏并附带中性调度字段（focusRole / neutralBrief / brakeSignal），完成后仅回复 1 行中性楼层索引。`;
+
+    return {
+      content: [
+        {
+          type: 'text',
+          text: [
+            `Staged Auto-Director turn ${nextTurnIndex}/${run.plannedTurns} (cap ${run.maxTurns}) | Focus: ${focus.focusRole}${diceEvent ? ` | 🎲 1d100=${diceEvent.roll} (${diceEvent.label})` : ''}`,
+            `Invoke: invoke_subagent(TypeName="${writerType}", Model="${run.writerModel}", Role="Story Turn Writer", Prompt=${JSON.stringify(promptToDispatch)})`,
+          ].join('\n'),
+        },
+      ],
+      structuredContent: {
+        status: 'staged',
+        ticket: ticket.ticket,
+        writerType,
+        writerModel: run.writerModel,
+        promptToDispatch,
+        turnIndex: nextTurnIndex,
+        plannedTurns: run.plannedTurns,
+        maxTurns: run.maxTurns,
+        focusRole: focus.focusRole,
+        isNarratorTurn: focus.isNarratorTurn,
+        diceEvent: diceEvent ?? null,
+      },
+    };
+  },
+);
+
+server.registerTool(
+  'story_stop_auto_run',
+  {
+    title: 'Stop or Rollback Auto-Director Run',
+    description:
+      'Stops the active Auto-Director run and returns a strictly neutral summary report. Set rollback=true to revert all floors generated during this run back to the pre-run snapshot.',
+    inputSchema: {
+      conversationId: z.string().optional(),
+      rollback: z.boolean().optional(),
+    },
+  },
+  async ({ conversationId, rollback }) => {
+    const config = storage.getConfig();
+    const targetConvId = (conversationId && conversationId.trim()) || DEFAULT_SESSION_ID;
+    const activeCtx = storage.resolveActiveContext(targetConvId, config);
+    const session =
+      activeCtx.isWindowBound && targetConvId !== DEFAULT_SESSION_ID
+        ? storage.getSession(targetConvId)
+        : storage.getSession(DEFAULT_SESSION_ID);
+
+    const run = session.autoRun;
+    if (!run) {
+      return {
+        content: [{ type: 'text', text: '当前窗口没有自动导演记录。' }],
+        structuredContent: { ok: false, error: 'NO_AUTO_RUN' },
+      };
+    }
+
+    if (rollback) {
+      const storyKey = getActiveStoryKey(config, targetConvId);
+      const remaining = storyLog.truncateToCount(storyKey, run.startFloorIndex);
+      const latestTurn = remaining[remaining.length - 1];
+      if (run.preRunSnapshotId) {
+        const snap = storage.listSnapshots().find((s) => s.id === run.preRunSnapshotId);
+        if (snap) {
+          session.state = { ...snap.state };
+          session.variables = { ...snap.variables };
+          session.recentMessages = [...snap.recentMessages];
+        }
+      }
+      if (latestTurn?.statData) {
+        session.statData = { ...latestTurn.statData };
+      }
+      run.status = 'rolled_back';
+      run.brakeReason = 'user_stopped';
+      run.updatedAt = new Date().toISOString();
+      session.pendingAutoTurnMeta = undefined;
+      storage.saveSession(session);
+      return {
+        content: [
+          {
+            type: 'text',
+            text: `↩ 已一键回滚本段自动推进，恢复至第 #${remaining.length} 楼（快照：${run.preRunSnapshotId ?? '无'}）。`,
+          },
+        ],
+        structuredContent: { ok: true, rolledBackToFloor: remaining.length, autoRun: run },
+      };
+    }
+
+    if (run.status === 'running') {
+      run.status = 'paused';
+      run.brakeReason = 'user_stopped';
+      run.updatedAt = new Date().toISOString();
+      session.pendingAutoTurnMeta = undefined;
+      storage.saveSession(session);
+    }
+
+    const report = formatNeutralAutoRunReport(run);
+    return {
+      content: [{ type: 'text', text: report }],
+      structuredContent: { ok: true, report, autoRun: run },
     };
   },
 );
@@ -1618,7 +2055,18 @@ server.registerTool(
       enablePostHistoryInjection: z.boolean().optional(),
       statelessPerTurn: z.boolean().optional(),
       directorMode: z.boolean().optional(),
-      directorSubagentType: z.literal('story-writer').optional(),
+      directorSubagentType: z.enum(['story-writer', 'self']).optional(),
+      autoDirectorModel: z.enum(['inherit', 'flash_lite', 'flash', 'pro']).optional(),
+      autoDirectorDefaults: z
+        .object({
+          turnMode: z.enum(['auto', 'fixed']).optional(),
+          maxTurns: z.number().int().min(1).max(12).optional(),
+          pacingMode: z.enum(['focus', 'round']).optional(),
+          randomIntensity: z.enum(['off', 'low', 'medium', 'high']).optional(),
+          stopOnGoal: z.boolean().optional(),
+          stopOnCriticalDice: z.boolean().optional(),
+        })
+        .optional(),
       uiScale: z.number().min(80).max(130).optional(),
       proseFontSize: z.number().min(12).max(22).optional(),
       proseLineHeight: z.number().min(1.4).max(2.2).optional(),
@@ -1663,6 +2111,18 @@ server.registerTool(
         ...prev.memoryPlugin,
         ...patch.memoryPlugin,
       });
+    }
+    if (patch.autoDirectorDefaults) {
+      mergedPatch.autoDirectorDefaults = {
+        turnMode: 'auto',
+        maxTurns: 5,
+        pacingMode: 'focus',
+        randomIntensity: 'low',
+        stopOnGoal: true,
+        stopOnCriticalDice: true,
+        ...(prev.autoDirectorDefaults ?? {}),
+        ...patch.autoDirectorDefaults,
+      };
     }
     if (Object.keys(mergedPatch).length > 0) {
       storage.saveConfig(mergedPatch);
@@ -2364,6 +2824,55 @@ server.registerTool(
     return {
       content: [{ type: 'text', text: 'staged' }],
       structuredContent: { ok: true },
+    };
+  },
+);
+
+server.registerTool(
+  'story_app_rollback_auto_run',
+  {
+    title: 'Rollback Latest Auto-Director Run',
+    description: 'Reverts all floors generated during the latest Auto-Director run and restores pre-run state.',
+    inputSchema: {
+      conversationId: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ conversationId }) => {
+    const config = storage.getConfig();
+    const targetConvId = (conversationId && conversationId.trim()) || DEFAULT_SESSION_ID;
+    const activeCtx = storage.resolveActiveContext(targetConvId, config);
+    const session =
+      activeCtx.isWindowBound && targetConvId !== DEFAULT_SESSION_ID
+        ? storage.getSession(targetConvId)
+        : storage.getSession(DEFAULT_SESSION_ID);
+
+    const run = session.autoRun;
+    if (run) {
+      const storyKey = getActiveStoryKey(config, targetConvId);
+      const remaining = storyLog.truncateToCount(storyKey, run.startFloorIndex);
+      const latestTurn = remaining[remaining.length - 1];
+      if (run.preRunSnapshotId) {
+        const snap = storage.listSnapshots().find((s) => s.id === run.preRunSnapshotId);
+        if (snap) {
+          session.state = { ...snap.state };
+          session.variables = { ...snap.variables };
+          session.recentMessages = [...snap.recentMessages];
+        }
+      }
+      if (latestTurn?.statData) {
+        session.statData = { ...latestTurn.statData };
+      }
+      run.status = 'rolled_back';
+      run.brakeReason = 'user_stopped';
+      run.updatedAt = new Date().toISOString();
+      session.pendingAutoTurnMeta = undefined;
+      storage.saveSession(session);
+    }
+
+    return {
+      content: [{ type: 'text', text: 'rolled_back' }],
+      structuredContent: buildBootstrapPayload({ conversationId }),
     };
   },
 );

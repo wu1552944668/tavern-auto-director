@@ -651,18 +651,18 @@ describe('sandbox-shim inline script escape safety', () => {
       );
       expect(dispatch1.injectSteps?.[0].systemMessage.systemMessage).toContain('TypeName="story-writer"');
 
-      // Simulate stale persisted config containing "self"
+      // Switching persisted config to "self" is honored when explicitly enabled
       fs.writeFileSync(
         path.join(tmpDir, 'config.json'),
         JSON.stringify({ ...storage.getConfig(), directorSubagentType: 'self' }),
         'utf-8',
       );
-      expect(storage.getConfig().directorSubagentType).toBe('story-writer');
+      expect(storage.getConfig().directorSubagentType).toBe('self');
       const dispatch2 = handlePreInvocation(
         { conversationId: 'dir-legacy', lastUserInput: '坐下喝茶', invocationNum: 3 },
         storage,
       );
-      expect(dispatch2.injectSteps?.[0].systemMessage.systemMessage).toContain('TypeName="story-writer"');
+      expect(dispatch2.injectSteps?.[0].systemMessage.systemMessage).toContain('TypeName="self"');
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

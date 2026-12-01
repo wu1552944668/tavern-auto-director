@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import type {
+  AutoTurnMeta,
   CharacterCard,
   LiveCharacterState,
   Lorebook,
@@ -7,6 +8,7 @@ import type {
   SessionRuntime,
   TavernConfig,
 } from './types.js';
+import { formatAutoTurnPromptBlock } from './auto-director.js';
 import { evaluateMacros, type MacroContext } from './macro-engine.js';
 import {
   compareInChatDepthBlocks,
@@ -138,6 +140,8 @@ export function assembleSessionStart(params: {
   slotId?: string;
   /** Bound window conversationId to pass into story_commit_turn so concurrent RP windows never cross-commit */
   commitConversationId?: string;
+  /** Optional Auto-Director metadata for autonomous multi-turn progression */
+  autoTurnMeta?: AutoTurnMeta;
 }): SessionStartBundle {
   const {
     config,
@@ -150,6 +154,7 @@ export function assembleSessionStart(params: {
     currentUserInput,
     slotId,
     commitConversationId,
+    autoTurnMeta,
   } = params;
   const allBooks = card.embeddedLorebook ? [card.embeddedLorebook, ...lorebooks] : lorebooks;
   const userName = config.userName || 'User';
@@ -332,6 +337,11 @@ export function assembleSessionStart(params: {
   // 3. [Current Turn User Input] — strictly BEFORE Depth=0 injections and Post-History Instructions
   if (trimmedCurrentUserInput) {
     parts.push(`[Current Turn User Input]\n${trimmedCurrentUserInput}`);
+  }
+
+  // 3b. Optional Auto-Director Turn Brief (isolated beat, focus role, crypto dice event, and brake contract)
+  if (autoTurnMeta) {
+    parts.push(formatAutoTurnPromptBlock(autoTurnMeta));
   }
 
   // 4. Depth = 0 In-Chat injections (World Info @D0 + Preset @D0), sorted by Role (user -> assistant -> system) + order asc
