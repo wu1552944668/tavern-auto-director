@@ -99,7 +99,7 @@ describe('Auto-Director Turn Planning, Focus Rotation & Ticket Injection', () =>
     run.brakeReason = 'critical_dice';
     const report = formatNeutralAutoRunReport(run);
     expect(report).toContain('#3 ~ #4');
-    expect(report).toContain('🎲2');
+    expect(report).toContain('🎲 2');
     expect(report).toContain('已刹车');
   });
 

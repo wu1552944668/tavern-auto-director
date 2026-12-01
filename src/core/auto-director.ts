@@ -249,25 +249,26 @@ export function formatNeutralAutoRunReport(run: AutoRunState): string {
   const floorRange = firstFloor === lastFloor ? `#${firstFloor}` : `#${firstFloor} ~ #${lastFloor}`;
   const diceHighlights = run.turnSummaries
     .filter((t) => typeof t.diceRoll === 'number' && t.diceTier && t.diceTier !== 'normal')
-    .map((t) => `#${t.floorNumber} [🎲${t.diceRoll}·${t.diceLabel}]`);
+    .map((t) => `#${t.floorNumber}（🎲 ${t.diceRoll} · ${t.diceLabel}）`);
 
   const statusTag =
     run.status === 'running'
-      ? `进行中 (${run.completedTurns}/${run.plannedTurns})`
+      ? `进行中（${run.completedTurns}/${run.plannedTurns}）`
       : `已刹车（${describeBrakeReason(run.brakeReason)}）`;
 
-  const parts = [
-    `🎬 自动导演战报：已落笔第 ${floorRange} 楼（共 ${count} 轮）｜状态：${statusTag}`,
+  const lines = [
+    `🎬 **自动导演战报**`,
+    `- **已落笔**：第 ${floorRange} 楼（共 ${count} 轮）｜**状态**：${statusTag}`,
   ];
   if (diceHighlights.length > 0) {
-    parts.push(`🎲 随机事件：${diceHighlights.join('，')}`);
+    lines.push(`- **🎲 随机事件**：${diceHighlights.join('、')}`);
   }
   const latest = run.turnSummaries[count - 1];
   if (latest?.neutralBrief) {
-    parts.push(`📌 最新进度：${latest.neutralBrief}`);
+    lines.push(`- **📌 最新进度**：${latest.neutralBrief}`);
   }
   if (run.status !== 'running') {
-    parts.push('👉 详细正文与状态栏变化请前往侧边栏查看；如需回退可点侧边栏「一键回滚本段」。');
+    lines.push('', '👉 详细正文与状态栏变化请前往侧边栏查看；如需回退可点侧边栏「一键回滚本段」。');
   }
-  return parts.join('\n');
+  return lines.join('\n');
 }

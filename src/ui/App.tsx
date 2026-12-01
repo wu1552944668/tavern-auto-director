@@ -521,6 +521,87 @@ export function AppView() {
     };
   }, [pendingSend]);
 
+  // Real-time background sync probe for Auto-Director & main-chat turns (subagent commits never emit host delta events)
+  const latestKnownRef = useRef<{
+    turnCount: number;
+    lastTurnId: string | null;
+    autoRunUpdatedAt: string | null;
+  }>({ turnCount: 0, lastTurnId: null, autoRunUpdatedAt: null });
+
+  useEffect(() => {
+    const turns = data?.storyTurns ?? [];
+    latestKnownRef.current = {
+      turnCount: turns.length,
+      lastTurnId: turns[turns.length - 1]?.turnId ?? null,
+      autoRunUpdatedAt: data?.autoRun ? `${data.autoRun.runId}:${data.autoRun.status}:${data.autoRun.completedTurns}` : null,
+    };
+  }, [data?.storyTurns, data?.autoRun]);
+
+  useEffect(() => {
+    if (tab !== 'chat' || editingTurnId || editingOpening) return;
+    let cancelled = false;
+    let busy = false;
+    const timer = window.setInterval(async () => {
+      if (cancelled || busy || document.visibilityState === 'hidden') return;
+      const app = appRef.current;
+      if (!app) return;
+      busy = true;
+      try {
+        const probeRes = await app.callServerTool({
+          name: 'story_app_poll_sync',
+          arguments: windowConvIdRef.current ? { conversationId: windowConvIdRef.current } : {},
+        });
+        const probe = probeRes?.structuredContent as
+          | {
+              turnCount?: number;
+              lastTurnId?: string | null;
+              lastTurnIndex?: number;
+              autoRunId?: string | null;
+              autoRunStatus?: string | null;
+              autoRunCompleted?: number;
+            }
+          | undefined;
+        if (!probe || cancelled) return;
+        const known = latestKnownRef.current;
+        const probeAutoSig = probe.autoRunId
+          ? `${probe.autoRunId}:${probe.autoRunStatus}:${probe.autoRunCompleted}`
+          : null;
+        const hasNewFloor =
+          (typeof probe.turnCount === 'number' && probe.turnCount !== known.turnCount) ||
+          (probe.lastTurnId && probe.lastTurnId !== known.lastTurnId);
+        const hasAutoChange = probeAutoSig !== known.autoRunUpdatedAt;
+        if (hasNewFloor || hasAutoChange) {
+          const bootRes = await app.callServerTool({
+            name: 'story_app_bootstrap',
+            arguments: windowConvIdRef.current ? { conversationId: windowConvIdRef.current } : {},
+          });
+          const sc = bootRes?.structuredContent as BootstrapData | undefined;
+          if (!cancelled && sc && sc.config) {
+            setData(sc);
+            if (hasNewFloor) {
+              setPendingSend(null);
+              const latestIdx = sc.storyTurns?.[sc.storyTurns.length - 1]?.index;
+              setStatusMsg(
+                latestIdx
+                  ? `已自动同步至第 #${latestIdx} 楼`
+                  : '正文与 MVU 状态已自动同步',
+              );
+            }
+          }
+        }
+      } catch {
+        // ignore transient poll errors
+      } finally {
+        busy = false;
+      }
+    }, 2500);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [tab, editingTurnId, editingOpening]);
+
   async function callTool(name: string, args: Record<string, unknown>): Promise<BootstrapData | undefined> {
     const app = appRef.current;
     if (!app) return undefined;
@@ -1474,6 +1555,14 @@ export function AppView() {
                   <div className="muted">🕯️ {activeCard?.name ?? '角色'} 正在落笔构思中……（若主界面已回复完，可点右上角「刷新」）</div>
                 </div>
               </>
+            )}
+
+            {!pendingSend && data.autoRun?.status === 'running' && (
+              <div className="story-paper" style={{ borderColor: 'rgba(99,102,241,0.4)' }}>
+                <div className="muted" style={{ color: '#c7d2fe' }}>
+                  🎬 自动导演巡航推进中（已完成 {data.autoRun.completedTurns}/{data.autoRun.plannedTurns} 轮 · 上限 {data.autoRun.maxTurns} 轮），每楼落笔后将自动实时同步……
+                </div>
+              </div>
             )}
 
             <div ref={chatEndRef} />

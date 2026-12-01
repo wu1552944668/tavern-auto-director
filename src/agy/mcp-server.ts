@@ -1623,6 +1623,44 @@ server.registerTool(
   }),
 );
 
+server.registerTool(
+  'story_app_poll_sync',
+  {
+    title: 'Lightweight Floor & Auto-Run Sync Probe',
+    description:
+      'Ultra-lightweight probe returning only the latest floor id/count and Auto-Director status so the side-pane can detect subagent commits in real time without fetching full bootstrap payloads.',
+    inputSchema: {
+      conversationId: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ conversationId }) => {
+    const config = storage.getConfig();
+    const targetConvId = (conversationId && conversationId.trim()) || DEFAULT_SESSION_ID;
+    const activeCtx = storage.resolveActiveContext(targetConvId, config);
+    const session =
+      activeCtx.isWindowBound && targetConvId !== DEFAULT_SESSION_ID
+        ? storage.getSession(targetConvId)
+        : storage.getSession(DEFAULT_SESSION_ID);
+    const storyKey = getActiveStoryKey(config, targetConvId);
+    const turns = storyLog.readTurns(storyKey);
+    const latest = turns[turns.length - 1];
+    return {
+      content: [{ type: 'text', text: 'ok' }],
+      structuredContent: {
+        storyKey,
+        turnCount: turns.length,
+        lastTurnId: latest?.turnId ?? null,
+        lastTurnIndex: latest?.index ?? 0,
+        autoRunId: session.autoRun?.runId ?? null,
+        autoRunStatus: session.autoRun?.status ?? null,
+        autoRunCompleted: session.autoRun?.completedTurns ?? 0,
+        autoRunUpdatedAt: session.autoRun?.updatedAt ?? null,
+      },
+    };
+  },
+);
+
 function serializeWorldbookEntryForSandbox(e: Lorebook['entries'][number]) {
   return {
     uid: e.uid,
