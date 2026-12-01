@@ -40,3 +40,6 @@ Follow a strict **Discuss → Plan (`forge_stage_proposal`) → User Approval �
      - `style_voice` (`in_chat @depth=2`, order 520–549): Style & theme bible + terminology
      - `arc_optional` (`in_chat @depth=2`, order 550–599, `enabled=false`): Phase-gated arc entries
    - Inspect `lintWarnings` (missing keys, duplicate key-sets, oversized entries, constant budget), fix any errors, present a concise preview to the user, and call `forge_apply_proposal` only after approval (auto-backs up existing assets).
+
+## 3. Local Reference Examples (Optional)
+- Local reference SillyTavern lorebooks (kept out of Git) may be stored under `<pluginDataDir>/forge/references/` (e.g., `C:\Users\wzh\.gemini\config\plugins\tavern-in-agy\data\forge\references\`). When designing complex multi-tier worldbooks, you may inspect their `position`/`depth`/`order` layout for structural inspiration without copying their canon content.

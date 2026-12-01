@@ -3,6 +3,7 @@ node_modules/
 dist/
 coverage/
 写卡助手/
+参考世界书-*.json
 *.tsbuildinfo
 
 # Local runtime data & user private presets/cards
