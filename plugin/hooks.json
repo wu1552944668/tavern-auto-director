@@ -1,0 +1,18 @@
+{
+  "tavern-rp-context": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "node ./dist/agy/hook-session-start.js",
+        "timeout": 20
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ./dist/agy/hook-pre-invocation.js",
+        "timeout": 20
+      }
+    ]
+  }
+}

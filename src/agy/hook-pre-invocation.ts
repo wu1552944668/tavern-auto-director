@@ -1,0 +1,521 @@
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { TavernStorage, resolveDataDir } from '../core/storage.js';
+import {
+  assemblePreInvocation,
+  assembleSessionStart,
+  hashText,
+  splitIntoInjectChunks,
+} from '../core/prompt-assembler.js';
+import { applyMvuUpdates } from '../core/mvu-engine.js';
+import { StoryLogStore, resolveStoryKey } from '../core/story-log.js';
+import {
+  extractWaveOptions,
+  readLastUserInputStamp,
+  readRecentTranscriptTexts,
+  readSubagentInitialMessage,
+} from './transcript-reader.js';
+import type { Lorebook } from '../core/types.js';
+import { buildWriterTicketInjection, type HookOutput } from './hook-session-start.js';
+
+export interface PreInvocationInput {
+  conversationId?: string;
+  lastUserInput?: string;
+  transcriptPath?: string;
+  artifactDirectoryPath?: string;
+  invocationNum?: number;
+}
+
+async function readStdin(): Promise<string> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of process.stdin) {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+const SIDE_PANE_PLACEHOLDER_RE = /^第\s*#\d+\s*楼\s*·\s*开始演绎$/;
+const DISPATCH_TICKET_RE = /\[turn:([a-f0-9]{6,16})\]/i;
+const FALLBACK_WRITER_TRIGGER_RE = /^开始[，,\s].*story_commit_turn/;
+
+function isSidePanePlaceholder(text: string): boolean {
+  return SIDE_PANE_PLACEHOLDER_RE.test(text.trim());
+}
+
+function extractDispatchTicketId(text: string): string | null {
+  const m = DISPATCH_TICKET_RE.exec(text);
+  return m?.[1] ?? null;
+}
+
+export function handlePreInvocation(
+  payload: PreInvocationInput,
+  storage = new TavernStorage(),
+): HookOutput {
+  const config = storage.getConfig();
+  const convId = payload.conversationId || 'default';
+  const lastUserInput = (payload.lastUserInput ?? '').trim();
+
+  // Director Mode · Writer Subagent Claim Path (MUST run before `if (!lastUserInput) return {}`!):
+  // In Antigravity, `invoke_subagent(..., Prompt=...)` arrives as step 0 `SYSTEM_MESSAGE`
+  // (`[Message] ... sender=<parentConvId> ... content=开始 [turn:<ticket>]...`), NOT `USER_INPUT`,
+  // so `payload.lastUserInput` is empty on a subagent's first PreInvocation.
+  if (config.enabled && config.directorMode) {
+    const earlySession = storage.getSession(convId);
+    if (earlySession.isWriterSubagent) {
+      return {};
+    }
+    const subagentInit = !lastUserInput ? readSubagentInitialMessage(payload.transcriptPath) : null;
+    const candidatePrompt = lastUserInput || subagentInit?.content || '';
+    const explicitTicketId = candidatePrompt ? extractDispatchTicketId(candidatePrompt) : null;
+    const senderConvId = subagentInit?.senderConversationId;
+    const isFallbackWriterTrigger =
+      !explicitTicketId &&
+      !earlySession.rpModeActive &&
+      Boolean(candidatePrompt) &&
+      FALLBACK_WRITER_TRIGGER_RE.test(candidatePrompt);
+
+    if (explicitTicketId || isFallbackWriterTrigger) {
+      const ticket =
+        (explicitTicketId ? storage.claimDispatchTicket(explicitTicketId) : null) ||
+        (senderConvId ? storage.claimDispatchByConversation(senderConvId) : null) ||
+        (!explicitTicketId ? storage.claimSoleDispatchTicket() : null);
+      if (ticket) {
+        return buildWriterTicketInjection(ticket, convId, storage);
+      }
+      return {
+        injectSteps: [
+          {
+            systemMessage: {
+              systemMessage:
+                '[TavernInAGY · Dispatch Ticket Missing] No matching unclaimed dispatch ticket was found for this story-writer turn (expired, already claimed, or ambiguous concurrent dispatches without `[turn:<ticket>]`). Do NOT fabricate story prose or call `story_commit_turn`; report this error back to the director immediately.',
+            },
+          },
+        ],
+      };
+    }
+  }
+
+  if (!lastUserInput) {
+    return {};
+  }
+
+  // `/rp` / `/rp off` per-conversation binding: activates RP ONLY for this conversation window
+  // (even before a card is selected), leaving all other normal AGY chats 100% untouched.
+  const rpCmdMatch = /^\/rp(?:\s+(.*))?$/i.exec(lastUserInput);
+  if (rpCmdMatch) {
+    const arg = (rpCmdMatch[1] ?? '').trim().toLowerCase();
+    const session = storage.getSession(convId);
+    if (arg === 'off' || arg === 'stop' || arg === 'exit' || arg === 'close') {
+      session.rpModeActive = false;
+      storage.saveSession(session);
+      if (convId !== 'default') {
+        storage.removeWindowBinding(convId);
+      }
+    } else {
+      session.rpModeActive = true;
+      session.stagedSidePaneInput = undefined;
+      session.stagedSidePaneInputAt = undefined;
+      storage.saveSession(session);
+      if (convId !== 'default' && !storage.getWindowBinding(convId) && config.activeCardId) {
+        storage.setWindowBinding(convId, {
+          cardId: config.activeCardId,
+          slotId: config.activeChatSlots?.[config.activeCardId] || 'default',
+        });
+      }
+      // Record most recently /rp-activated window for auto-binding story_open_panel,
+      // and clear any orphaned side-pane staged input left behind from an unbound window
+      const sharedOnBind = convId === 'default' ? session : storage.getSession('default');
+      if (convId !== 'default') {
+        sharedOnBind.lastRpActivatedConversationId = convId;
+        sharedOnBind.lastRpActivatedAt = Date.now();
+      }
+      if (sharedOnBind.stagedSidePaneInput || sharedOnBind.stagedSidePaneInputAt) {
+        sharedOnBind.stagedSidePaneInput = undefined;
+        sharedOnBind.stagedSidePaneInputAt = undefined;
+      }
+      storage.saveSession(sharedOnBind);
+      if (!config.enabled) {
+        storage.saveConfig({ enabled: true });
+      }
+    }
+    return {};
+  }
+
+  // Skip other slash commands (e.g. /compact, /plan) so invoking a skill or command never triggers RP injection
+  if (/^\/[a-z0-9_-]+(?:\s|$)/i.test(lastUserInput)) {
+    return {};
+  }
+
+  if (!config.enabled) {
+    return {};
+  }
+
+  const session = storage.getSession(convId);
+
+  const activeCtx = storage.resolveActiveContext(convId, config);
+  if (!activeCtx.cardId) {
+    return {};
+  }
+
+  const card = storage.getCard(activeCtx.cardId);
+  if (!card) {
+    return {};
+  }
+
+  const shared = convId === 'default' ? session : storage.getSession('default');
+
+  // Sync latest live state & MVU statData written by MCP server when not isolated by a window binding
+  if (convId !== 'default' && !activeCtx.isWindowBound) {
+    session.state = { ...session.state, ...shared.state };
+    session.statData = { ...(shared.statData ?? {}) };
+  }
+
+  // Per-conversation isolation: only conversations explicitly bound via `/rp` (or having an active
+  // windowBinding not disabled via `/rp off`, or a freshly forked branch / stateless turn) run RP hooks.
+  // Normal AGY coding/Q&A windows remain 100% untouched even while the global switch is enabled.
+  if (session.rpModeActive === undefined && activeCtx.isWindowBound) {
+    session.rpModeActive = true;
+    storage.saveSession(session);
+  }
+  const pendingForkPeek = storage.peekPendingFork();
+  if (!session.rpModeActive && pendingForkPeek && pendingForkPeek.cardId === card.id) {
+    session.rpModeActive = true;
+    storage.saveSession(session);
+  }
+  if (!session.rpModeActive && (config.directorMode || !config.statelessPerTurn)) {
+    // Discard orphaned side-pane staged input if triggered from an unbound window so it can never hijack a later turn
+    if (isSidePanePlaceholder(lastUserInput) && (shared.stagedSidePaneInput || shared.stagedSidePaneInputAt)) {
+      shared.stagedSidePaneInput = undefined;
+      shared.stagedSidePaneInputAt = undefined;
+      storage.saveSession(shared);
+    }
+    return {};
+  }
+
+  // Deduplicate multiple model invocations ONLY within the SAME user turn (explicit invocationNum > 1),
+  // so sending the same short message (e.g. "继续") across consecutive turns never drops pendingDirectorInput.
+  const inputHash = hashText(lastUserInput);
+  if (
+    session.lastUserInputHash === inputHash &&
+    typeof payload.invocationNum === 'number' &&
+    payload.invocationNum > 1
+  ) {
+    return {};
+  }
+
+  // Director Mode: main window acts as a lightweight dispatcher (story-director) and spawns a fresh
+  // story-writer subagent per turn. Never inject RP prose/lore into the main window; enqueue the user input
+  // into a per-window FIFO queue with a 5-min TTL so concurrent RP windows never clobber each other.
+  if (config.directorMode) {
+    const currentUserStepStamp = readLastUserInputStamp(payload.transcriptPath);
+    const isFromSidePanePlaceholder = isSidePanePlaceholder(lastUserInput);
+    const now = Date.now();
+    const sessionHasFreshStaged =
+      isFromSidePanePlaceholder &&
+      Boolean(session.stagedSidePaneInput) &&
+      now - (session.stagedSidePaneInputAt ?? 0) <= 300_000;
+    const sharedHasFreshStaged =
+      !sessionHasFreshStaged &&
+      isFromSidePanePlaceholder &&
+      Boolean(shared.stagedSidePaneInput) &&
+      now - (shared.stagedSidePaneInputAt ?? 0) <= 300_000;
+    const hasFreshStagedInput = sessionHasFreshStaged || sharedHasFreshStaged;
+    const stagedSource = sessionHasFreshStaged ? session : shared;
+
+    // 1. Exact same-turn deduplication via transcript USER_INPUT step stamp:
+    // suppresses ALL follow-up PreInvocation calls within the same user turn
+    // (after invoke_subagent, on subagent wakeup, and after manage_subagents kill)
+    // without ever touching staged/pending writer input.
+    if (currentUserStepStamp && session.lastDispatchedUserStep === currentUserStepStamp) {
+      if (session.directorTurnState === 'committed') {
+        session.directorTurnState = 'idle';
+        storage.saveSession(session);
+      }
+      if (shared.directorTurnState === 'committed') {
+        shared.directorTurnState = 'idle';
+        storage.saveSession(shared);
+      }
+      return {};
+    }
+
+    // 2. Exact same-stage deduplication: if this exact side-pane staged input was already dispatched
+    // (e.g. Call 2 after invoke_subagent returns, BEFORE writer SessionStart consumes it), return {} immediately!
+    if (
+      hasFreshStagedInput &&
+      stagedSource.stagedSidePaneInputAt !== undefined &&
+      session.lastDispatchedStagedAt === stagedSource.stagedSidePaneInputAt
+    ) {
+      return {};
+    }
+
+    // 3. Fallback same-turn deduplication when transcriptPath is absent:
+    // Use this window's own directorTurnState when isolated (convId !== 'default') so another
+    // concurrent window's state never leaks into this window.
+    const sameInputAsLast = session.lastUserInputHash === inputHash;
+    const effectiveTurnState =
+      convId !== 'default' ? session.directorTurnState : (session.directorTurnState ?? shared.directorTurnState);
+    const effectiveCommittedAt =
+      convId !== 'default' ? session.directorCommittedAt : (session.directorCommittedAt ?? shared.directorCommittedAt);
+    const hasPendingForThisConv = storage.hasPendingDispatchForConversation(convId);
+    if (sameInputAsLast && !hasFreshStagedInput) {
+      if (effectiveTurnState === 'dispatched') {
+        if (!hasPendingForThisConv) {
+          // Writer already claimed pending dispatch and exited without committing -> reset to idle
+          session.directorTurnState = 'idle';
+          storage.saveSession(session);
+        }
+        return {};
+      }
+      if (effectiveTurnState === 'committed') {
+        session.directorTurnState = 'idle';
+        storage.saveSession(session);
+        return {};
+      }
+      if (effectiveCommittedAt && now - effectiveCommittedAt <= 30_000) {
+        return {};
+      }
+    }
+
+    // OOC panel-open request inside an active RP window -> open reader directly without dispatching a writer
+    if (
+      /^(?:帮我|请)?(?:打开|呼出|显示|重开|开启).*(?:侧边栏|面板|阅读器)|^open\s+(?:the\s+)?(?:side[- ]?pane|panel|reader)\b/i.test(
+        lastUserInput,
+      )
+    ) {
+      session.lastUserInputHash = inputHash;
+      session.lastDispatchedUserStep = currentUserStepStamp ?? undefined;
+      storage.saveSession(session);
+      const openArgs = convId !== 'default' ? `{"conversationId": ${JSON.stringify(convId)}}` : '{}';
+      return {
+        injectSteps: [
+          {
+            systemMessage: {
+              systemMessage:
+                `[Story Director · OOC] The user is asking to open the side-pane story reader. Call call_mcp_tool(ServerName="tavern-in-agy_tavern-in-agy", ToolName="story_open_panel", Arguments=${openArgs}) directly. Do NOT dispatch a writer subagent.`,
+            },
+          },
+        ],
+      };
+    }
+
+    // Direct channel: if side-pane staged the real input, NEVER delete or overwrite it here—
+    // SessionStart is the sole consumer of stagedSidePaneInput/pendingDirectorQueue, and
+    // story_commit_turn is the sole consumer of lastUserInputForCommit.
+    let dispatchedInput = '';
+    let dispatchedAt = now;
+    if (hasFreshStagedInput) {
+      dispatchedInput = stagedSource.stagedSidePaneInput!;
+      dispatchedAt = stagedSource.stagedSidePaneInputAt ?? now;
+    } else if (isFromSidePanePlaceholder) {
+      // P0-3 guard: an orphaned/expired side-pane placeholder must NEVER be treated as literal story input
+      return {};
+    } else {
+      // User typed a real message directly in the main chatbox: never let stale stagedSidePaneInput hijack it
+      if (session.stagedSidePaneInput || session.stagedSidePaneInputAt) {
+        session.stagedSidePaneInput = undefined;
+        session.stagedSidePaneInputAt = undefined;
+      }
+      if (shared.stagedSidePaneInput || shared.stagedSidePaneInputAt) {
+        shared.stagedSidePaneInput = undefined;
+        shared.stagedSidePaneInputAt = undefined;
+        if (convId !== 'default') {
+          storage.saveSession(shared);
+        }
+      }
+      dispatchedInput = lastUserInput;
+      dispatchedAt = now;
+    }
+
+    // Issue a one-time per-turn dispatch ticket (`dispatches/<ticket>.json`) — zero shared `default.json` mutation!
+    const ticket = storage.createDispatchTicket({
+      conversationId: convId,
+      cardId: card.id,
+      slotId: activeCtx.slotId || 'default',
+      presetId: activeCtx.presetId ?? null,
+      input: dispatchedInput,
+      dispatchedAt,
+    });
+
+    // Persist per-window commit & dedup metadata strictly on this window's own session
+    session.lastUserInputForCommit = dispatchedInput;
+    session.directorTurnState = 'dispatched';
+    session.directorCommittedAt = undefined;
+    session.lastUserInputHash = inputHash;
+    session.lastDispatchedUserStep = currentUserStepStamp ?? undefined;
+    session.lastDispatchedStagedAt = hasFreshStagedInput ? stagedSource.stagedSidePaneInputAt : undefined;
+    storage.saveSession(session);
+
+    const writerType = 'story-writer';
+    return {
+      injectSteps: [
+        {
+          systemMessage: {
+            systemMessage:
+              `[Story Director · Turn Router] Delegate this story turn to \`${writerType}\` via invoke_subagent(TypeName="${writerType}", Role="Story Turn Writer", Prompt="开始 [turn:${ticket.ticket}]，本轮所有输出内容均通过调用 story_commit_turn 完整包裹并提交至侧边栏。"), wait for completion, clean up the subagent, and reply with only the 1-line floor index.`,
+          },
+        },
+      ],
+    };
+  }
+
+  // Non-director same-turn deduplication via transcript USER_INPUT step stamp
+  // prevents a 2nd PreInvocation injection right after story_commit_turn returns within the same user turn.
+  const nonDirectorUserStep = readLastUserInputStamp(payload.transcriptPath);
+  if (nonDirectorUserStep && session.lastDispatchedUserStep === nonDirectorUserStep) {
+    return {};
+  }
+
+  const preset = activeCtx.presetId ? storage.getPreset(activeCtx.presetId) : null;
+  const lorebooks: Lorebook[] = storage.resolveEffectiveLorebooks(card, config);
+
+  // Defensively merge transcript texts with local recentMessages cache
+  const transcriptTexts = readRecentTranscriptTexts(payload.transcriptPath, 30);
+  const latestOptions = extractWaveOptions(transcriptTexts);
+  if (latestOptions.length > 0) {
+    session.latestOptions = latestOptions;
+  }
+
+  // If the previous assistant message emitted `<update>` / `<UpdateVariable>` in plain text, apply it to MVU statData
+  const lastText = transcriptTexts[transcriptTexts.length - 1];
+  if (lastText && /<update(?:variable)?>/i.test(lastText)) {
+    const mvuRes = applyMvuUpdates(session.statData, lastText);
+    if (mvuRes.appliedCount > 0) {
+      session.statData = mvuRes.statData;
+    }
+  }
+
+  const nextRecent = [...session.recentMessages, lastUserInput].slice(-20);
+  const scanMessages = transcriptTexts.length > 0
+    ? [...transcriptTexts.slice(-10), lastUserInput]
+    : nextRecent;
+
+  // Fallback: if SessionStart was missed (e.g. user selected card/preset after opening the window,
+  // or switched cards mid-session), inject the full SessionStart bundle right before L2/L3!
+  const currentPresetId = preset?.id ?? '';
+  let sessionStartPrefix = '';
+  if (
+    session.sessionStartCardId !== card.id ||
+    session.sessionStartPresetId !== currentPresetId
+  ) {
+    let resumedStoryBlock = '';
+    const storyLog = new StoryLogStore(storage.rootDir);
+    const activeRegexScripts = [
+      ...(preset?.regexScripts ?? []),
+      ...(card.regexScripts ?? []),
+    ];
+    const pendingFork = storage.consumePendingFork();
+    if (pendingFork && pendingFork.cardId === card.id) {
+      session.state = { ...session.state, ...pendingFork.state };
+      if (pendingFork.statData) {
+        session.statData = { ...pendingFork.statData };
+      }
+      resumedStoryBlock = storyLog.formatForForkResume(
+        pendingFork.turns,
+        card.name,
+        config.userName || 'User',
+        { maxContextTokens: 150_000, memoryPlugin: config.memoryPlugin },
+        activeRegexScripts,
+      );
+    } else {
+      const activeSlot = activeCtx.slotId || config.activeChatSlots?.[card.id] || 'default';
+      const existingTurns = storyLog.readTurns(resolveStoryKey(card.id, activeSlot));
+      if (existingTurns.length > 0) {
+        resumedStoryBlock = storyLog.formatForForkResume(
+          existingTurns,
+          card.name,
+          config.userName || 'User',
+          { maxContextTokens: 150_000, memoryPlugin: config.memoryPlugin },
+          activeRegexScripts,
+        );
+      }
+    }
+
+    const startBundle = assembleSessionStart({
+      config,
+      card,
+      preset,
+      lorebooks,
+      session,
+      resumedStoryBlock,
+      slotId: activeCtx.slotId,
+      commitConversationId: convId !== 'default' ? convId : undefined,
+    });
+    session.variables = startBundle.variables;
+    session.statData = startBundle.statData;
+    session.sessionStartCardId = card.id;
+    session.sessionStartPresetId = currentPresetId;
+    if (config.enablePostHistoryInjection) {
+      session.lastPostHistoryTurn = session.turnCount + 1;
+    }
+    sessionStartPrefix = startBundle.systemMessage;
+  }
+
+  const bundle = assemblePreInvocation({
+    config,
+    card,
+    preset,
+    lorebooks,
+    session,
+    recentMessages: scanMessages,
+  });
+
+  session.turnCount += 1;
+  session.lastUserInputHash = inputHash;
+  session.lastDispatchedUserStep = nonDirectorUserStep ?? undefined;
+  session.recentMessages = nextRecent;
+  session.variables = bundle.variables;
+  for (const key of bundle.triggeredLorebookKeys) {
+    session.injectedLorebookTurns[key] = session.turnCount;
+  }
+  if (bundle.injectedPostHistory) {
+    session.lastPostHistoryTurn = session.turnCount;
+  }
+  if (bundle.injectedState) {
+    session.lastStateInjectedHash = bundle.stateHash;
+  }
+
+  storage.saveSession(session);
+  const sharedForCommit = storage.getSession('default');
+  sharedForCommit.lastUserInputForCommit = lastUserInput;
+  storage.saveSession(sharedForCommit);
+
+  const combinedMessage = [sessionStartPrefix, bundle.systemMessage]
+    .filter((s) => s && s.trim().length > 0)
+    .join('\n\n---\n\n');
+
+  const chunks = splitIntoInjectChunks(combinedMessage, 20480);
+  if (chunks.length === 0) {
+    return {};
+  }
+
+  return {
+    injectSteps: chunks.map((chunk) => ({
+      systemMessage: {
+        systemMessage: chunk,
+      },
+    })),
+  };
+}
+
+async function main(): Promise<void> {
+  const raw = (await readStdin()).trim();
+  const payload: PreInvocationInput = raw ? JSON.parse(raw) : {};
+  const storage = new TavernStorage(
+    resolveDataDir(undefined, {
+      transcriptPath: payload.transcriptPath,
+      artifactDirectoryPath: payload.artifactDirectoryPath,
+    }),
+  );
+  const result = handlePreInvocation(payload, storage);
+  process.stdout.write(JSON.stringify(result));
+}
+
+const isDirectMain =
+  typeof process.argv[1] === 'string' &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isDirectMain) {
+  main().catch(() => {
+    process.stdout.write(JSON.stringify({}));
+  });
+}

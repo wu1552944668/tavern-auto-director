@@ -1,0 +1,12 @@
+{
+  "name": "tavern-in-agy",
+  "displayName": "TavernInAGY",
+  "version": "0.8.3",
+  "description": "Interactive fiction and character-card roleplay studio plugin for Antigravity with PNG/JSON character cards, World Info, presets, and a side-pane reader.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Open the TavernInAGY side-pane console",
+    "Check my active character card and live RP state",
+    "Save a story checkpoint snapshot for the current scene"
+  ]
+}
