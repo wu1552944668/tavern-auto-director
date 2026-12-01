@@ -171,6 +171,10 @@ describe('Auto-Director Turn Planning, Focus Rotation & Ticket Injection', () =>
     expect(fullPrompt).toContain('[Auto-Director Turn Brief');
     expect(fullPrompt).toContain('1d100 = 98');
     expect(fullPrompt).toContain('不替主角做重大决定');
+    expect(fullPrompt).toContain('多视角与多人物联动');
+    expect(fullPrompt).toContain('角色自主能动性');
+    expect(fullPrompt).toContain('严禁角色全知');
+    expect(fullPrompt).not.toContain('天气变化');
 
     // StoryLogStore.truncateToCount cleanly rolls back an auto-run batch
     const key = resolveStoryKey('card_test', 'default');

@@ -192,18 +192,25 @@ export function buildAutoTurnMeta(params: {
 }
 
 export function formatAutoTurnPromptBlock(meta: AutoTurnMeta): string {
+  const isMidRun = meta.turnIndex > 1 && meta.turnIndex < meta.plannedTurns;
+  const perspectiveHint = meta.isNarratorTurn
+    ? '（跨场景/多方动向或全局事件转场轮：可展示不同地点、阵营或暗线人物的连锁反应）'
+    : isMidRun
+      ? '（主镜头聚焦该角色并自然融入环境/叙述；鼓励多角度、多人物联动，必要时可穿插简短切镜展现关联人物或暗线动向，切忌死锁单一视角原地水对话）'
+      : '（将环境变化与叙述自然融入本角色楼层，带动多人物互动与冲突推进，不水字数）';
+
   const lines: string[] = [
     `[Auto-Director Turn Brief · 第 ${meta.turnIndex}/${meta.plannedTurns} 轮（上限 ${meta.maxTurns} 轮）]`,
     `- 本幕总方向：${meta.direction}`,
-    `- 本轮焦点：${meta.focusRole}${meta.isNarratorTurn ? '（纯环境/突发事件转场轮）' : '（将环境变化与叙述自然融入本角色楼层，不水字数）'}`,
+    `- 本轮焦点：${meta.focusRole}${perspectiveHint}`,
     `- 本轮节拍任务：${meta.beatInstruction}`,
   ];
 
   if (meta.diceEvent) {
     lines.push(
-      `- 真随机检定结果（后端密码学真随机，严禁篡改）：1d${meta.diceEvent.sides} = ${meta.diceEvent.roll}【${meta.diceEvent.label}】`,
+      `- 真随机命运检定（后端密码学真随机，严禁篡改）：1d${meta.diceEvent.sides} = ${meta.diceEvent.roll}【${meta.diceEvent.label}】`,
     );
-    lines.push(`  → 演绎要求：${meta.diceEvent.directive}`);
+    lines.push(`  → 因果演绎要求：${meta.diceEvent.directive}`);
   }
 
   if (meta.guidelines.length > 0) {
@@ -214,7 +221,11 @@ export function formatAutoTurnPromptBlock(meta: AutoTurnMeta): string {
   }
 
   lines.push(
-    '- 主角自主边界：禁止擅自替主角做出重大抉择、生死决定或不可逆关系定性；遇重大分支时停在抉择瞬间并上报刹车信号。',
+    '- 叙事与群像推演准则：',
+    '  1. **多视角与多人物联动**：围绕主线与人物核心冲突推进，避免单视角原地打转；鼓励提出有趣、有戏剧张力且合乎世界观的新剧情发展。',
+    '  2. **角色自主能动性**：鼓励剧中人物（而不是总是被动等待 User 发号施令）基于自身性格、欲望、立场与利益，主动独立做出决定、采取行动、推动甚至改变剧情走向。',
+    '  3. **四条铁律禁区**：严禁性格 OOC；严禁角色全知（每个角色只能依据自身亲见、亲闻或合理推断的信息行动，绝不隔空读心或共享上帝视角）；严禁时间线/规则/设定逻辑冲突；严禁替 User 擅自做出重大不可逆抉择（遇重大分支停在抉择瞬间并刹车）。',
+    '  4. **成熟/NSFW 内容原则**：符合剧情发展与预设基调时不刻意回避或生硬打断，但绝不可因 NSFW 而脱离主线，更不可因此导致性格 OOC、角色全知或逻辑崩坏。',
     '- 提交流程（主窗口零正文隔离协议）：调用 `story_commit_turn` 提交完整正文时，务必同时填写中性调度字段 `focusRole`、`neutralBrief`（15~30字纯中性脱敏进度标签，严禁含敏感词或露骨细节）以及 `brakeSignal`（`"none"` / `"goal_reached"` / `"major_choice"` / `"critical_dice"` / `"redline"`）。完成后向主导演仅回复 1 行中性楼层索引！',
   );
 

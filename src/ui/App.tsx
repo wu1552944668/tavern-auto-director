@@ -1660,10 +1660,10 @@ export function AppView() {
                     onChange={(e) => setAutoRandomIntensity(e.target.value as 'off' | 'low' | 'medium' | 'high')}
                     title="密码学真随机 1d100 意外事件档位"
                   >
-                    <option value="off">🎲 随机事件：关</option>
-                    <option value="low">🎲 随机：轻度日常</option>
-                    <option value="medium">🎲 随机：标准跑团</option>
-                    <option value="high">🎲 随机：高能安科</option>
+                    <option value="off">🎲 随机：关 (0%)</option>
+                    <option value="low">🎲 随机：轻度 12%（不刹车）</option>
+                    <option value="medium">🎲 随机：标准 36%（极值刹车）</option>
+                    <option value="high">🎲 随机：高能 56%（安科向）</option>
                   </select>
                   <select
                     className="input"

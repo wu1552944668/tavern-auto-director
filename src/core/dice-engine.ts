@@ -24,38 +24,11 @@ export function rollDice(sides = 100, count = 1): RollDiceResult {
   return { sides: safeSides, count: safeCount, rolls, total };
 }
 
-const TWIST_SPARKS = [
-  '突如其来的环境或天气变化打破了原有节奏',
-  '一件被忽略的小物品、消息或意外来客插入当前场景',
-  '原本顺利的计划出现了一个需要即时应对的小乌龙或小阻碍',
-  '旁观者或第三方无意间的一句话引发了新的悬念或误会',
-  '时间压力或突发状况迫使角色临时调整行动',
-];
-
-const BOON_SPARKS = [
-  '机缘巧合下发现了一条有用的线索、共同话题或隐藏细节',
-  '环境氛围恰到好处地助推了角色之间的默契与进展',
-  '原本棘手的小问题意外迎刃而解，甚至带来额外收获',
-  '角色灵机一动或恰好遇到善意的助攻，让局势朝有利方向倾斜',
-];
-
-const CRIT_FAIL_SPARKS = [
-  '发生了一个超出预期的突发危机、重大失误或关键计划受挫',
-  '隐藏的矛盾、秘密或外部突发变故突然引爆，局势急转直下',
-];
-
-const CRIT_SUCCESS_SPARKS = [
-  '迎来令人惊喜的关键突破、绝佳契机或高光转折',
-  '意想不到的神来之笔让局势豁然开朗，开启全新的高价值分支',
-];
-
-function pickSpark(pool: string[]): string {
-  return pool[crypto.randomInt(0, pool.length)];
-}
-
 /**
  * Evaluates a 1d100 roll against the selected random event intensity.
- * Supports an optional deterministic `forcedRoll` for unit testing.
+ * IMPORTANT: Never injects generic cliché tropes (e.g. "sudden rain" or "random stranger").
+ * Instead, emits pure fate polarity & intensity so the writer derives organic events strictly
+ * from the active worldbook, canon rules, character motives, and existing plot conflicts.
  */
 export function rollAutoTurnEvent(
   intensity: RandomIntensity,
@@ -73,65 +46,66 @@ export function rollAutoTurnEvent(
 
   let tier: DiceTier = 'normal';
   let label = '常规推进';
-  let directive = '按原定节拍顺畅自然地推进剧情，无需强行制造意外。';
+  let directive =
+    '命运平稳：严格顺应当前人物性格、各自信息差与主线冲突自然演进，无需强行制造外部巧合。';
   let triggersBrake = false;
   let suggestNarratorTurn = false;
 
   if (intensity === 'low') {
     if (roll <= 6) {
       tier = 'minor_twist';
-      label = '日常小插曲';
-      directive = `【真随机事件 · 1d100=${roll}（日常小插曲）】${pickSpark(TWIST_SPARKS)}。保持轻松自然，贴合当前世界观。`;
+      label = '轻微阻力 · 暗流';
+      directive = `命运微偏负向（1d100=${roll}）：必须从当前世界观规则、已有伏笔或某位角色基于自身立场的独立行动中，自然衍生出一处轻微阻力、误判或微妙摩擦（严禁套用无关巧合或天降事件）。`;
       suggestNarratorTurn = roll <= 2;
     } else if (roll >= 95) {
       tier = 'minor_boon';
-      label = '意外小契机';
-      directive = `【真随机事件 · 1d100=${roll}（意外小契机）】${pickSpark(BOON_SPARKS)}。自然融入当前互动。`;
+      label = '意外契机 · 助力';
+      directive = `命运微偏正向（1d100=${roll}）：必须从当前世界观、人物关系或既有线索中，自然浮现一处合理契机、关键细节或出人意料的默契助力（严禁违背人设或角色全知）。`;
     }
   } else if (intensity === 'medium') {
     if (roll <= 5) {
       tier = 'crit_fail';
-      label = '大失败 · 突发变故';
-      directive = `【真随机大失败 · 1d100=${roll}】${pickSpark(CRIT_FAIL_SPARKS)}。充分演绎意外后果，并在结尾将应对选择权留给主角（本轮结束后应触发刹车）。`;
+      label = '大失败 · 局势骤变';
+      directive = `命运重大负向转折（1d100=${roll}）：基于当前世界书的底层矛盾、对手/第三方势力的暗线布局或人物性格缺陷引发的连锁后果，引爆一场逻辑自洽的重大挫折或危机；充分呈现多方反应后，在关键应对瞬间刹车交还选择权。`;
       triggersBrake = stopOnCrit;
       suggestNarratorTurn = true;
     } else if (roll <= 18) {
       tier = 'minor_twist';
-      label = '突发小变故';
-      directive = `【真随机事件 · 1d100=${roll}（突发小变故）】${pickSpark(TWIST_SPARKS)}。让角色对这一变化做出真实反应。`;
+      label = '阻力与变数';
+      directive = `命运负向波动（1d100=${roll}）：由场上或暗线人物的独立决策、世界观既定限制或既有矛盾发酵，带来一个需要正面应对的新阻碍或冲突升级（严格保持角色信息差与逻辑自洽）。`;
       suggestNarratorTurn = roll <= 10;
     } else if (roll >= 96) {
       tier = 'crit_success';
-      label = '大成功 · 绝佳转折';
-      directive = `【真随机大成功 · 1d100=${roll}】${pickSpark(CRIT_SUCCESS_SPARKS)}。演绎高光契机，并在结尾给出值得玩家亲自拍板的新机会（本轮结束后应触发刹车）。`;
+      label = '大成功 · 关键破局';
+      directive = `命运重大正向转折（1d100=${roll}）：经由人物符合性格的主动抉择、巧妙联动或长线伏笔兑现，促成一次令人拍案叫绝的关键突破或高价值转机；清晰展现新局面后刹车交还选择权。`;
       triggersBrake = stopOnCrit;
     } else if (roll >= 83) {
       tier = 'minor_boon';
-      label = '意外契机';
-      directive = `【真随机事件 · 1d100=${roll}（意外契机）】${pickSpark(BOON_SPARKS)}。`;
+      label = '契机与转机';
+      directive = `命运正向波动（1d100=${roll}）：由某位角色主动采取的合理行动或既有线索的自然交汇，为当前主线/冲突打开一个有趣的新切入点或有利局势。`;
     }
   } else {
-    // high intensity (Anko / TRPG dramatic mode)
+    // high intensity (Anko / high-drama causal mode)
     if (roll <= 8) {
       tier = 'crit_fail';
       label = '大失败 · 高能危机';
-      directive = `【真随机大失败 · 1d100=${roll}】${pickSpark(CRIT_FAIL_SPARKS)}。强烈转折后交还控制权给主角（本轮结束后应触发刹车）。`;
+      directive = `命运剧烈负向转折（1d100=${roll}）：将当前世界观与多方势力/人物矛盾推向爆发点，引发逻辑严密的突发危机或重大失控；严禁为制造戏剧性而 OOC，呈现震撼后果后立刻刹车交还控制权。`;
       triggersBrake = stopOnCrit;
       suggestNarratorTurn = true;
     } else if (roll <= 28) {
       tier = 'minor_twist';
-      label = '意外事件';
-      directive = `【真随机事件 · 1d100=${roll}（意外事件）】${pickSpark(TWIST_SPARKS)}。制造鲜明的戏剧张力。`;
+      label = '强烈变数';
+      directive = `命运明显负向波动（1d100=${roll}）：让其他角色、阵营或世界观既定法则主动介入，打破现有平衡并制造鲜明的戏剧张力与新冲突（严守角色视角局限，绝不角色全知）。`;
       suggestNarratorTurn = roll <= 16;
     } else if (roll >= 93) {
       tier = 'crit_success';
-      label = '大成功 · 高光突破';
-      directive = `【真随机大成功 · 1d100=${roll}】${pickSpark(CRIT_SUCCESS_SPARKS)}。演绎关键突破后交还控制权给主角（本轮结束后应触发刹车）。`;
+      label = '大成功 · 高光破局';
+      directive = `命运剧烈正向转折（1d100=${roll}）：在完全符合人物性格与世界观逻辑的前提下，促成极具张力的关键破局或惊艳反转；开启全新主线分支后立刻刹车交还选择权。`;
       triggersBrake = stopOnCrit;
     } else if (roll >= 73) {
       tier = 'minor_boon';
-      label = '意外转机';
-      directive = `【真随机事件 · 1d100=${roll}（意外转机）】${pickSpark(BOON_SPARKS)}。`;
+      label = '强力转机';
+      directive = `命运明显正向波动（1d100=${roll}）：通过多人物联动或剧中角色出人意料却合情合理的主动决策，将局势推向更有趣、更具看点的新方向。`;
     }
   }
 
