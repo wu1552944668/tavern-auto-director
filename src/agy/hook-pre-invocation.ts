@@ -141,6 +141,19 @@ export function handlePreInvocation(
     return {};
   }
 
+  // Per-window `/forge` World-Forge Mode lifecycle (strictly isolated from `/rp` story-writer dispatch)
+  const forgeCmdMatch = /^\/forge(?:\s+(off|stop|exit|close))?(?:\s|$)/i.exec(lastUserInput);
+  if (forgeCmdMatch) {
+    const isForgeOff = Boolean(forgeCmdMatch[1]);
+    const session = storage.getSession(convId);
+    session.forgeModeActive = !isForgeOff;
+    if (!isForgeOff) {
+      session.rpModeActive = false;
+    }
+    storage.saveSession(session);
+    return {};
+  }
+
   // Skip other slash commands (e.g. /compact, /plan) so invoking a skill or command never triggers RP injection
   if (/^\/[a-z0-9_-]+(?:\s|$)/i.test(lastUserInput)) {
     return {};
@@ -151,6 +164,11 @@ export function handlePreInvocation(
   }
 
   const session = storage.getSession(convId);
+
+  // Strict isolation: windows bound to `/forge` NEVER trigger RP injection or story-writer dispatch
+  if (session.forgeModeActive) {
+    return {};
+  }
 
   const activeCtx = storage.resolveActiveContext(convId, config);
   if (!activeCtx.cardId) {

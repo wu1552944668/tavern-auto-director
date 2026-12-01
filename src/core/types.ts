@@ -318,6 +318,10 @@ export interface SessionRuntime {
   lastDispatchedStagedAt?: number;
   /** Per-conversation RP activation flag set by `/rp` and cleared by `/rp off`, keeping normal AGY chats 100% isolated */
   rpModeActive?: boolean;
+  /** Per-conversation World-Forge activation flag set by `/forge` and cleared by `/forge off` (strictly isolated from `/rp`) */
+  forgeModeActive?: boolean;
+  /** Active World-Forge project ID bound to this `/forge` window */
+  activeForgeProjectId?: string;
   /** Per-window independent card/slot/preset binding stored directly on this window's session file (zero config.json contention) */
   windowBinding?: WindowBinding;
   /** For a story-writer subagent session, records the parent RP conversationId it was dispatched from */

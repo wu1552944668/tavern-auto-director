@@ -24,6 +24,7 @@ import {
 } from '../core/mvu-engine.js';
 import { extractMemorySummary, resolveMemoryPluginConfig } from '../core/memory-engine.js';
 import { rollAutoTurnEvent, rollDice } from '../core/dice-engine.js';
+import { ForgeStore } from '../core/forge-engine.js';
 import {
   buildAutoTurnMeta,
   createAutoRunState,
@@ -47,6 +48,7 @@ const DEFAULT_SESSION_ID = 'default';
 
 const storage = new TavernStorage();
 const storyLog = new StoryLogStore(storage.rootDir);
+const forgeStore = new ForgeStore(storage.rootDir);
 
 function loadAppHtml(): string {
   const envPath = process.env.TAVERN_APP_HTML;
@@ -1289,6 +1291,295 @@ server.registerTool(
     return {
       content: [{ type: 'text', text: report }],
       structuredContent: { ok: true, report, autoRun: run },
+    };
+  },
+);
+
+// --- Isolated World-Forge Tools (/forge: Canon Research, What-If Divergence, Style/Character Restoration) ---
+
+server.registerTool(
+  'forge_init_project',
+  {
+    title: 'Initialize or Open World-Forge Project',
+    description:
+      'Create or update an isolated World-Forge project for canon-faithful worldbuilding, What-if divergence analysis, and style/character restoration. Completely separate from /rp story turns.',
+    inputSchema: {
+      id: z.string().optional(),
+      title: z.string().min(1),
+      mediaType: z.enum(['novel', 'manga', 'mixed']).optional(),
+      eraAndHistory: z.string().optional(),
+      themeAndTone: z.string().optional(),
+      sourceNotes: z.string().optional(),
+    },
+  },
+  async (args) => {
+    const meta = forgeStore.initProject(args);
+    return {
+      content: [
+        {
+          type: 'text',
+          text: `🛠️ 已打开设定工坊项目「${meta.title}」（id=${meta.id}, 媒介=${meta.mediaType}）。可继续沉淀考据档案或生成世界书/角色卡提案。`,
+        },
+      ],
+      structuredContent: { ok: true, project: meta },
+    };
+  },
+);
+
+server.registerTool(
+  'forge_save_artifact',
+  {
+    title: 'Save World-Forge Research Artifact',
+    description:
+      'Persist a structured research artifact under a World-Forge project: provenance (source chapter/comic index), canon (history/world rules), divergence (subjective/objective What-if causal chain & conflict resolution), style (prose style & theme bible), or character (voice/motivation/OOC guard).',
+    inputSchema: {
+      projectId: z.string().min(1),
+      id: z.string().optional(),
+      kind: z.enum(['provenance', 'canon', 'divergence', 'style', 'character']),
+      title: z.string().min(1),
+      content: z.string().min(1),
+      sourceRefs: z.array(z.string()).optional(),
+    },
+  },
+  async ({ projectId, id, kind, title, content, sourceRefs }) => {
+    const record = forgeStore.saveArtifact(projectId, { id, kind, title, content, sourceRefs });
+    return {
+      content: [
+        {
+          type: 'text',
+          text: `📚 已保存考据档案 [${kind}]「${record.title}」（id=${record.id}，${record.content.length} 字）。`,
+        },
+      ],
+      structuredContent: { ok: true, artifact: record },
+    };
+  },
+);
+
+server.registerTool(
+  'forge_get_project',
+  {
+    title: 'Read World-Forge Project & Artifacts',
+    description: 'Read project metadata, saved research artifacts, and pending/applied proposals.',
+    inputSchema: {
+      projectId: z.string().optional(),
+    },
+  },
+  async ({ projectId }) => {
+    if (!projectId) {
+      const projects = forgeStore.listProjects();
+      return {
+        content: [
+          {
+            type: 'text',
+            text: projects.length
+              ? `工坊项目列表：${projects.map((p) => `${p.title} (${p.id})`).join('、')}`
+              : '暂无工坊项目，请先调用 forge_init_project 创建。',
+          },
+        ],
+        structuredContent: { projects },
+      };
+    }
+    const proj = forgeStore.getProject(projectId);
+    if (!proj) {
+      return {
+        content: [{ type: 'text', text: `未找到工坊项目：${projectId}` }],
+        structuredContent: { ok: false, error: 'NOT_FOUND' },
+      };
+    }
+    return {
+      content: [
+        {
+          type: 'text',
+          text: `项目「${proj.meta.title}」：考据档案 ${proj.artifacts.length} 份，提案 ${proj.proposals.length} 份。`,
+        },
+      ],
+      structuredContent: { ok: true, ...proj },
+    };
+  },
+);
+
+server.registerTool(
+  'forge_stage_proposal',
+  {
+    title: 'Stage Lorebook or Character Card Proposal (Plan Phase)',
+    description:
+      'Compile and lint a previewable Lorebook (6-tier SillyTavern layout) or Character Card proposal WITHOUT overwriting live Tavern assets. Always present the summary and lint report to the user for approval before calling forge_apply_proposal.',
+    inputSchema: {
+      projectId: z.string().min(1),
+      targetType: z.enum(['lorebook', 'card']),
+      targetId: z.string().optional(),
+      targetName: z.string().min(1),
+      summary: z.string().min(1),
+      entries: z
+        .array(
+          z.object({
+            layer: z.enum(['character', 'world_canon', 'timeline', 'divergence', 'style_voice', 'arc_optional']),
+            comment: z.string().min(1),
+            content: z.string().min(1),
+            keys: z.array(z.string()).default([]),
+            secondaryKeys: z.array(z.string()).optional(),
+            constant: z.boolean().optional(),
+            enabled: z.boolean().optional(),
+            order: z.number().int().optional(),
+            depth: z.number().int().optional(),
+          }),
+        )
+        .optional(),
+      card: z
+        .object({
+          id: z.string().optional(),
+          name: z.string().min(1),
+          description: z.string(),
+          personality: z.string(),
+          scenario: z.string(),
+          firstMessage: z.string(),
+          alternateGreetings: z.array(z.string()).optional(),
+          messageExample: z.string().optional(),
+          systemPrompt: z.string().optional(),
+          postHistoryInstructions: z.string().optional(),
+          creatorNotes: z.string().optional(),
+          tags: z.array(z.string()).optional(),
+        })
+        .optional(),
+    },
+  },
+  async (args) => {
+    if (args.targetType === 'lorebook') {
+      const proposal = forgeStore.stageLorebookProposal({
+        projectId: args.projectId,
+        targetId: args.targetId,
+        targetName: args.targetName,
+        summary: args.summary,
+        entries: args.entries ?? [],
+      });
+      const warnText =
+        proposal.lintWarnings.length > 0
+          ? `\n⚠️ 体检提示（${proposal.lintWarnings.length} 条）：\n${proposal.lintWarnings.map((w) => `- [${w.severity}] ${w.message}`).join('\n')}`
+          : '\n✅ 世界书体检全部通过（无触发词冲突或预算超限）。';
+      return {
+        content: [
+          {
+            type: 'text',
+            text: `📋 已生成待审批世界书提案 ${proposal.id}（目标：${proposal.targetName}，共 ${proposal.lorebookEntries?.length ?? 0} 条词条）。${warnText}\n请向用户展示预览并等待批准后再调用 forge_apply_proposal。`,
+          },
+        ],
+        structuredContent: { ok: true, proposal },
+      };
+    }
+
+    if (!args.card) {
+      return {
+        content: [{ type: 'text', text: 'targetType="card" 时必须提供 card 字段。' }],
+        structuredContent: { ok: false, error: 'MISSING_CARD_DRAFT' },
+      };
+    }
+    const proposal = forgeStore.stageCardProposal({
+      projectId: args.projectId,
+      summary: args.summary,
+      card: args.card,
+    });
+    return {
+      content: [
+        {
+          type: 'text',
+          text: `📋 已生成待审批角色卡提案 ${proposal.id}（目标角色：${proposal.targetName}）。请向用户展示预览并等待批准后再调用 forge_apply_proposal。`,
+        },
+      ],
+      structuredContent: { ok: true, proposal },
+    };
+  },
+);
+
+server.registerTool(
+  'forge_apply_proposal',
+  {
+    title: 'Apply Approved World-Forge Proposal (With Automatic Backup)',
+    description:
+      'Applies an approved Forge proposal to live Tavern data (`data/lorebooks/` or `data/cards/`). Automatically backs up any existing target asset to `data/forge/<projectId>/backups/` before writing.',
+    inputSchema: {
+      projectId: z.string().min(1),
+      proposalId: z.string().min(1),
+    },
+  },
+  async ({ projectId, proposalId }) => {
+    const proposal = forgeStore.getProposal(projectId, proposalId);
+    if (!proposal) {
+      return {
+        content: [{ type: 'text', text: `未找到提案：${proposalId}` }],
+        structuredContent: { ok: false, error: 'PROPOSAL_NOT_FOUND' },
+      };
+    }
+
+    const now = new Date().toISOString();
+    if (proposal.targetType === 'lorebook') {
+      const existing = storage.getLorebook(proposal.targetId);
+      if (existing) {
+        proposal.backupPath = forgeStore.saveBackup(projectId, 'lorebook', proposal.targetId, existing);
+      }
+      const nextBook: Lorebook = {
+        id: proposal.targetId,
+        name: proposal.targetName,
+        scanDepth: existing?.scanDepth ?? 4,
+        tokenBudget: existing?.tokenBudget ?? 2048,
+        recursiveScanning: existing?.recursiveScanning ?? true,
+        maxRecursionSteps: existing?.maxRecursionSteps ?? 3,
+        entries: proposal.lorebookEntries ?? [],
+        importedAt: now,
+      };
+      storage.saveLorebook(nextBook);
+      proposal.status = 'applied';
+      proposal.appliedAt = now;
+      forgeStore.saveProposal(proposal);
+      return {
+        content: [
+          {
+            type: 'text',
+            text: `✅ 已将世界书「${nextBook.name}」（${nextBook.entries.length} 条词条）写入酒馆资产库（id=${nextBook.id}）${proposal.backupPath ? `，旧版已备份至 ${proposal.backupPath}` : ''}。隔壁 /rp 窗口勾选后下一轮即可生效！`,
+          },
+        ],
+        structuredContent: { ok: true, targetType: 'lorebook', targetId: nextBook.id, backupPath: proposal.backupPath ?? null },
+      };
+    }
+
+    if (!proposal.cardDraft) {
+      return {
+        content: [{ type: 'text', text: '提案缺少角色卡草案数据。' }],
+        structuredContent: { ok: false, error: 'INVALID_CARD_PROPOSAL' },
+      };
+    }
+    const existingCard = storage.getCard(proposal.targetId);
+    if (existingCard) {
+      proposal.backupPath = forgeStore.saveBackup(projectId, 'card', proposal.targetId, existingCard);
+    }
+    const nextCard: CharacterCard = {
+      ...(existingCard ?? {}),
+      id: proposal.targetId,
+      name: proposal.cardDraft.name,
+      description: proposal.cardDraft.description,
+      personality: proposal.cardDraft.personality,
+      scenario: proposal.cardDraft.scenario,
+      firstMessage: proposal.cardDraft.firstMessage,
+      alternateGreetings: proposal.cardDraft.alternateGreetings ?? existingCard?.alternateGreetings ?? [],
+      messageExample: proposal.cardDraft.messageExample ?? existingCard?.messageExample ?? '',
+      systemPrompt: proposal.cardDraft.systemPrompt ?? existingCard?.systemPrompt ?? '',
+      postHistoryInstructions:
+        proposal.cardDraft.postHistoryInstructions ?? existingCard?.postHistoryInstructions ?? '',
+      creatorNotes: proposal.cardDraft.creatorNotes ?? existingCard?.creatorNotes ?? '',
+      tags: proposal.cardDraft.tags ?? existingCard?.tags ?? [],
+      importedAt: now,
+    };
+    storage.saveCard(nextCard);
+    proposal.status = 'applied';
+    proposal.appliedAt = now;
+    forgeStore.saveProposal(proposal);
+    return {
+      content: [
+        {
+          type: 'text',
+          text: `✅ 已将角色卡「${nextCard.name}」写入酒馆资产库（id=${nextCard.id}）${proposal.backupPath ? `，旧版已备份至 ${proposal.backupPath}` : ''}。隔壁 /rp 窗口选择该卡后立刻生效！`,
+        },
+      ],
+      structuredContent: { ok: true, targetType: 'card', targetId: nextCard.id, backupPath: proposal.backupPath ?? null },
     };
   },
 );

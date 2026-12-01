@@ -2,6 +2,7 @@
 node_modules/
 dist/
 coverage/
+写卡助手/
 *.tsbuildinfo
 
 # Local runtime data & user private presets/cards
