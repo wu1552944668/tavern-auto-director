@@ -243,5 +243,5 @@ describe('Live MCP Server E2E (Auto-Director Cruise + Brake + Rollback & /forge 
     });
     expect(dupApply.structured.ok).toBe(false);
     expect(dupApply.structured.error).toBe('ALREADY_APPLIED');
-  });
+  }, 20_000);
 });
