@@ -165,6 +165,7 @@ export interface AutoTurnMeta {
   beatInstruction: string;
   guidelines: string[];
   redlines: string[];
+  toneTags?: string[];
   diceEvent?: DiceEventRecord;
 }
 
@@ -173,11 +174,32 @@ export interface AutoRunTurnSummary {
   floorNumber: number;
   focusRole: string;
   isNarratorTurn: boolean;
+  /** Cleaned prose character length for pure technical health check (zero prose in gatekeeper) */
+  charCount?: number;
   diceRoll?: number;
   diceTier?: DiceTier;
   diceLabel?: string;
   neutralBrief?: string;
   brakeReason?: AutoBrakeReason;
+}
+
+export interface CustomRandomEvent {
+  id: string;
+  title: string;
+  detail: string;
+  polarity?: 'twist' | 'boon' | 'neutral';
+  used?: boolean;
+}
+
+export interface DirectorChatMessage {
+  id: string;
+  role: 'user' | 'director';
+  content: string;
+  suggestedDirection?: string;
+  suggestedGuidelines?: string[];
+  suggestedRedlines?: string[];
+  suggestedEventPool?: CustomRandomEvent[];
+  createdAt: string;
 }
 
 export interface AutoRunState {
@@ -186,6 +208,7 @@ export interface AutoRunState {
   direction: string;
   guidelines: string[];
   redlines: string[];
+  toneTags?: string[];
   beats: string[];
   activeRoles: string[];
   turnMode: AutoTurnMode;
@@ -269,6 +292,8 @@ export interface PendingDirectorDispatch {
 /** One-time per-turn dispatch ticket stored as `dispatches/<ticket>.json` for lock-free concurrent multi-window RP */
 export interface DispatchTicket {
   ticket: string;
+  /** 'writer' (default) dispatches story-writer; 'director_advisor' dispatches read-only interactive Director Console */
+  ticketKind?: 'writer' | 'director_advisor';
   conversationId: string;
   cardId: string;
   slotId: string;
@@ -343,6 +368,12 @@ export interface SessionRuntime {
   autoRun?: AutoRunState;
   /** Pending Auto-Director turn metadata awaiting story_commit_turn from the spawned writer subagent */
   pendingAutoTurnMeta?: AutoTurnMeta;
+  /** Interactive Director Console conversation history (strictly isolated from story floors & main chat) */
+  directorChat?: DirectorChatMessage[];
+  /** Per-window selected story tone chips (inspired by ST-Director-Planner) */
+  directorToneTags?: string[];
+  /** Per-window custom random event pool generated/edited in Director Console (inspired by random-event-director) */
+  customEventPool?: CustomRandomEvent[];
 }
 
 export interface SessionSnapshot {

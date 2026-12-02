@@ -28,6 +28,7 @@ import { closeDanglingCotTags } from '../core/regex-engine.js';
 import { rollAutoTurnEvent, rollDice } from '../core/dice-engine.js';
 import { ForgeStore } from '../core/forge-engine.js';
 import {
+  applyCustomEventPoolToDice,
   buildAutoTurnMeta,
   createAutoRunState,
   describeBrakeReason,
@@ -431,6 +432,9 @@ function buildBootstrapPayload(opts?: {
     statData: session.statData ?? {},
     latestOptions: session.latestOptions,
     autoRun: session.autoRun ?? null,
+    directorChat: (session.directorChat ?? []).slice(-40),
+    directorToneTags: session.directorToneTags ?? [],
+    customEventPool: session.customEventPool ?? [],
     storyTurns: storyTurns.slice(-200).map(({ statData: _omitStat, ...slimTurn }) => slimTurn),
     chatSlots,
     activeChatSlot,
@@ -743,11 +747,17 @@ server.registerTool(
         effectiveBrake = 'max_turns';
       }
 
+      const proseCharCount = persistedNarrative
+        .replace(/<[^>]+>/g, '')
+        .replace(/\s+/g, '')
+        .length;
+
       run.turnSummaries.push({
         turnIndex: pendingAutoMeta.turnIndex,
         floorNumber: turn.index,
         focusRole: resolvedFocusRole || pendingAutoMeta.focusRole,
         isNarratorTurn: pendingAutoMeta.isNarratorTurn,
+        charCount: proseCharCount,
         diceRoll: pendingAutoMeta.diceEvent?.roll,
         diceTier: pendingAutoMeta.diceEvent?.tier,
         diceLabel: pendingAutoMeta.diceEvent?.label,
@@ -1177,9 +1187,16 @@ server.registerTool(
     }
 
     const nextTurnIndex = run.completedTurns + 1;
-    const diceEvent = rollAutoTurnEvent(run.randomIntensity, {
+    const rawDiceEvent = rollAutoTurnEvent(run.randomIntensity, {
       stopOnCriticalDice: run.stopOnCriticalDice,
     });
+    const poolDraw = applyCustomEventPoolToDice(rawDiceEvent, session.customEventPool);
+    const diceEvent = poolDraw.diceEvent;
+    if (poolDraw.pickedEventId && session.customEventPool) {
+      session.customEventPool = session.customEventPool.map((ev) =>
+        ev.id === poolDraw.pickedEventId ? { ...ev, used: true } : ev,
+      );
+    }
     const focus = selectFocusRoleForTurn(run, nextTurnIndex, {
       explicitFocusRole: focusRole,
       forceNarratorTurn,
@@ -1331,6 +1348,69 @@ server.registerTool(
         },
       ],
       structuredContent: summary,
+    };
+  },
+);
+
+server.registerTool(
+  'director_commit_reply',
+  {
+    title: 'Commit Interactive Director Console Reply (Read-Only Advisor)',
+    description:
+      'Used exclusively by the `director-advisor` subagent to deliver its full-context plot advice, optional blueprint direction/guidelines/redlines, or custom world-specific random event pool directly to the side-pane Director Console without touching story floors or leaking text to the main chat.',
+    inputSchema: {
+      conversationId: z.string().optional(),
+      reply: z.string().min(1),
+      suggestedDirection: z.string().optional(),
+      suggestedGuidelines: z.array(z.string()).optional(),
+      suggestedRedlines: z.array(z.string()).optional(),
+      suggestedEventPool: z
+        .array(
+          z.object({
+            id: z.string().optional(),
+            title: z.string().min(1),
+            detail: z.string().default(''),
+            polarity: z.enum(['twist', 'boon', 'neutral']).optional(),
+          }),
+        )
+        .optional(),
+    },
+  },
+  async (args) => {
+    const config = storage.getConfig();
+    const targetConvId = (args.conversationId && args.conversationId.trim()) || DEFAULT_SESSION_ID;
+    const activeCtx = storage.resolveActiveContext(targetConvId, config);
+    const session =
+      activeCtx.isWindowBound && targetConvId !== DEFAULT_SESSION_ID
+        ? storage.getSession(targetConvId)
+        : storage.getSession(DEFAULT_SESSION_ID);
+
+    const now = new Date().toISOString();
+    const normalizedPool = (args.suggestedEventPool ?? []).map((ev, idx) => ({
+      id: ev.id?.trim() || `ev_${Date.now()}_${idx}`,
+      title: ev.title.trim(),
+      detail: ev.detail.trim(),
+      polarity: ev.polarity ?? ('neutral' as const),
+      used: false,
+    }));
+
+    const msg = {
+      id: `dmsg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      role: 'director' as const,
+      content: args.reply.trim(),
+      suggestedDirection: args.suggestedDirection?.trim() || undefined,
+      suggestedGuidelines: args.suggestedGuidelines?.map((s) => s.trim()).filter(Boolean),
+      suggestedRedlines: args.suggestedRedlines?.map((s) => s.trim()).filter(Boolean),
+      suggestedEventPool: normalizedPool.length > 0 ? normalizedPool : undefined,
+      createdAt: now,
+    };
+
+    session.directorChat = [...(session.directorChat ?? []), msg].slice(-60);
+    storage.saveSession(session);
+
+    return {
+      content: [{ type: 'text', text: '🎬 导演参谋回复已送达侧边栏' }],
+      structuredContent: { ok: true, messageId: msg.id },
     };
   },
 );
@@ -1771,6 +1851,7 @@ server.registerTool(
         autoRunStatus: session.autoRun?.status ?? null,
         autoRunCompleted: session.autoRun?.completedTurns ?? 0,
         autoRunUpdatedAt: session.autoRun?.updatedAt ?? null,
+        directorChatCount: (session.directorChat ?? []).length,
       },
     };
   },
@@ -3302,6 +3383,7 @@ server.registerTool(
       direction: z.string().min(1),
       guidelines: z.array(z.string()).optional(),
       redlines: z.array(z.string()).optional(),
+      toneTags: z.array(z.string()).optional(),
       activeRoles: z.array(z.string()).optional(),
       turnMode: z.enum(['auto', 'fixed']).optional(),
       requestedTurns: z.number().int().min(1).max(12).optional(),
@@ -3350,6 +3432,7 @@ server.registerTool(
       direction: args.direction,
       guidelines: args.guidelines,
       redlines: args.redlines,
+      toneTags: args.toneTags ?? session.directorToneTags ?? [],
       activeRoles: args.activeRoles,
       defaultCharName: card.name,
       turnMode: args.turnMode ?? defaults?.turnMode ?? 'auto',
@@ -3371,6 +3454,114 @@ server.registerTool(
     return {
       content: [{ type: 'text', text: 'prepared' }],
       structuredContent: buildBootstrapPayload({ conversationId: args.conversationId }),
+    };
+  },
+);
+
+server.registerTool(
+  'story_app_stage_director_chat',
+  {
+    title: 'Stage Interactive Director Console Query',
+    description:
+      'Saves the user query privately into the side-pane Director Console history and issues a read-only `director_advisor` DispatchTicket so the main Gatekeeper only sees a minimal trigger token.',
+    inputSchema: {
+      conversationId: z.string().optional(),
+      message: z.string().min(1),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ conversationId, message }) => {
+    const config = storage.getConfig();
+    const targetConvId = (conversationId && conversationId.trim()) || DEFAULT_SESSION_ID;
+    const activeCtx = storage.resolveActiveContext(targetConvId, config);
+    const card = activeCtx.cardId ? storage.getCard(activeCtx.cardId) : null;
+    if (!card) {
+      return {
+        content: [{ type: 'text', text: 'no_active_card' }],
+        structuredContent: { ok: false, error: 'NO_ACTIVE_CARD' },
+      };
+    }
+
+    const session =
+      activeCtx.isWindowBound && targetConvId !== DEFAULT_SESSION_ID
+        ? storage.getSession(targetConvId)
+        : storage.getSession(DEFAULT_SESSION_ID);
+
+    const userMsg = {
+      id: `dmsg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      role: 'user' as const,
+      content: message.trim(),
+      createdAt: new Date().toISOString(),
+    };
+    session.directorChat = [...(session.directorChat ?? []), userMsg].slice(-60);
+    storage.saveSession(session);
+
+    const ticket = storage.createDispatchTicket({
+      ticketKind: 'director_advisor',
+      conversationId: targetConvId,
+      cardId: card.id,
+      slotId: activeCtx.slotId || 'default',
+      presetId: activeCtx.presetId ?? null,
+      input: message.trim(),
+      dispatchedAt: Date.now(),
+    });
+
+    return {
+      content: [{ type: 'text', text: 'staged' }],
+      structuredContent: {
+        ...buildBootstrapPayload({ conversationId }),
+        directorTicket: ticket.ticket,
+      },
+    };
+  },
+);
+
+server.registerTool(
+  'story_app_update_director_panel',
+  {
+    title: 'Update Director Console Tone Tags, Event Pool, or Clear Chat',
+    description: 'Persists per-window story tone chips, custom random event pool, or clears Director Console chat history.',
+    inputSchema: {
+      conversationId: z.string().optional(),
+      directorToneTags: z.array(z.string()).optional(),
+      customEventPool: z
+        .array(
+          z.object({
+            id: z.string(),
+            title: z.string(),
+            detail: z.string(),
+            polarity: z.enum(['twist', 'boon', 'neutral']).optional(),
+            used: z.boolean().optional(),
+          }),
+        )
+        .optional(),
+      clearDirectorChat: z.boolean().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ conversationId, directorToneTags, customEventPool, clearDirectorChat }) => {
+    const config = storage.getConfig();
+    const targetConvId = (conversationId && conversationId.trim()) || DEFAULT_SESSION_ID;
+    const activeCtx = storage.resolveActiveContext(targetConvId, config);
+    const session =
+      activeCtx.isWindowBound && targetConvId !== DEFAULT_SESSION_ID
+        ? storage.getSession(targetConvId)
+        : storage.getSession(DEFAULT_SESSION_ID);
+
+    if (directorToneTags !== undefined) {
+      session.directorToneTags = directorToneTags.map((s) => s.trim()).filter(Boolean);
+    }
+    if (customEventPool !== undefined) {
+      session.customEventPool = customEventPool;
+    }
+    if (clearDirectorChat) {
+      session.directorChat = [];
+    }
+    storage.saveSession(session);
+
+    return {
+      content: [{ type: 'text', text: 'updated' }],
+      structuredContent: buildBootstrapPayload({ conversationId }),
     };
   },
 );

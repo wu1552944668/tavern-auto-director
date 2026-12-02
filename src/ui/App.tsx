@@ -218,6 +218,36 @@ interface WindowBindingSummary {
   updatedAt: string;
 }
 
+interface CustomEventItem {
+  id: string;
+  title: string;
+  detail: string;
+  polarity?: 'twist' | 'boon' | 'neutral';
+  used?: boolean;
+}
+
+interface DirectorChatItem {
+  id: string;
+  role: 'user' | 'director';
+  content: string;
+  suggestedDirection?: string;
+  suggestedGuidelines?: string[];
+  suggestedRedlines?: string[];
+  suggestedEventPool?: CustomEventItem[];
+  createdAt: string;
+}
+
+const DIRECTOR_TONE_PRESETS = [
+  '群像正剧',
+  '慢热细腻',
+  '悬疑推理',
+  '权谋博弈',
+  '日常治愈',
+  '暗黑压抑',
+  '甜宠升温',
+  '节奏加快',
+];
+
 interface BootstrapData {
   config: TavernConfig;
   boundConversationId?: string | null;
@@ -231,6 +261,9 @@ interface BootstrapData {
   statData?: Record<string, unknown>;
   latestOptions: WaveOption[];
   autoRun?: AutoRunSummary | null;
+  directorChat?: DirectorChatItem[];
+  directorToneTags?: string[];
+  customEventPool?: CustomEventItem[];
   storyTurns: StoryTurnItem[];
   chatSlots?: ChatSlotSummary[];
   activeChatSlot?: string;
@@ -290,6 +323,9 @@ export function AppView() {
   const [editingSummaryTurnId, setEditingSummaryTurnId] = useState<string | null>(null);
   const [editingSummaryDraft, setEditingSummaryDraft] = useState<string>('');
   const [showAutoDirector, setShowAutoDirector] = useState<boolean>(false);
+  const [directorTab, setDirectorTab] = useState<'cruise' | 'chat'>('cruise');
+  const [directorInput, setDirectorInput] = useState<string>('');
+  const [directorSending, setDirectorSending] = useState<boolean>(false);
   const [autoDirection, setAutoDirection] = useState<string>('');
   const [autoGuidelines, setAutoGuidelines] = useState<string>('');
   const [autoRedlines, setAutoRedlines] = useState<string>('');
@@ -536,7 +572,8 @@ export function AppView() {
     turnCount: number;
     lastTurnId: string | null;
     autoRunUpdatedAt: string | null;
-  }>({ turnCount: 0, lastTurnId: null, autoRunUpdatedAt: null });
+    directorChatCount: number;
+  }>({ turnCount: 0, lastTurnId: null, autoRunUpdatedAt: null, directorChatCount: 0 });
 
   useEffect(() => {
     const turns = data?.storyTurns ?? [];
@@ -544,8 +581,9 @@ export function AppView() {
       turnCount: turns.length,
       lastTurnId: turns[turns.length - 1]?.turnId ?? null,
       autoRunUpdatedAt: data?.autoRun ? `${data.autoRun.runId}:${data.autoRun.status}:${data.autoRun.completedTurns}` : null,
+      directorChatCount: data?.directorChat?.length ?? 0,
     };
-  }, [data?.storyTurns, data?.autoRun]);
+  }, [data?.storyTurns, data?.autoRun, data?.directorChat]);
 
   useEffect(() => {
     if (tab !== 'chat' || editingTurnId || editingOpening) return;
@@ -569,6 +607,7 @@ export function AppView() {
               autoRunId?: string | null;
               autoRunStatus?: string | null;
               autoRunCompleted?: number;
+              directorChatCount?: number;
             }
           | undefined;
         if (!probe || cancelled) return;
@@ -580,7 +619,10 @@ export function AppView() {
           (typeof probe.turnCount === 'number' && probe.turnCount !== known.turnCount) ||
           (probe.lastTurnId && probe.lastTurnId !== known.lastTurnId);
         const hasAutoChange = probeAutoSig !== known.autoRunUpdatedAt;
-        if (hasNewFloor || hasAutoChange) {
+        const hasDirectorChatChange =
+          typeof probe.directorChatCount === 'number' &&
+          probe.directorChatCount !== known.directorChatCount;
+        if (hasNewFloor || hasAutoChange || hasDirectorChatChange) {
           const bootRes = await app.callServerTool({
             name: 'story_app_bootstrap',
             arguments: windowConvIdRef.current ? { conversationId: windowConvIdRef.current } : {},
@@ -588,6 +630,9 @@ export function AppView() {
           const sc = bootRes?.structuredContent as BootstrapData | undefined;
           if (!cancelled && sc && sc.config) {
             setData(sc);
+            if (hasDirectorChatChange) {
+              setDirectorSending(false);
+            }
             if (hasNewFloor) {
               setPendingSend(null);
               const latestIdx = sc.storyTurns?.[sc.storyTurns.length - 1]?.index;
@@ -1604,12 +1649,260 @@ export function AppView() {
                   fontSize: 12,
                 }}
               >
-                <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
-                  <span style={{ fontWeight: 600, color: '#c7d2fe' }}>🎬 自动导演控制台（主窗口零正文隔离）</span>
+                <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <span style={{ fontWeight: 600, color: '#c7d2fe' }}>🎬 导演控制台</span>
+                    <button
+                      className={`btn btn-xs ${directorTab === 'cruise' ? 'btn-primary' : ''}`}
+                      onClick={() => setDirectorTab('cruise')}
+                    >
+                      ▶ 自动推进
+                    </button>
+                    <button
+                      className={`btn btn-xs ${directorTab === 'chat' ? 'btn-primary' : ''}`}
+                      onClick={() => setDirectorTab('chat')}
+                    >
+                      💬 对话导演{(data.directorChat?.length ?? 0) > 0 ? ` (${data.directorChat!.length})` : ''}
+                    </button>
+                  </div>
                   <button className="btn btn-xs" onClick={() => setShowAutoDirector(false)}>
                     收起
                   </button>
                 </div>
+
+                {directorTab === 'chat' ? (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+                      {[
+                        {
+                          label: '🎲 生成专属事件池',
+                          prompt:
+                            '请结合当前角色卡、世界书与最新剧情，生成 5 个贴合当前世界观的专属随机事件（涵盖阻力变数与正向契机），并通过 suggestedEventPool 提交给我一键导入。',
+                        },
+                        {
+                          label: '🧭 讨论下一步走向',
+                          prompt:
+                            '请基于最新剧情楼层、角色动机与伏笔，分析接下来的 2~3 条高张力剧情走向，并给出 1 条最推荐的下一幕方向（通过 suggestedDirection 提供）。',
+                        },
+                        {
+                          label: '🔍 伏笔与 MVU 体检',
+                          prompt:
+                            '请检查当前 MVU 状态变量与近期楼层，列出尚未回收的伏笔、潜在逻辑风险以及各角色当前的信息差。',
+                        },
+                      ].map((q) => (
+                        <button
+                          key={q.label}
+                          className="btn btn-xs"
+                          disabled={!canMessage || directorSending}
+                          onClick={async () => {
+                            const app = appRef.current;
+                            if (!app) return;
+                            setDirectorSending(true);
+                            const res = (await callTool('story_app_stage_director_chat', {
+                              message: q.prompt,
+                            })) as (BootstrapData & { directorTicket?: string }) | undefined;
+                            const ticket = res?.directorTicket;
+                            if (ticket) {
+                              await app.sendMessage({
+                                role: 'user',
+                                content: [{ type: 'text', text: `[Gatekeeper] 派发导演参谋 [turn:${ticket}]` }],
+                              } as Parameters<App['sendMessage']>[0]);
+                              setStatusMsg('已唤醒全上下文对话导演，回复将自动送达本面板…');
+                            } else {
+                              setDirectorSending(false);
+                            }
+                          }}
+                        >
+                          {q.label}
+                        </button>
+                      ))}
+                      {(data.directorChat?.length ?? 0) > 0 && (
+                        <button
+                          className="btn btn-xs"
+                          onClick={() =>
+                            callTool('story_app_update_director_panel', { clearDirectorChat: true })
+                          }
+                        >
+                          清空记录
+                        </button>
+                      )}
+                    </div>
+
+                    <div
+                      style={{
+                        maxHeight: 220,
+                        overflowY: 'auto',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 6,
+                        padding: '4px 2px',
+                      }}
+                    >
+                      {(data.directorChat ?? []).length === 0 ? (
+                        <div className="muted" style={{ fontSize: 11, padding: '6px 2px' }}>
+                          独立全上下文导演参谋（读取角色卡 / 世界书 / MVU / 近期楼层，绝不写正文楼层）。可直接提问、商量幕纲或生成专属随机事件池。
+                        </div>
+                      ) : (
+                        (data.directorChat ?? []).map((m) => (
+                          <div
+                            key={m.id}
+                            style={{
+                              padding: '6px 8px',
+                              borderRadius: 6,
+                              background:
+                                m.role === 'user'
+                                  ? 'rgba(99,102,241,0.16)'
+                                  : 'rgba(30,41,59,0.8)',
+                              border: '1px solid rgba(148,163,184,0.18)',
+                              whiteSpace: 'pre-wrap',
+                              lineHeight: 1.55,
+                              fontSize: 11.5,
+                            }}
+                          >
+                            <div className="muted" style={{ fontSize: 10, marginBottom: 3 }}>
+                              {m.role === 'user' ? '你' : '🎬 导演参谋'}
+                            </div>
+                            <div>{m.content}</div>
+                            {(m.suggestedDirection || (m.suggestedEventPool?.length ?? 0) > 0) && (
+                              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 6 }}>
+                                {m.suggestedDirection && (
+                                  <button
+                                    className="btn btn-xs btn-primary"
+                                    onClick={() => {
+                                      setAutoDirection(m.suggestedDirection || '');
+                                      if (m.suggestedGuidelines?.length) {
+                                        setAutoGuidelines(m.suggestedGuidelines.join('，'));
+                                      }
+                                      if (m.suggestedRedlines?.length) {
+                                        setAutoRedlines(m.suggestedRedlines.join('，'));
+                                      }
+                                      setDirectorTab('cruise');
+                                      setStatusMsg('已将导演建议采纳到「自动推进」面板');
+                                    }}
+                                  >
+                                    📋 采纳为本幕方向
+                                  </button>
+                                )}
+                                {(m.suggestedEventPool?.length ?? 0) > 0 && (
+                                  <button
+                                    className="btn btn-xs btn-primary"
+                                    onClick={async () => {
+                                      await callTool('story_app_update_director_panel', {
+                                        customEventPool: m.suggestedEventPool,
+                                      });
+                                      setStatusMsg(
+                                        `已导入 ${m.suggestedEventPool!.length} 条专属随机事件到事件池`,
+                                      );
+                                    }}
+                                  >
+                                    🎲 导入 {m.suggestedEventPool!.length} 条专属事件池
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        ))
+                      )}
+                      {directorSending && (
+                        <div className="muted" style={{ fontSize: 11 }}>
+                          🎬 全上下文导演参谋正在思考中（回复将自动同步至此）…
+                        </div>
+                      )}
+                    </div>
+
+                    <div style={{ display: 'flex', gap: 6 }}>
+                      <input
+                        className="input"
+                        style={{ fontSize: 12, padding: '4px 8px', flex: 1 }}
+                        placeholder="向导演提问（例：她为什么隐瞒真相？下一幕怎么切视角？）"
+                        value={directorInput}
+                        disabled={!canMessage || directorSending}
+                        onChange={(e) => setDirectorInput(e.target.value)}
+                        onKeyDown={async (e) => {
+                          if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && directorInput.trim()) {
+                            e.preventDefault();
+                            const app = appRef.current;
+                            if (!app) return;
+                            const text = directorInput.trim();
+                            setDirectorInput('');
+                            setDirectorSending(true);
+                            const res = (await callTool('story_app_stage_director_chat', {
+                              message: text,
+                            })) as (BootstrapData & { directorTicket?: string }) | undefined;
+                            const ticket = res?.directorTicket;
+                            if (ticket) {
+                              await app.sendMessage({
+                                role: 'user',
+                                content: [{ type: 'text', text: `[Gatekeeper] 派发导演参谋 [turn:${ticket}]` }],
+                              } as Parameters<App['sendMessage']>[0]);
+                            } else {
+                              setDirectorSending(false);
+                            }
+                          }
+                        }}
+                      />
+                      <button
+                        className="btn btn-xs btn-primary"
+                        disabled={!canMessage || directorSending || !directorInput.trim()}
+                        onClick={async () => {
+                          const app = appRef.current;
+                          if (!app || !directorInput.trim()) return;
+                          const text = directorInput.trim();
+                          setDirectorInput('');
+                          setDirectorSending(true);
+                          const res = (await callTool('story_app_stage_director_chat', {
+                            message: text,
+                          })) as (BootstrapData & { directorTicket?: string }) | undefined;
+                          const ticket = res?.directorTicket;
+                          if (ticket) {
+                            await app.sendMessage({
+                              role: 'user',
+                              content: [{ type: 'text', text: `[Gatekeeper] 派发导演参谋 [turn:${ticket}]` }],
+                            } as Parameters<App['sendMessage']>[0]);
+                          } else {
+                            setDirectorSending(false);
+                          }
+                        }}
+                      >
+                        发送
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, alignItems: 'center' }}>
+                  <span className="muted" style={{ fontSize: 10 }}>基调：</span>
+                  {DIRECTOR_TONE_PRESETS.map((tag) => {
+                    const active = (data.directorToneTags ?? []).includes(tag);
+                    return (
+                      <button
+                        key={tag}
+                        className={`btn btn-xs ${active ? 'btn-primary' : ''}`}
+                        style={{ fontSize: 10, padding: '1px 6px' }}
+                        onClick={() => {
+                          const cur = data.directorToneTags ?? [];
+                          const next = active ? cur.filter((t) => t !== tag) : [...cur, tag];
+                          void callTool('story_app_update_director_panel', { directorToneTags: next });
+                        }}
+                      >
+                        {tag}
+                      </button>
+                    );
+                  })}
+                </div>
+                {(data.customEventPool?.length ?? 0) > 0 && (
+                  <div className="row" style={{ fontSize: 11, justifyContent: 'space-between', alignItems: 'center' }}>
+                    <span className="muted">
+                      🎲 专属事件池：{data.customEventPool!.filter((e) => !e.used).length}/{data.customEventPool!.length} 待触发（随机命中时优先从中抽选）
+                    </span>
+                    <button
+                      className="btn btn-xs"
+                      onClick={() => callTool('story_app_update_director_panel', { customEventPool: [] })}
+                    >
+                      清空池
+                    </button>
+                  </div>
+                )}
                 <input
                   className="input"
                   style={{ fontSize: 12, padding: '4px 8px' }}
@@ -1762,6 +2055,7 @@ export function AppView() {
                           direction: autoDirection.trim(),
                           guidelines: splitList(autoGuidelines),
                           redlines: splitList(autoRedlines),
+                          toneTags: data.directorToneTags ?? [],
                           activeRoles: splitList(autoRoles),
                           turnMode: autoTurnMode,
                           requestedTurns: autoTurnMode === 'fixed' ? autoTurnCount : undefined,
@@ -1777,13 +2071,15 @@ export function AppView() {
                           role: 'user',
                           content: [{ type: 'text', text: '[Auto-Director] 执行已就绪的自动推进' }],
                         } as Parameters<App['sendMessage']>[0]);
-                        setStatusMsg('蓝图已私密就绪并唤醒主导演，侧边栏将逐楼自动同步…');
+                        setStatusMsg('蓝图已私密就绪并唤醒守门员，侧边栏将逐楼自动同步…');
                       }}
                     >
                       ▶ 开始自动推进
                     </button>
                   </div>
                 </div>
+                  </>
+                )}
               </div>
             )}
             <div className="composer-row">
@@ -1829,9 +2125,9 @@ export function AppView() {
                 <button
                   className={`btn btn-xs ${showAutoDirector ? 'btn-primary' : ''}`}
                   onClick={() => setShowAutoDirector((v) => !v)}
-                  title="展开/收起自动导演控制台（定方向、轮数、真随机事件、一键回滚）"
+                  title="展开/收起导演控制台（对话导演参谋、故事基调、专属事件池、自动推进与一键回滚）"
                 >
-                  🎬 自动导演
+                  🎬 导演控制台
                 </button>
                 {activeCard && (data.chatSlots?.length ?? 0) > 0 && (
                   <select

@@ -4,6 +4,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { rollAutoTurnEvent, rollDice } from '../src/core/dice-engine.js';
 import {
+  applyCustomEventPoolToDice,
   buildAutoTurnMeta,
   createAutoRunState,
   formatNeutralAutoRunReport,
@@ -95,12 +96,26 @@ describe('Auto-Director Turn Planning, Focus Rotation & Ticket Injection', () =>
     const f3 = selectFocusRoleForTurn(run, 3);
     expect(f3).toEqual({ focusRole: '澪', isNarratorTurn: false });
 
+    run.turnSummaries[0].charCount = 1200;
+    run.turnSummaries[1].charCount = 1500;
+    run.turnSummaries[1].neutralBrief = '不应出现在守门员回执中的剧情摘要';
     run.status = 'paused';
     run.brakeReason = 'critical_dice';
     const report = formatNeutralAutoRunReport(run);
     expect(report).toContain('#3 ~ #4');
     expect(report).toContain('🎲 2');
+    expect(report).toContain('字数正常');
     expect(report).toContain('已刹车');
+    expect(report).not.toContain('不应出现在守门员回执中的剧情摘要');
+
+    // Custom event pool draw prioritizes matching polarity
+    const pool = [
+      { id: 'e1', title: '丘比暗中接触沙耶香', detail: '在医院走廊偶遇并提出契约诱惑', polarity: 'twist' as const, used: false },
+      { id: 'e2', title: '巴麻美主动来援', detail: '察觉异常魔力波动后赶到现场', polarity: 'boon' as const, used: false },
+    ];
+    const drawn = applyCustomEventPoolToDice(critEvent, pool);
+    expect(drawn.pickedEventId).toBe('e1');
+    expect(drawn.diceEvent?.directive).toContain('丘比暗中接触沙耶香');
   });
 
   it('injects Auto-Director beat & dice event into story-writer via DispatchTicket and supports rollback truncation', () => {

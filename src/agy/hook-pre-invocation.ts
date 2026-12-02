@@ -347,6 +347,27 @@ export function handlePreInvocation(
       dispatchedAt = now;
     }
 
+    // Direct routing for Interactive Director Advisor ticket triggered quietly from side-pane Director Console
+    const advisorTicketMatch = /^\[Gatekeeper\]\s*派发导演参谋\s*\[turn:([a-zA-Z0-9_-]+)\]/i.exec(
+      lastUserInput.trim(),
+    );
+    if (!hasFreshStagedInput && advisorTicketMatch) {
+      const ticketId = advisorTicketMatch[1];
+      session.lastUserInputHash = inputHash;
+      session.lastDispatchedUserStep = currentUserStepStamp ?? undefined;
+      storage.saveSession(session);
+      const modelTier = config.autoDirectorModel ?? 'inherit';
+      return {
+        injectSteps: [
+          {
+            systemMessage: {
+              systemMessage: `[Gatekeeper · Director Advisor Router] Delegate this read-only Director Console query via invoke_subagent(TypeName="director-advisor", Model="${modelTier}", Role="Director Advisor", Prompt="开始 [turn:${ticketId}]，请基于完整上下文回复玩家，并通过 director_commit_reply 提交至侧边栏导演控制台。"), wait for completion, call manage_subagents(Action="kill"), and reply with ONLY: 🎬 导演参谋回复已送达侧边栏.`,
+            },
+          },
+        ],
+      };
+    }
+
     // Allow explicit Auto-Director control commands (from chat or side-pane) to bypass single-turn ticket staging
     // so the main Director can invoke story_prepare_auto_run / story_stage_auto_turn / story_stop_auto_run directly.
     const isAutoDirectorControl =

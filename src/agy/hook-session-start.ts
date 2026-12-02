@@ -126,6 +126,48 @@ export function buildWriterTicketInjection(
     recentTurnTexts.push(ticket.input);
   }
 
+  if (ticket.ticketKind === 'director_advisor') {
+    const convArg = targetConvId !== 'default' ? `"conversationId": ${JSON.stringify(targetConvId)}, ` : '';
+    const recentDirectorHistory = (parentSession.directorChat ?? [])
+      .slice(-10)
+      .map((m) => `[${m.role === 'user' ? '玩家' : '导演参谋'}] ${m.content}`)
+      .join('\n\n');
+    const poolText = (parentSession.customEventPool ?? [])
+      .map((e, i) => `${i + 1}. [${e.used ? '已触发' : '待触发'}/${e.polarity ?? 'neutral'}] ${e.title}：${e.detail}`)
+      .join('\n');
+    const advisorBlocks = [
+      `[Interactive Director Console · 全上下文只读参谋模式]`,
+      `你是当前互动小说的「真正导演与剧情参谋」（拥有完整角色卡、世界书、MVU 状态与近期楼层上下文）。你正在右侧独立导演控制台与玩家对话，绝不直接推进或写入正文楼层！`,
+      `# 角色卡基础设定 (${card.name})\n${card.description || ''}\n性格：${card.personality || ''}\n场景：${card.scenario || ''}`,
+      lorebooks.length > 0
+        ? `# 已激活世界书概览\n${lorebooks.map((b) => `- ${b.name}（${b.entries.filter((e) => e.enabled).length} 条启用词条）`).join('\n')}`
+        : '',
+      Object.keys(parentSession.statData ?? {}).length > 0
+        ? `# 当前 MVU 状态变量\n\`\`\`json\n${JSON.stringify(parentSession.statData, null, 2).slice(0, 6000)}\n\`\`\``
+        : '',
+      resumedStoryBlock ? `# 近期剧情楼层（只读参考）\n${resumedStoryBlock.slice(-18000)}` : '',
+      (parentSession.directorToneTags ?? []).length > 0
+        ? `# 当前故事基调标签\n${parentSession.directorToneTags!.join('、')}`
+        : '',
+      poolText ? `# 当前专属随机事件池\n${poolText}` : '',
+      recentDirectorHistory ? `# 导演控制台历史对话\n${recentDirectorHistory}` : '',
+      `# 玩家本轮提问 / 讨论内容\n${ticket.input}`,
+      [
+        '[Director Advisor Delivery Contract]',
+        '1. 严禁调用 `story_commit_turn`！你只负责与玩家分析剧情、人物动机、伏笔、MVU 排查、共创幕纲或生成贴合当前世界观的「专属随机事件池」。',
+        '2. 将你的完整回复通过 `call_mcp_tool(ServerName="tavern-in-agy_tavern-in-agy", ToolName="director_commit_reply", Arguments={' + convArg + '"reply": "...", "suggestedDirection": "可选：若讨论出可执行方向", "suggestedGuidelines": ["可选"], "suggestedRedlines": ["可选"], "suggestedEventPool": [{"title": "...", "detail": "...", "polarity": "twist|boon|neutral"}]})` 提交至侧边栏。',
+        '3. 提交成功后，向左侧守门员仅回复一行极简确认：`🎬 导演参谋回复已送达侧边栏`（严禁在主对话复述回复内容）。',
+      ].join('\n'),
+    ].filter(Boolean);
+
+    const chunks = splitIntoInjectChunks(advisorBlocks.join('\n\n---\n\n'), 20480);
+    return {
+      injectSteps: chunks.map((chunk) => ({
+        systemMessage: { systemMessage: chunk },
+      })),
+    };
+  }
+
   const bundle = assembleSessionStart({
     config,
     card,

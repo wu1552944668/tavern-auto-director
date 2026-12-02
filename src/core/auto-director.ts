@@ -6,6 +6,7 @@ import type {
   AutoTurnMeta,
   AutoTurnMode,
   AutoWriterModel,
+  CustomRandomEvent,
   DiceEventRecord,
   RandomIntensity,
 } from './types.js';
@@ -16,6 +17,7 @@ export interface PrepareAutoRunParams {
   direction: string;
   guidelines?: string[];
   redlines?: string[];
+  toneTags?: string[];
   beats?: string[];
   activeRoles?: string[];
   defaultCharName: string;
@@ -83,6 +85,7 @@ export function createAutoRunState(params: PrepareAutoRunParams): AutoRunState {
   const now = new Date().toISOString();
   const guidelines = cleanList(params.guidelines);
   const redlines = cleanList(params.redlines);
+  const toneTags = cleanList(params.toneTags);
   const beats = cleanList(params.beats);
   const rawRoles = cleanList(params.activeRoles);
   const activeRoles = rawRoles.length > 0 ? rawRoles : [params.defaultCharName || '主角团'];
@@ -107,6 +110,7 @@ export function createAutoRunState(params: PrepareAutoRunParams): AutoRunState {
     direction: params.direction.trim(),
     guidelines,
     redlines,
+    toneTags,
     beats,
     activeRoles,
     turnMode,
@@ -187,7 +191,39 @@ export function buildAutoTurnMeta(params: {
     beatInstruction: params.beatInstruction?.trim() || fallbackBeat,
     guidelines: run.guidelines,
     redlines: run.redlines,
+    toneTags: run.toneTags,
     diceEvent,
+  };
+}
+
+/**
+ * Draws a world-specific random event from the user's Director Console custom event pool
+ * when a non-normal dice tier is rolled, returning the updated DiceEventRecord + picked event id.
+ */
+export function applyCustomEventPoolToDice(
+  diceEvent: DiceEventRecord | undefined,
+  pool: CustomRandomEvent[] | undefined,
+): { diceEvent: DiceEventRecord | undefined; pickedEventId?: string } {
+  if (!diceEvent || diceEvent.tier === 'normal' || !pool || pool.length === 0) {
+    return { diceEvent };
+  }
+  const available = pool.filter((e) => !e.used && e.title.trim());
+  if (available.length === 0) {
+    return { diceEvent };
+  }
+  const wantPolarity =
+    diceEvent.tier === 'crit_fail' || diceEvent.tier === 'minor_twist' ? 'twist' : 'boon';
+  const matched = available.filter((e) => e.polarity === wantPolarity || !e.polarity || e.polarity === 'neutral');
+  const candidates = matched.length > 0 ? matched : available;
+  const picked = candidates[crypto.randomInt(0, candidates.length)];
+
+  return {
+    pickedEventId: picked.id,
+    diceEvent: {
+      ...diceEvent,
+      label: `${diceEvent.label} · ${picked.title}`,
+      directive: `【专属事件池真随机抽选 · 1d100=${diceEvent.roll}】事件「${picked.title}」：${picked.detail || picked.title}。请严格结合当前人物性格、信息差与世界观逻辑自然演绎此变数${diceEvent.triggersBrake ? '，并在关键转折处刹车交还选择权' : ''}。`,
+    },
   };
 }
 
@@ -213,6 +249,9 @@ export function formatAutoTurnPromptBlock(meta: AutoTurnMeta): string {
     lines.push(`  → 因果演绎要求：${meta.diceEvent.directive}`);
   }
 
+  if (meta.toneTags && meta.toneTags.length > 0) {
+    lines.push(`- 故事基调与倾向：${meta.toneTags.join('、')}`);
+  }
   if (meta.guidelines.length > 0) {
     lines.push(`- 导演注意事项：${meta.guidelines.join('；')}`);
   }
@@ -247,12 +286,12 @@ export function describeBrakeReason(reason: AutoBrakeReason): string {
 }
 
 /**
- * Formats a strictly neutral, prose-free summary for the main chat window (zero NSFW/prose leakage).
+ * Formats a strictly technical, zero-prose, zero-summary telemetry receipt for the main Gatekeeper window.
  */
 export function formatNeutralAutoRunReport(run: AutoRunState): string {
   const count = run.turnSummaries.length;
   if (count === 0) {
-    return `🎬 自动导演已准备就绪（方向：${run.direction}｜预计 ${run.plannedTurns} 轮，上限 ${run.maxTurns} 轮｜随机档位：${run.randomIntensity}）。`;
+    return `🛡️ 守门员已就绪：预计 ${run.plannedTurns} 轮（上限 ${run.maxTurns} 轮）｜随机档位：${run.randomIntensity}。`;
   }
 
   const firstFloor = run.turnSummaries[0].floorNumber;
@@ -260,7 +299,20 @@ export function formatNeutralAutoRunReport(run: AutoRunState): string {
   const floorRange = firstFloor === lastFloor ? `#${firstFloor}` : `#${firstFloor} ~ #${lastFloor}`;
   const diceHighlights = run.turnSummaries
     .filter((t) => typeof t.diceRoll === 'number' && t.diceTier && t.diceTier !== 'normal')
-    .map((t) => `#${t.floorNumber}（🎲 ${t.diceRoll} · ${t.diceLabel}）`);
+    .map((t) => `#${t.floorNumber}（🎲 ${t.diceRoll}）`);
+
+  const charCounts = run.turnSummaries
+    .map((t) => ({ floor: t.floorNumber, chars: t.charCount }))
+    .filter((x): x is { floor: number; chars: number } => typeof x.chars === 'number');
+  let healthText = '正常写入';
+  if (charCounts.length > 0) {
+    const avg = Math.round(charCounts.reduce((s, x) => s + x.chars, 0) / charCounts.length);
+    const shortFloors = charCounts.filter((x) => x.chars < 200).map((x) => `#${x.floor}(${x.chars}字)`);
+    healthText =
+      shortFloors.length > 0
+        ? `⚠️ 存在偏短楼层：${shortFloors.join('、')}（其余均 ~${avg} 字）`
+        : `✅ 字数正常（均 ~${avg} 字）`;
+  }
 
   const statusTag =
     run.status === 'running'
@@ -268,18 +320,15 @@ export function formatNeutralAutoRunReport(run: AutoRunState): string {
       : `已刹车（${describeBrakeReason(run.brakeReason)}）`;
 
   const lines = [
-    `🎬 **自动导演战报**`,
-    `- **已落笔**：第 ${floorRange} 楼（共 ${count} 轮）｜**状态**：${statusTag}`,
+    `🛡️ **场务调度回执**`,
+    `- **落笔记录**：第 ${floorRange} 楼（共 ${count} 轮）｜**状态**：${statusTag}`,
+    `- **写入体检**：${healthText}`,
   ];
   if (diceHighlights.length > 0) {
-    lines.push(`- **🎲 随机事件**：${diceHighlights.join('、')}`);
-  }
-  const latest = run.turnSummaries[count - 1];
-  if (latest?.neutralBrief) {
-    lines.push(`- **📌 最新进度**：${latest.neutralBrief}`);
+    lines.push(`- **🎲 触发检定**：${diceHighlights.join('、')}`);
   }
   if (run.status !== 'running') {
-    lines.push('', '👉 详细正文与状态栏变化请前往侧边栏查看；如需回退可点侧边栏「一键回滚本段」。');
+    lines.push('', '👉 正文、剧情讨论与回滚请前往右侧「🎬 导演控制台」与侧边栏阅读。');
   }
   return lines.join('\n');
 }
