@@ -704,6 +704,8 @@ server.registerTool(
     if (pendingAutoMeta && session.autoRun && session.autoRun.runId === pendingAutoMeta.runId) {
       const run = session.autoRun;
       run.completedTurns += 1;
+      run.lastCommittedAt = Date.now();
+      run.retryCountForCurrentTurn = 0;
       run.updatedAt = new Date().toISOString();
 
       let effectiveBrake: AutoBrakeReason = computedBrake;
@@ -1103,9 +1105,10 @@ server.registerTool(
       beatInstruction: z.string().optional(),
       focusRole: z.string().optional(),
       forceNarratorTurn: z.boolean().optional(),
+      isRetry: z.boolean().optional(),
     },
   },
-  async ({ conversationId, beatInstruction, focusRole, forceNarratorTurn }) => {
+  async ({ conversationId, beatInstruction, focusRole, forceNarratorTurn, isRetry }) => {
     const config = storage.getConfig();
     const targetConvId = (conversationId && conversationId.trim()) || DEFAULT_SESSION_ID;
     const activeCtx = storage.resolveActiveContext(targetConvId, config);
@@ -1174,16 +1177,21 @@ server.registerTool(
       diceEvent,
     });
 
+    const stagedNow = Date.now();
     const ticket = storage.createDispatchTicket({
       conversationId: targetConvId,
       cardId: card.id,
       slotId: activeCtx.slotId || 'default',
       presetId: activeCtx.presetId ?? null,
       input: `[自动导演第 ${nextTurnIndex}/${run.plannedTurns} 轮 · 焦点：${focus.focusRole}] ${autoTurnMeta.beatInstruction}`,
-      dispatchedAt: Date.now(),
+      dispatchedAt: stagedNow,
       autoTurnMeta,
     });
 
+    run.lastStagedAt = stagedNow;
+    run.lastStagedTicket = ticket.ticket;
+    run.retryCountForCurrentTurn = isRetry ? (run.retryCountForCurrentTurn ?? 0) + 1 : 0;
+    run.updatedAt = new Date(stagedNow).toISOString();
     session.pendingAutoTurnMeta = autoTurnMeta;
     session.lastUserInputForCommit = undefined;
     session.directorTurnState = 'dispatched';
@@ -1216,6 +1224,96 @@ server.registerTool(
         isNarratorTurn: focus.isNarratorTurn,
         diceEvent: diceEvent ?? null,
       },
+    };
+  },
+);
+
+server.registerTool(
+  'story_check_auto_progress',
+  {
+    title: 'Check Auto-Director Progress (Metadata-Only Watchdog Probe)',
+    description:
+      'Pure metadata watchdog probe for Auto-Director turns. NEVER returns story prose or sensitive content. Reports whether the dispatched ticket was claimed, whether a floor was already committed, elapsed seconds, and a deterministic recommendedAction ("advance_next" | "wait_once_more" | "retry_turn" | "abort_stalled" | "already_braked").',
+    inputSchema: {
+      conversationId: z.string().optional(),
+    },
+  },
+  async ({ conversationId }) => {
+    const config = storage.getConfig();
+    const targetConvId = (conversationId && conversationId.trim()) || DEFAULT_SESSION_ID;
+    const activeCtx = storage.resolveActiveContext(targetConvId, config);
+    const session =
+      activeCtx.isWindowBound && targetConvId !== DEFAULT_SESSION_ID
+        ? storage.getSession(targetConvId)
+        : storage.getSession(DEFAULT_SESSION_ID);
+
+    const run = session.autoRun;
+    if (!run) {
+      return {
+        content: [{ type: 'text', text: '当前窗口没有活跃的自动导演任务。' }],
+        structuredContent: { hasActiveRun: false, recommendedAction: 'already_braked' },
+      };
+    }
+
+    const storyKey = getActiveStoryKey(config, targetConvId);
+    const turns = storyLog.readTurns(storyKey);
+    const lastFloorIndex = turns[turns.length - 1]?.index ?? 0;
+    const now = Date.now();
+    const stagedAt = run.lastStagedAt ?? 0;
+    const elapsedSec = stagedAt > 0 ? Math.max(0, Math.round((now - stagedAt) / 1000)) : 0;
+    const committedSinceStaged = Boolean(
+      stagedAt > 0 && run.lastCommittedAt && run.lastCommittedAt >= stagedAt,
+    );
+    const ticketStillUnclaimed = Boolean(
+      run.lastStagedTicket &&
+        fs.existsSync(path.join(storage.rootDir, 'dispatches', `${run.lastStagedTicket}.json`)),
+    );
+    const ticketClaimed = Boolean(run.lastStagedTicket && !ticketStillUnclaimed);
+    const retries = run.retryCountForCurrentTurn ?? 0;
+
+    let recommendedAction:
+      | 'advance_next'
+      | 'wait_once_more'
+      | 'retry_turn'
+      | 'abort_stalled'
+      | 'already_braked' = 'wait_once_more';
+
+    if (run.status !== 'running') {
+      recommendedAction = 'already_braked';
+    } else if (committedSinceStaged) {
+      recommendedAction = 'advance_next';
+    } else if (elapsedSec < 170 && ticketClaimed) {
+      recommendedAction = 'wait_once_more';
+    } else if (retries < 1) {
+      recommendedAction = 'retry_turn';
+    } else {
+      recommendedAction = 'abort_stalled';
+    }
+
+    const summary = {
+      hasActiveRun: true,
+      runId: run.runId,
+      status: run.status,
+      brakeReason: run.brakeReason,
+      completedTurns: run.completedTurns,
+      plannedTurns: run.plannedTurns,
+      maxTurns: run.maxTurns,
+      lastFloorIndex,
+      ticketClaimed,
+      committedSinceStaged,
+      elapsedSinceStagedSec: elapsedSec,
+      retryCountForCurrentTurn: retries,
+      recommendedAction,
+    };
+
+    return {
+      content: [
+        {
+          type: 'text',
+          text: `Watchdog Probe | status=${run.status} | turns=${run.completedTurns}/${run.plannedTurns} | floor=#${lastFloorIndex} | ticketClaimed=${ticketClaimed} | committedSinceStaged=${committedSinceStaged} | elapsed=${elapsedSec}s | retries=${retries} | recommendedAction=${recommendedAction}`,
+        },
+      ],
+      structuredContent: summary,
     };
   },
 );

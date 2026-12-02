@@ -199,6 +199,10 @@ export interface AutoRunState {
   stopOnCriticalDice: boolean;
   brakeReason: AutoBrakeReason;
   brakeNote?: string;
+  lastStagedAt?: number;
+  lastStagedTicket?: string;
+  lastCommittedAt?: number;
+  retryCountForCurrentTurn?: number;
   turnSummaries: AutoRunTurnSummary[];
   createdAt: string;
   updatedAt: string;

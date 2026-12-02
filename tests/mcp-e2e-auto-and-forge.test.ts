@@ -155,12 +155,21 @@ describe('Live MCP Server E2E (Auto-Director Cruise + Brake + Rollback & /forge 
 
     const commit1 = await client.callTool('story_commit_turn', {
       conversationId: 'conv_e2e',
-      narrative: '第一轮剧情正文。',
+      narrative: '第一轮剧情正文_绝不可出现在探针里。',
       focusRole: '黛玉',
       neutralBrief: '议定诗社题目',
       brakeSignal: 'none',
     });
     expect(commit1.text).toContain('AUTO-RUN CONTINUE');
+
+    // Watchdog probe after commit should report advance_next with ZERO prose leakage
+    const probeAfterCommit = await client.callTool('story_check_auto_progress', {
+      conversationId: 'conv_e2e',
+    });
+    expect(probeAfterCommit.structured.committedSinceStaged).toBe(true);
+    expect(probeAfterCommit.structured.recommendedAction).toBe('advance_next');
+    expect(probeAfterCommit.text).not.toContain('绝不可出现在探针里');
+    expect(JSON.stringify(probeAfterCommit.structured)).not.toContain('绝不可出现在探针里');
 
     const stage2 = await client.callTool('story_stage_auto_turn', { conversationId: 'conv_e2e' });
     expect(stage2.structured.status).toBe('staged');
