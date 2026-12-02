@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef } from 'react';
 import {
   buildHelperScriptsStageHtml,
   buildSandboxedSrcDoc,
@@ -8,6 +8,8 @@ import type { CardFrontendPayload } from './TavernFrontendHost';
 
 interface MvuZodRuntimeHostProps {
   frontend: CardFrontendPayload | null;
+  runtimeRevision?: number;
+  onReadyChange?: (ready: boolean) => void;
   statData: Record<string, unknown>;
   userName: string;
   chatSlot?: string;
@@ -26,6 +28,8 @@ interface MvuZodRuntimeHostProps {
  */
 export function MvuZodRuntimeHost({
   frontend,
+  runtimeRevision = 0,
+  onReadyChange,
   statData,
   userName,
   chatSlot,
@@ -51,18 +55,19 @@ export function MvuZodRuntimeHost({
   const scriptsSignature = useMemo(
     () =>
       frontend
-        ? `${frontend.cardId}:${enabledScripts.map((s) => `${s.name}:${s.content.length}`).join('|')}`
+        ? `${runtimeRevision}:${frontend.cardId}:${enabledScripts.map((s) => `${s.name}:${s.content.length}`).join('|')}`
         : '',
-    [frontend, enabledScripts],
+    [frontend, enabledScripts, runtimeRevision],
   );
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    onReadyChange?.(false);
     onSchemaCountChange?.(0);
     iframeLoadedRef.current = false;
     lastPushedJsonRef.current = '';
     prevTurnCountRef.current = storyTurns.length;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [scriptsSignature, onSchemaCountChange]);
+  }, [scriptsSignature, userName, onReadyChange, onSchemaCountChange]);
 
   useEffect(() => {
     const onMessage = (evt: MessageEvent) => {
@@ -186,6 +191,7 @@ export function MvuZodRuntimeHost({
       srcDoc={srcDoc}
       onLoad={() => {
         iframeLoadedRef.current = true;
+        onReadyChange?.(true);
         prevTurnCountRef.current = storyTurns.length;
         const latest = latestStatDataRef.current;
         const curJson = JSON.stringify(latest ?? {});

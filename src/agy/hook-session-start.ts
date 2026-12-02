@@ -86,8 +86,10 @@ export function buildWriterTicketInjection(
     ...(preset?.regexScripts ?? []),
     ...(card.regexScripts ?? []),
   ];
-  const pendingFork = storage.consumePendingFork();
-  if (pendingFork && pendingFork.cardId === card.id) {
+  const pendingForkNow = storage.peekPendingFork();
+  const pendingFork =
+    pendingForkNow && pendingForkNow.cardId === card.id ? storage.consumePendingFork() : null;
+  if (pendingFork) {
     writerSession.state = { ...writerSession.state, ...pendingFork.state };
     if (pendingFork.statData) {
       writerSession.statData = { ...pendingFork.statData };
@@ -144,6 +146,9 @@ export function buildWriterTicketInjection(
   writerSession.sessionStartPresetId = preset?.id ?? '';
   if (config.enablePostHistoryInjection) {
     writerSession.lastPostHistoryTurn = writerSession.turnCount + 1;
+  }
+  for (const key of bundle.triggeredLorebookKeys) {
+    writerSession.injectedLorebookTurns[key] = writerSession.turnCount + 1;
   }
   storage.saveSession(writerSession);
 
@@ -238,8 +243,10 @@ export function handleSessionStart(
     ...(preset?.regexScripts ?? []),
     ...(card.regexScripts ?? []),
   ];
-  const pendingFork = storage.consumePendingFork();
-  if (pendingFork && pendingFork.cardId === card.id) {
+  const pendingForkNow = storage.peekPendingFork();
+  const pendingFork =
+    pendingForkNow && pendingForkNow.cardId === card.id ? storage.consumePendingFork() : null;
+  if (pendingFork) {
     session.state = { ...session.state, ...pendingFork.state };
     if (pendingFork.statData) {
       session.statData = { ...pendingFork.statData };
@@ -291,6 +298,9 @@ export function handleSessionStart(
   session.sessionStartPresetId = preset?.id ?? '';
   if (config.enablePostHistoryInjection) {
     session.lastPostHistoryTurn = session.turnCount + 1;
+  }
+  for (const key of bundle.triggeredLorebookKeys) {
+    session.injectedLorebookTurns[key] = session.turnCount + 1;
   }
   storage.saveSession(session);
 

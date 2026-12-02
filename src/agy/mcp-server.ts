@@ -18,11 +18,13 @@ import {
 } from '../core/story-log.js';
 import {
   applyMvuUpdates,
+  computeMvuBlockSignature,
   extractInitVarFromLorebooks,
   extractInitVarFromText,
   mergeInitVarDefaults,
 } from '../core/mvu-engine.js';
 import { extractMemorySummary, resolveMemoryPluginConfig } from '../core/memory-engine.js';
+import { closeDanglingCotTags } from '../core/regex-engine.js';
 import { rollAutoTurnEvent, rollDice } from '../core/dice-engine.js';
 import { ForgeStore } from '../core/forge-engine.js';
 import {
@@ -322,6 +324,16 @@ function buildBootstrapPayload(opts?: {
         allGreetings,
         activeGreetingIndex,
         tags: c.tags,
+        charData: isActiveCard
+          ? {
+              name: c.name,
+              description: c.description,
+              personality: c.personality,
+              scenario: c.scenario,
+              first_mes: c.firstMessage,
+              tags: c.tags,
+            }
+          : undefined,
         avatarDataUrl,
         hasEmbeddedLorebook: Boolean(c.embeddedLorebook),
         embeddedLorebookName: c.embeddedLorebook?.name,
@@ -621,13 +633,18 @@ server.registerTool(
     }
     st.updatedAt = new Date().toISOString();
 
+    // Close any dangling CoT tags before MVU/memory extraction so mentions inside CoT never bridge across prose
+    const healedNarrativeInput = closeDanglingCotTags(args.narrative);
     // Apply generic MVU JSONPatch / _.set / _.add / _.insert / _.remove updates if present in narrative
     const activeCardForMvu = activeCtx.cardId ? storage.getCard(activeCtx.cardId) : null;
-    const mvuRes = applyMvuUpdates(session.statData ?? {}, args.narrative, {
+    const mvuRes = applyMvuUpdates(session.statData ?? {}, healedNarrativeInput, {
       userName: config.userName || 'User',
       charName: activeCardForMvu?.name,
     });
     session.statData = mvuRes.statData;
+    session.lastCommittedMvuSignature = `${activeCardForMvu?.id ?? 'none'}#${
+      activeCtx.slotId || config.activeChatSlots?.[activeCtx.cardId ?? ''] || 'default'
+    }|${computeMvuBlockSignature(healedNarrativeInput)}`;
 
     const normalizedOptions = (args.options ?? [])
       .map((o, idx) => {
@@ -653,7 +670,7 @@ server.registerTool(
     session.pendingAutoTurnMeta = undefined;
 
     const storyKey = getActiveStoryKey(config, targetConvId);
-    const cleanedNarrative = mvuRes.cleanedText || args.narrative;
+    const cleanedNarrative = mvuRes.cleanedText || healedNarrativeInput;
     const extractedMem = extractMemorySummary(cleanedNarrative);
     const persistedNarrative =
       extractedMem.matchedTag === 'memory_summary' ? extractedMem.strippedText : cleanedNarrative;

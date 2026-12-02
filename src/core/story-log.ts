@@ -78,7 +78,10 @@ export class StoryLogStore {
     const files = fs.existsSync(this.storiesDir) ? fs.readdirSync(this.storiesDir) : [];
 
     const slotIds = new Set<string>(['default']);
-    if (activeSlotId) slotIds.add(activeSlotId);
+    if (activeSlotId) {
+      const activePath = this.filePath(resolveStoryKey(cardId, activeSlotId));
+      if (fs.existsSync(activePath)) slotIds.add(activeSlotId);
+    }
 
     for (const f of files) {
       if (!f.endsWith('.jsonl')) continue;
@@ -226,6 +229,32 @@ export class StoryLogStore {
       this.rewrite(storyKey, turns);
     }
     return turns;
+  }
+
+  /**
+   * Counts non-empty JSONL turn lines by scanning raw UTF-8 bytes directly without JSON.parse.
+   */
+  countTurns(storyKey: string): number {
+    const p = this.filePath(storyKey);
+    if (!fs.existsSync(p)) return 0;
+    try {
+      const buf = fs.readFileSync(p);
+      let count = 0;
+      let hasNonWhitespace = false;
+      for (let i = 0; i < buf.length; i++) {
+        const b = buf[i];
+        if (b === 0x0a) {
+          if (hasNonWhitespace) count += 1;
+          hasNonWhitespace = false;
+        } else if (b !== 0x0d && b !== 0x20 && b !== 0x09) {
+          hasNonWhitespace = true;
+        }
+      }
+      if (hasNonWhitespace) count += 1;
+      return count;
+    } catch {
+      return 0;
+    }
   }
 
   /**

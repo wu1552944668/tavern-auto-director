@@ -198,6 +198,8 @@ export function parseCharacterCardJson(
   return {
     id: opts?.id ?? slugifyId(name),
     name,
+    creator: String(data.creator ?? obj.creator ?? '').trim() || undefined,
+    characterVersion: String(data.character_version ?? obj.character_version ?? '').trim() || undefined,
     description: String(data.description ?? ''),
     personality: String(data.personality ?? ''),
     scenario: String(data.scenario ?? ''),

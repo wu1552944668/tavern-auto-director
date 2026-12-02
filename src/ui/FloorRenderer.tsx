@@ -1,11 +1,17 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type { RegexScript } from '../core/types';
-import { applyRegexScripts, foldUnknownCustomTags, splitFloorSegments } from '../core/regex-engine';
+import {
+  applyRegexScripts,
+  closeDanglingCotTags,
+  foldUnknownCustomTags,
+  splitFloorSegments,
+} from '../core/regex-engine';
 import { extractMemorySummary, stripMemorySummaryTags } from '../core/memory-engine';
 import {
   buildProseBeautifierSrcDoc,
   buildSandboxedSrcDoc,
   parseSlashCommandAction,
+  type SandboxCharData,
   type SandboxWorldbookEntry,
   type SandboxWorldbookSnapshot,
 } from './sandbox-shim';
@@ -31,6 +37,10 @@ interface FloorRendererProps {
   worldbooks?: SandboxWorldbookSnapshot[];
   worldbookNames?: string[];
   charWorldbookName?: string | null;
+  /** Full card fields for the active card (backs `getCharData()` inside the sandbox). */
+  charData?: SandboxCharData;
+  /** Card extension payload (backs `getExtension()` inside the sandbox). */
+  customExtensions?: Record<string, unknown>;
   onSendMessage: (text: string) => void;
   onSetInput?: (text: string) => void;
   onUpdateStatData?: (nextStatData: Record<string, unknown>) => void;
@@ -86,6 +96,8 @@ function InlineRegexWidget({
   worldbooks,
   worldbookNames,
   charWorldbookName,
+  charData,
+  customExtensions,
   onSendMessage,
   onSetInput,
   onUpdateStatData,
@@ -106,6 +118,10 @@ function InlineRegexWidget({
   worldbooks?: SandboxWorldbookSnapshot[];
   worldbookNames?: string[];
   charWorldbookName?: string | null;
+  /** Full card fields for the active card (backs `getCharData()` inside the sandbox). */
+  charData?: SandboxCharData;
+  /** Card extension payload (backs `getExtension()` inside the sandbox). */
+  customExtensions?: Record<string, unknown>;
   onSendMessage: (text: string) => void;
   onSetInput?: (text: string) => void;
   onUpdateStatData?: (nextStatData: Record<string, unknown>) => void;
@@ -193,6 +209,12 @@ function InlineRegexWidget({
     }
   }, [worldbooks]);
 
+  // Stable key so a routine bootstrap refresh (which hands us fresh object identities) never
+  // rebuilds the iframe, while switching cards (new name / new extension keys) does.
+  const extKey = charData?.name
+    ? `${charData.name}|${Object.keys(customExtensions ?? {}).join(',')}`
+    : '';
+
   const srcDoc = useMemo(
     () =>
       buildSandboxedSrcDoc(html, {
@@ -208,10 +230,12 @@ function InlineRegexWidget({
         worldbooks,
         worldbookNames,
         charWorldbookName,
+        charData,
+        customExtensions,
       }),
     // Intentionally keep statData out of srcDoc deps so live updates flow via postMessage without flickering
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [html, widgetId, charName, userName, messageId, rawNarrative, greetings?.length, activeGreetingIndex],
+    [html, widgetId, charName, userName, messageId, rawNarrative, greetings?.length, activeGreetingIndex, extKey],
   );
 
   return (
@@ -359,6 +383,8 @@ export function FloorRenderer({
   worldbooks,
   worldbookNames,
   charWorldbookName,
+  charData,
+  customExtensions,
   onSendMessage,
   onSetInput,
   onUpdateStatData,
@@ -367,8 +393,9 @@ export function FloorRenderer({
   onSelectGreeting,
 }: FloorRendererProps) {
   const { cleanNarrative, resolvedSummary } = useMemo(() => {
-    const extracted = extractMemorySummary(narrative);
-    const cleaned = stripMemorySummaryTags(narrative);
+    const healed = closeDanglingCotTags(narrative);
+    const extracted = extractMemorySummary(healed);
+    const cleaned = stripMemorySummaryTags(healed);
     return {
       cleanNarrative: cleaned,
       resolvedSummary: (memorySummary && memorySummary.trim()) || extracted.summary || '',
@@ -465,6 +492,8 @@ export function FloorRenderer({
             worldbooks={worldbooks}
             worldbookNames={worldbookNames}
             charWorldbookName={charWorldbookName}
+            charData={charData}
+            customExtensions={customExtensions}
             onSendMessage={onSendMessage}
             onSetInput={onSetInput}
             onUpdateStatData={onUpdateStatData}

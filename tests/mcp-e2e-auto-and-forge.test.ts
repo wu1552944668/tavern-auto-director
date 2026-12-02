@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { execSync, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { afterEach, describe, expect, it } from 'vitest';
 import { TavernStorage } from '../src/core/storage.js';
 import { handlePreInvocation } from '../src/agy/hook-pre-invocation.js';
@@ -89,6 +89,9 @@ afterEach(() => {
 describe('Live MCP Server E2E (Auto-Director Cruise + Brake + Rollback & /forge Lint Gate)', () => {
   it('runs full Auto-Director cruise, enforces brake on major_choice, rolls back cleanly, and enforces /forge lint/idempotency gates', async () => {
     const serverEntry = path.resolve(process.cwd(), 'dist/agy/mcp-server.js');
+    if (!fs.existsSync(serverEntry)) {
+      execSync('npm run build:backend', { cwd: process.cwd(), stdio: 'pipe' });
+    }
     expect(fs.existsSync(serverEntry)).toBe(true);
 
     const dataDir = makeTempDir();

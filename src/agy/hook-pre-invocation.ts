@@ -7,7 +7,7 @@ import {
   hashText,
   splitIntoInjectChunks,
 } from '../core/prompt-assembler.js';
-import { applyMvuUpdates } from '../core/mvu-engine.js';
+import { applyMvuUpdates, computeMvuBlockSignature } from '../core/mvu-engine.js';
 import { StoryLogStore, resolveStoryKey } from '../core/story-log.js';
 import {
   extractWaveOptions,
@@ -186,6 +186,9 @@ export function handlePreInvocation(
   if (convId !== 'default' && !activeCtx.isWindowBound) {
     session.state = { ...session.state, ...shared.state };
     session.statData = { ...(shared.statData ?? {}) };
+    if (shared.lastCommittedMvuSignature) {
+      session.lastCommittedMvuSignature = shared.lastCommittedMvuSignature;
+    }
   }
 
   // Per-conversation isolation: only conversations explicitly bound via `/rp` (or having an active
@@ -425,12 +428,39 @@ export function handlePreInvocation(
     session.latestOptions = latestOptions;
   }
 
-  // If the previous assistant message emitted `<update>` / `<UpdateVariable>` in plain text, apply it to MVU statData
+  // Fallback ONLY: apply `<update>` blocks that `story_commit_turn` has not already applied,
+  // scoped by `cardId#slotId` so non-idempotent ops (`_.add` / `_.insert`) never double-apply
+  // and stale signatures from another card/slot never lock out a fresh playthrough.
+  const activeSlotForScope = activeCtx.slotId || config.activeChatSlots?.[card.id] || 'default';
+  const streamScope = `${card.id}#${activeSlotForScope}`;
+  const scopeSwitched = session.sessionStartCardId !== card.id;
+  const committedSig = session.lastCommittedMvuSignature ?? '';
+  const sigSep = committedSig.indexOf('|');
+  const committedScope = sigSep > 0 ? committedSig.slice(0, sigSep) : '';
+  const committedHash = sigSep > 0 ? committedSig.slice(sigSep + 1) : '';
   const lastText = transcriptTexts[transcriptTexts.length - 1];
-  if (lastText && /<update(?:variable)?>/i.test(lastText)) {
-    const mvuRes = applyMvuUpdates(session.statData, lastText);
-    if (mvuRes.appliedCount > 0) {
-      session.statData = mvuRes.statData;
+  const lastMvuSig = lastText ? computeMvuBlockSignature(lastText) : '';
+  const lastMvuKey = lastMvuSig ? `${streamScope}|${lastMvuSig}` : '';
+  const tailFromOtherScope =
+    Boolean(committedScope) &&
+    committedScope !== streamScope &&
+    Boolean(committedHash) &&
+    lastMvuSig === committedHash;
+  let clearedStaleCommittedSig = false;
+  if (!scopeSwitched && !tailFromOtherScope && lastText && lastMvuKey) {
+    if (committedScope && committedScope !== streamScope) {
+      session.lastCommittedMvuSignature = undefined;
+      clearedStaleCommittedSig = true;
+    }
+    const alreadyApplied =
+      lastMvuKey === session.lastCommittedMvuSignature ||
+      lastMvuKey === session.lastFallbackMvuSignature;
+    if (!alreadyApplied) {
+      const mvuRes = applyMvuUpdates(session.statData, lastText);
+      if (mvuRes.appliedCount > 0) {
+        session.statData = mvuRes.statData;
+        session.lastFallbackMvuSignature = lastMvuKey;
+      }
     }
   }
 
@@ -453,8 +483,10 @@ export function handlePreInvocation(
       ...(preset?.regexScripts ?? []),
       ...(card.regexScripts ?? []),
     ];
-    const pendingFork = storage.consumePendingFork();
-    if (pendingFork && pendingFork.cardId === card.id) {
+    const pendingForkNow = storage.peekPendingFork();
+    const pendingFork =
+      pendingForkNow && pendingForkNow.cardId === card.id ? storage.consumePendingFork() : null;
+    if (pendingFork) {
       session.state = { ...session.state, ...pendingFork.state };
       if (pendingFork.statData) {
         session.statData = { ...pendingFork.statData };
@@ -487,6 +519,7 @@ export function handlePreInvocation(
       lorebooks,
       session,
       resumedStoryBlock,
+      recentTurnTexts: scanMessages,
       slotId: activeCtx.slotId,
       commitConversationId: convId !== 'default' ? convId : undefined,
     });
@@ -496,6 +529,9 @@ export function handlePreInvocation(
     session.sessionStartPresetId = currentPresetId;
     if (config.enablePostHistoryInjection) {
       session.lastPostHistoryTurn = session.turnCount + 1;
+    }
+    for (const key of startBundle.triggeredLorebookKeys) {
+      session.injectedLorebookTurns[key] = session.turnCount + 1;
     }
     sessionStartPrefix = startBundle.systemMessage;
   }
@@ -527,6 +563,9 @@ export function handlePreInvocation(
   storage.saveSession(session);
   const sharedForCommit = storage.getSession('default');
   sharedForCommit.lastUserInputForCommit = lastUserInput;
+  if (clearedStaleCommittedSig && sharedForCommit.lastCommittedMvuSignature === committedSig) {
+    sharedForCommit.lastCommittedMvuSignature = undefined;
+  }
   storage.saveSession(sharedForCommit);
 
   const combinedMessage = [sessionStartPrefix, bundle.systemMessage]

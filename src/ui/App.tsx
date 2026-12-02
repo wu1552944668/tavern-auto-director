@@ -43,6 +43,14 @@ interface CardSummary {
   allGreetings?: string[];
   activeGreetingIndex?: number;
   tags: string[];
+  charData?: {
+    name: string;
+    description?: string;
+    personality?: string;
+    scenario?: string;
+    first_mes?: string;
+    tags?: string[];
+  };
   avatarDataUrl?: string;
   hasEmbeddedLorebook: boolean;
   embeddedLorebookName?: string;
@@ -255,6 +263,8 @@ export function AppView() {
   const sendingRef = useRef<boolean>(false);
   const pendingBaseLastTurnIdRef = useRef<string | null>(null);
   const [cardFrontend, setCardFrontend] = useState<CardFrontendPayload | null>(null);
+  const [runtimeRevision, setRuntimeRevision] = useState(0);
+  const [runtimeReady, setRuntimeReady] = useState(false);
   const [mvuSchemaCount, setMvuSchemaCount] = useState<number>(0);
   const [scriptErrors, setScriptErrors] = useState<Array<{ scriptName: string; message: string; at: string }>>([]);
   const [jumpingGreeting, setJumpingGreeting] = useState<boolean>(false);
@@ -940,6 +950,7 @@ export function AppView() {
   useEffect(() => {
     const hasAnyHelper =
       Boolean(activeCard?.hasHelperScripts) ||
+      Boolean(activeCard?.hasFrontendHtml) ||
       Boolean(activePreset?.helperScripts?.some((s) => s.enabled));
     if (!activeCard || !hasAnyHelper) {
       setMvuSchemaCount(0);
@@ -1088,6 +1099,8 @@ export function AppView() {
   return (
     <div className="app-shell" style={shellStyle}>
       <MvuZodRuntimeHost
+        runtimeRevision={runtimeRevision}
+        onReadyChange={setRuntimeReady}
         frontend={cardFrontend && activeCard && cardFrontend.cardId === activeCard.id ? cardFrontend : null}
         statData={data.statData ?? {}}
         userName={data.config.userName || 'User'}
@@ -1299,6 +1312,10 @@ export function AppView() {
                       activeGreetingIndex={gIdx}
                       worldbookNames={cardFrontend?.cardId === activeCard.id ? cardFrontend.worldbookNames : undefined}
                       charWorldbookName={cardFrontend?.cardId === activeCard.id ? cardFrontend.charWorldbookName : undefined}
+                      charData={activeCard.charData}
+                      customExtensions={
+                        cardFrontend?.cardId === activeCard.id ? cardFrontend.customExtensions : undefined
+                      }
                       onSendMessage={sendTextToChat}
                       onSetInput={(txt) => {
                         composerTextRef.current = txt;
@@ -1527,6 +1544,10 @@ export function AppView() {
                         storyTurns={data.storyTurns ?? []}
                         worldbookNames={cardFrontend?.cardId === activeCard?.id ? cardFrontend.worldbookNames : undefined}
                         charWorldbookName={cardFrontend?.cardId === activeCard?.id ? cardFrontend.charWorldbookName : undefined}
+                        charData={activeCard?.charData}
+                        customExtensions={
+                          cardFrontend?.cardId === activeCard?.id ? cardFrontend.customExtensions : undefined
+                        }
                         onSendMessage={sendTextToChat}
                         onSetInput={(txt) => {
                           composerTextRef.current = txt;
@@ -2883,6 +2904,8 @@ export function AppView() {
                 cardFrontend && cardFrontend.cardId === activeCard.id ? (
                   <TavernFrontendHost
                     frontend={cardFrontend}
+                    helperRuntimeReady={runtimeReady}
+                    onRestartHelperRuntime={() => setRuntimeRevision((revision) => revision + 1)}
                     statData={data.statData ?? {}}
                     userName={data.config.userName || 'User'}
                     storyTurns={data.storyTurns ?? []}

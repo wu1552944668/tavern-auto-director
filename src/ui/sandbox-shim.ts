@@ -1607,34 +1607,53 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       }
     } catch(e){}
   }
+  let measurementPending = false;
   function schedulePostH(){
-    postH();
-    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(postH);
-    setTimeout(postH, 80);
-    setTimeout(postH, 240);
-    setTimeout(postH, 450);
+    if (measurementPending) return;
+    measurementPending = true;
+    const measure = () => { measurementPending = false; postH(); };
+    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(measure);
+    else setTimeout(measure, 0);
   }
   window.addEventListener('load', schedulePostH);
+  window.addEventListener('resize', schedulePostH);
+  document.addEventListener('load', schedulePostH, true);
   document.addEventListener('click', schedulePostH, true);
-  document.addEventListener('transitionend', postH, true);
+  document.addEventListener('transitionend', schedulePostH, true);
+  document.addEventListener('animationend', schedulePostH, true);
   window.addEventListener('DOMContentLoaded', function(){
     if (document.body) {
-      if (typeof ResizeObserver !== 'undefined') {
-        const ro = new ResizeObserver(postH);
+      const ro = typeof ResizeObserver === 'function' ? new ResizeObserver(schedulePostH) : null;
+      let observing = false;
+      function updateSizeObserver(){
+        if (!ro) return;
+        // Nested card frames can set their own height inside a ResizeObserver. Observing
+        // their ancestors in the same delivery makes Chromium defer those notifications.
+        // Their height/style mutations already reach our outer MutationObserver.
+        const enabled = !document.body.querySelector('iframe');
+        if (enabled === observing) return;
+        observing = enabled;
+        if (!enabled) { ro.disconnect(); return; }
         ro.observe(document.body);
         for (let i = 0; i < document.body.children.length; i++){
           const el = document.body.children[i];
           if (el.tagName !== 'SCRIPT' && el.tagName !== 'STYLE') ro.observe(el);
         }
       }
+      updateSizeObserver();
       if (typeof MutationObserver !== 'undefined') {
-        new MutationObserver(schedulePostH).observe(document.body, {
+        new MutationObserver(records => {
+          if (records.some(record => record.type === 'childList')) updateSizeObserver();
+          schedulePostH();
+        }).observe(document.body, {
           childList: true,
           subtree: true,
+          characterData: true,
           attributes: true,
-          attributeFilter: ['class', 'style', 'open', 'hidden', 'aria-expanded'],
+          attributeFilter: ['class', 'style', 'height', 'width', 'open', 'hidden', 'aria-expanded'],
         });
       }
+      document.fonts?.addEventListener('loadingdone', schedulePostH);
     }
     schedulePostH();
   });

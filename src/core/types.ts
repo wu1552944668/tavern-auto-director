@@ -43,6 +43,8 @@ export interface TavernHelperScript {
 export interface CharacterCard {
   id: string;
   name: string;
+  creator?: string;
+  characterVersion?: string;
   description: string;
   personality: string;
   scenario: string;
@@ -310,6 +312,10 @@ export interface SessionRuntime {
   lastUserInputForCommit?: string;
   /** Tracks whether [Memory Summary Contract] has already been injected in this session */
   memoryContractInjected?: boolean;
+  /** Stream-scoped MVU signature (`${cardId}#${slotId}|${hash}`) of blocks applied by latest story_commit_turn */
+  lastCommittedMvuSignature?: string;
+  /** Stream-scoped signature of MVU blocks already applied by PreInvocation fallback */
+  lastFallbackMvuSignature?: string;
   /** Marks a subagent session unlocked by SessionStart as story-writer so PreInvocation never injects director prompts into it */
   isWriterSubagent?: boolean;
   /** Director Mode per-turn handshake state stored on the shared 'default' session to prevent duplicate dispatch on subagent wakeup */

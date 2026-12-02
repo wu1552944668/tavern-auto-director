@@ -1,5 +1,6 @@
 import { load as parseYaml } from 'js-yaml';
 import type { Lorebook } from './types.js';
+import { blankSpans, findProtectedSpans, removeSpans, type TextSpan } from './text-ranges.js';
 
 const UNSAFE_MERGE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
@@ -475,6 +476,9 @@ function applyJsonPatchOp(
     const idx = Number(last);
     if (Number.isNaN(idx)) return { applied: false, rejectedPath: op.path };
     if (op.op === 'add') {
+      // RFC 6902 array "add": `-` appends, any other token must be a non-negative index.
+      // A negative index would make `splice(-1, 0, v)` insert at the wrong position silently.
+      if (idx < 0) return { applied: false, rejectedPath: op.path };
       cur.splice(idx, 0, op.value);
       return { applied: true };
     }
@@ -507,6 +511,44 @@ export interface MvuUpdateResult {
   appliedCount: number;
   rejectedPaths: string[];
   cleanedText: string;
+}
+
+/** FNV-1a (32-bit) — dependency-free so this module stays browser-bundleable (no `node:crypto`). */
+function fnv1aHex(input: string): string {
+  let h = 2166136261;
+  for (let i = 0; i < input.length; i++) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(16).padStart(8, '0');
+}
+
+/**
+ * Stable signature of every executable `<update>` / `<UpdateVariable>` block in `text`.
+ *
+ * `story_commit_turn` and the PreInvocation fallback both call `applyMvuUpdates` on text that may
+ * describe the SAME payload. Signing only the update blocks (ignoring surrounding prose) lets both
+ * paths agree on "this payload was already applied" even when the transcript copy has extra wrapper
+ * text. Returns `''` when the text contains no closed MVU block, so callers can fail open.
+ */
+export function computeMvuBlockSignature(text: string): string {
+  if (!text || !/<(?:update|updatevariable)\b/i.test(text)) return '';
+  const protectedSpans = findProtectedSpans(text, {
+    cotBlocks: true,
+    fencedCode: true,
+    inlineCode: true,
+    allowFencedIf: (block) =>
+      /<(?:update|updatevariable)\b/i.test(block) && /<\/(?:update|updatevariable)>/i.test(block),
+  });
+  const scannable = blankSpans(text, protectedSpans);
+  const blockRegex = /<(updatevariable|update)\b[^>]*>((?:(?!<\1\b)[\s\S])*?)<\/\1>/gi;
+  const blocks: string[] = [];
+  let m: RegExpExecArray | null;
+  while ((m = blockRegex.exec(scannable)) !== null) {
+    blocks.push(text.slice(m.index, m.index + m[0].length));
+  }
+  if (blocks.length === 0) return '';
+  return fnv1aHex(blocks.join('\u0000'));
 }
 
 /**
@@ -664,35 +706,41 @@ export function applyMvuUpdates(
   let appliedCount = 0;
   const rejectedPaths: string[] = [];
 
-  // Protect thinking/CoT blocks and inline backtick tag mentions (e.g. `<UpdateVariable>` inside <think_nya>)
-  // so mentioning the tag name in self-check notes never swallows prose up to the real closing </UpdateVariable>.
-  const protectedBlocks: string[] = [];
-  const stashProtected = (m: string): string => {
-    const idx = protectedBlocks.length;
-    protectedBlocks.push(m);
-    return `\u0000MVU_PROTECTED_${idx}\u0000`;
-  };
-  const restoreProtected = (s: string): string =>
-    s.replace(/\u0000MVU_PROTECTED_(\d+)\u0000/g, (_m, idxStr: string) => protectedBlocks[Number(idxStr)] ?? '');
+  if (!text) {
+    return { statData: next, appliedCount: 0, rejectedPaths: [], cleanedText: '' };
+  }
 
-  const protectedText = text
-    .replace(
-      /<(think_nya|report_nya|thinking|thought|think|cot)(~?)\b[^>]*>[\s\S]*?<\/\1\2>/gi,
-      stashProtected,
-    )
-    .replace(/`[^`\n]*<\/?update(?:variable)?>[^`\n]*`/gi, stashProtected);
+  // Blank out CoT blocks, inline code, and non-MVU fenced code blocks with equal-length spaces
+  // so character offsets remain 1:1 with `text` and literal tag mentions never pair with real blocks.
+  const protectedSpans = findProtectedSpans(text, {
+    cotBlocks: true,
+    fencedCode: true,
+    inlineCode: true,
+    allowFencedIf: (block) =>
+      /<(?:update|updatevariable)\b/i.test(block) && /<\/(?:update|updatevariable)>/i.test(block),
+  });
+  const scannable = blankSpans(text, protectedSpans);
 
-  // Innermost-only match: forbid crossing another opening <update>/<UpdateVariable> tag
-  const blockRegex = /<(update(?:variable)?)>((?:(?!<update(?:variable)?>)[\s\S])*?)<\/\1>/gi;
+  // Match strict same-tag innermost blocks so `<update>` cannot be closed by `</UpdateVariable>`.
+  const blockRegex = /<(updatevariable|update)\b[^>]*>((?:(?!<\1\b)[\s\S])*?)<\/\1>/gi;
+  const removableSpans: TextSpan[] = [];
   let match: RegExpExecArray | null;
 
-  while ((match = blockRegex.exec(protectedText)) !== null) {
-    let body = restoreProtected(match[2]);
+  while ((match = blockRegex.exec(scannable)) !== null) {
+    const matchStart = match.index;
+    const matchEnd = matchStart + match[0].length;
+    removableSpans.push({ start: matchStart, end: matchEnd });
+
+    const openTagEnd = scannable.indexOf('>', matchStart) + 1;
+    const closeTagStart = matchEnd - (`</${match[1]}>`).length;
+    let body = text.slice(openTagEnd, closeTagStart);
     if (options?.userName) {
-      body = body.replace(/<user>|\{\{user\}\}/gi, options.userName);
+      const safeUser = options.userName;
+      body = body.replace(/<user>|\{\{user\}\}/gi, () => safeUser);
     }
     if (options?.charName) {
-      body = body.replace(/<char>|\{\{char\}\}/gi, options.charName);
+      const safeChar = options.charName;
+      body = body.replace(/<char>|\{\{char\}\}/gi, () => safeChar);
     }
 
     // 1. Try <JSONPatch> / <json_patch>, fenced json array, or balanced raw JSON array inside block
@@ -882,16 +930,11 @@ export function applyMvuUpdates(
     }
   }
 
-  // Strip MVU patch blocks from narrative; keep <StatusPlaceHolderImpl/> so card display regexes can render status bars
-  // (if no card regex consumes it, FloorRenderer's generic fallback cleanly strips leftover empty placeholders).
-  const cleanedText = restoreProtected(
-    protectedText.replace(
-      /<(update(?:variable)?)>((?:(?!<update(?:variable)?>)[\s\S])*?)<\/\1>/gi,
-      '',
-    ),
-  )
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
+  // Remove only the exact executable MVU block spans; leave untouched text intact when none matched.
+  const cleanedText =
+    removableSpans.length > 0
+      ? removeSpans(text, removableSpans).replace(/\n{3,}/g, '\n\n').trim()
+      : text;
 
   return {
     statData: next,

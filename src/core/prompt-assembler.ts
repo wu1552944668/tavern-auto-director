@@ -124,6 +124,7 @@ export interface SessionStartBundle {
     constantLorebookCount: number;
     initializedMvu: boolean;
   };
+  triggeredLorebookKeys: string[];
 }
 
 export function assembleSessionStart(params: {
@@ -389,6 +390,7 @@ export function assembleSessionStart(params: {
       constantLorebookCount: scan.constantBefore.length + scan.constantAfter.length,
       initializedMvu,
     },
+    triggeredLorebookKeys: scan.triggered.map((x) => x.entryKey),
   };
 }
 

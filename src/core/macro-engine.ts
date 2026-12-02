@@ -125,8 +125,13 @@ function evaluateMacroExpression(expr: string, ctx: MacroContext): string {
     return d.toTimeString().slice(0, 5);
   }
   if (lower === 'date' || lower === 'isodate') {
+    // Local calendar date (SillyTavern semantics). Using toISOString() would return the
+    // UTC date, which is off by one for UTC+ timezones between 00:00 and the UTC offset.
     const d = ctx.now ?? new Date();
-    return d.toISOString().slice(0, 10);
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${y}-${m}-${day}`;
   }
   if (lower === 'weekday') {
     const d = ctx.now ?? new Date();

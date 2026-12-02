@@ -1,4 +1,11 @@
 import type { MemoryPluginConfig, StoryTurn } from './types.js';
+import {
+  blankSpans,
+  findNestedTagSpans,
+  findProtectedSpans,
+  removeSpans,
+  type TextSpan,
+} from './text-ranges.js';
 
 export const DEFAULT_MEMORY_PLUGIN_CONFIG: MemoryPluginConfig = {
   enabled: false,
@@ -50,33 +57,19 @@ export function buildMemoryPromptInstruction(raw?: Partial<MemoryPluginConfig> |
   ].join('\n');
 }
 
-const THINKING_BLOCK_RE =
-  /<(think_nya|report_nya|thinking|thought|think|cot)(~?)\b[^>]*>[\s\S]*?<\/\1\2>/gi;
-const MEMORY_SUMMARY_RE =
-  /<memory_summary\b[^>]*>((?:(?!<memory_summary\b)[\s\S])*?)<\/memory_summary>/gi;
+const MEMORY_SUMMARY_RE = /<memory_summary\b[^>]*>((?:(?!<memory_summary\b)[\s\S])*?)<\/memory_summary>/gi;
 const COMPAT_SUMMARY_RES: Array<{ tag: string; re: RegExp }> = [
   { tag: 'wave_summary', re: /<wave_summary\b[^>]*>((?:(?!<wave_summary\b)[\s\S])*?)<\/wave_summary>/gi },
   { tag: 'summary', re: /<summary\b[^>]*>((?:(?!<summary\b)[\s\S])*?)<\/summary>/gi },
 ];
 
-function protectThinkingAndInlineCode(text: string): {
-  protectedText: string;
-  restore: (s: string) => string;
-} {
-  const blocks: string[] = [];
-  const stash = (m: string): string => {
-    const idx = blocks.length;
-    blocks.push(m);
-    return `\u0000MEM_PROTECTED_${idx}\u0000`;
-  };
-  const protectedText = text
-    .replace(THINKING_BLOCK_RE, stash)
-    .replace(/`[^`\n]*<\/?(?:memory_summary|wave_summary|summary)\b[^`\n]*`/gi, stash);
-  return {
-    protectedText,
-    restore: (s: string) =>
-      s.replace(/\u0000MEM_PROTECTED_(\d+)\u0000/g, (_m, idxStr: string) => blocks[Number(idxStr)] ?? ''),
-  };
+function buildSafeSummaryView(text: string): string {
+  const spans = findProtectedSpans(text, {
+    cotBlocks: true,
+    fencedCode: true,
+    inlineCode: true,
+  });
+  return blankSpans(text, spans);
 }
 
 export interface ExtractedMemorySummary {
@@ -88,31 +81,44 @@ export interface ExtractedMemorySummary {
 
 /**
  * Extracts a turn's concise summary from `<memory_summary>` (preferred) or compatible
- * preset tags (`<wave_summary>`, `<summary>`).
+ * preset tags (`<wave_summary>`, `<summary>`), ignoring literal tag mentions in CoT or code spans
+ * and ignoring HTML `<details><summary>...</summary></details>` at any nesting depth.
  */
 export function extractMemorySummary(text: string): ExtractedMemorySummary {
   if (!text) return { summary: '', strippedText: '', matchedTag: null };
 
-  const { protectedText, restore } = protectThinkingAndInlineCode(text);
+  const scannable = buildSafeSummaryView(text);
 
   let lastOwnMatch = '';
-  for (const m of protectedText.matchAll(MEMORY_SUMMARY_RE)) {
-    const inner = restore(m[1] ?? '').trim();
+  const ownSpans: TextSpan[] = [];
+  for (const m of scannable.matchAll(MEMORY_SUMMARY_RE)) {
+    const start = m.index ?? 0;
+    const end = start + m[0].length;
+    ownSpans.push({ start, end });
+    const openEnd = scannable.indexOf('>', start) + 1;
+    const closeStart = end - '</memory_summary>'.length;
+    const inner = text.slice(openEnd, closeStart).trim();
     if (inner) lastOwnMatch = inner;
   }
   if (lastOwnMatch) {
-    const strippedText = restore(protectedText.replace(MEMORY_SUMMARY_RE, ''))
-      .replace(/\n{3,}/g, '\n\n')
-      .trim();
+    const strippedText = removeSpans(text, ownSpans).replace(/\n{3,}/g, '\n\n').trim();
     return { summary: lastOwnMatch, strippedText, matchedTag: 'memory_summary' };
   }
 
-  const withoutDetails = protectedText.replace(/<details\b[^>]*>[\s\S]*?<\/details>/gi, '');
+  // Blank out arbitrarily nested <details>...</details> blocks via depth counter
+  const detailSpans = findNestedTagSpans(scannable, 'details');
+  const withoutDetails = blankSpans(scannable, detailSpans);
+
   for (const { tag, re } of COMPAT_SUMMARY_RES) {
-    const scanTarget = tag === 'summary' ? withoutDetails : protectedText;
+    const scanTarget = tag === 'summary' ? withoutDetails : scannable;
+    const closeLen = `</${tag}>`.length;
     let lastCompat = '';
     for (const m of scanTarget.matchAll(re)) {
-      const inner = restore(m[1] ?? '').trim();
+      const start = m.index ?? 0;
+      const end = start + m[0].length;
+      const openEnd = scanTarget.indexOf('>', start) + 1;
+      const closeStart = end - closeLen;
+      const inner = text.slice(openEnd, closeStart).trim();
       if (inner) lastCompat = inner;
     }
     if (lastCompat) {
@@ -129,10 +135,14 @@ export function extractMemorySummary(text: string): ExtractedMemorySummary {
  */
 export function stripMemorySummaryTags(text: string): string {
   if (!text) return '';
-  const { protectedText, restore } = protectThinkingAndInlineCode(text);
-  return restore(protectedText.replace(MEMORY_SUMMARY_RE, ''))
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
+  const scannable = buildSafeSummaryView(text);
+  const spans: TextSpan[] = [];
+  for (const m of scannable.matchAll(MEMORY_SUMMARY_RE)) {
+    const start = m.index ?? 0;
+    spans.push({ start, end: start + m[0].length });
+  }
+  if (spans.length === 0) return text;
+  return removeSpans(text, spans).replace(/\n{3,}/g, '\n\n').trim();
 }
 
 /**
@@ -142,9 +152,12 @@ export function stripMemorySummaryTags(text: string): string {
 export function buildFallbackSummary(turn: StoryTurn, maxChars = 220): string {
   const clean = (s: string) =>
     s
-      .replace(/<style[\s\S]*?<\/style>/gi, '')
-      .replace(/<script[\s\S]*?<\/script>/gi, '')
-      .replace(/<(?:thinking|thought|cot|update|updatevariable|memory_summary)[^>]*>[\s\S]*?<\/(?:thinking|thought|cot|update|updatevariable|memory_summary)>/gi, '')
+      .replace(/<style\b[\s\S]*?<\/style>/gi, '')
+      .replace(/<script\b[\s\S]*?<\/script>/gi, '')
+      .replace(
+        /<(think|thinking|think_nya|report_nya|thought|cot|update|updatevariable|memory_summary)(~?)\b[^>]*>[\s\S]*?<\/\1~?>/gi,
+        '',
+      )
       .replace(/<[^>]+>/g, ' ')
       .replace(/\s+/g, ' ')
       .trim();
