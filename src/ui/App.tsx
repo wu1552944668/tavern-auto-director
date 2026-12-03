@@ -908,22 +908,59 @@ export function AppView() {
     source: 'embedded' | 'external',
     id: string,
     name: string,
+    initialUid?: string,
   ): Promise<void> {
     const app = appRef.current;
     if (!app) return;
     try {
-      const res = await app.callServerTool({
-        name: 'story_app_get_lorebook_detail',
-        arguments: source === 'embedded' ? { source, cardId: id } : { source, lorebookId: id },
-      });
-      const sc = res?.structuredContent as
-        | { entries?: typeof loreEditorEntries; name?: string }
-        | undefined;
-      setLoreEditorTarget({ source, id, name: sc?.name || name });
-      setLoreEditorEntries(sc?.entries ?? []);
-      setLoreEditorSearch('');
-      setEditingLoreUid(null);
-      setStatusMsg(`已打开世界书编辑器：${sc?.name || name}`);
+      let entries = loreEditorEntries;
+      if (!loreEditorTarget || loreEditorTarget.source !== source || loreEditorTarget.id !== id) {
+        const res = await app.callServerTool({
+          name: 'story_app_get_lorebook_detail',
+          arguments: source === 'embedded' ? { source, cardId: id } : { source, lorebookId: id },
+        });
+        const sc = res?.structuredContent as
+          | { entries?: typeof loreEditorEntries; name?: string }
+          | undefined;
+        entries = sc?.entries ?? [];
+        setLoreEditorTarget({ source, id, name: sc?.name || name });
+        setLoreEditorEntries(entries);
+        setLoreEditorSearch('');
+      }
+      if (initialUid === '__new__') {
+        setEditingLoreUid('__new__');
+        setLoreDraft({
+          comment: '',
+          keysText: '',
+          content: '',
+          constant: false,
+          enabled: true,
+          position: 'after_char',
+          depth: 4,
+          order: 100,
+        });
+      } else if (initialUid) {
+        if (editingLoreUid === initialUid && loreEditorTarget?.id === id && loreEditorTarget?.source === source) {
+          setEditingLoreUid(null);
+          return;
+        }
+        const found = entries.find((e) => e.uid === initialUid);
+        if (found) {
+          setEditingLoreUid(found.uid);
+          setLoreDraft({
+            comment: found.comment || '',
+            keysText: (found.keys ?? []).join('，'),
+            content: found.content || '',
+            constant: Boolean(found.constant),
+            enabled: Boolean(found.enabled),
+            position: found.position || 'after_char',
+            depth: found.depth ?? 4,
+            order: found.order ?? 100,
+          });
+        }
+      } else {
+        setEditingLoreUid(null);
+      }
     } catch (err) {
       setStatusMsg(`读取世界书失败：${err instanceof Error ? err.message : String(err)}`);
     }
@@ -3048,15 +3085,17 @@ export function AppView() {
                     <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                       <button
                         className="btn btn-xs btn-primary"
-                        onClick={() =>
+                        onClick={() => {
+                          setShowEmbeddedLore(true);
                           void openLorebookEditor(
                             'embedded',
                             activeCard.id,
                             activeCard.embeddedLorebookName || activeCard.name,
-                          )
-                        }
+                            '__new__',
+                          );
+                        }}
                       >
-                        编辑词条
+                        + 新增词条
                       </button>
                       <span className="muted">
                         {(activeCard.embeddedLorebookEntries ?? []).filter((e) => e.enabled).length}/{activeCard.embeddedLorebookCount}
@@ -3065,42 +3104,259 @@ export function AppView() {
                   </div>
                   {showEmbeddedLore && (
                     <div className="st-prompt-list">
-                      {(activeCard.embeddedLorebookEntries ?? []).map((entry) => (
-                        <div
-                          key={entry.uid}
-                          className={`st-prompt-row ${entry.enabled ? '' : 'disabled'}`}
-                        >
-                          <div className="st-prompt-left">
-                            <span className="st-star">{entry.constant ? '📌' : '🔑'}</span>
-                            <div style={{ minWidth: 0 }}>
-                              <div className="st-prompt-name" title={entry.comment}>
-                                {entry.comment || `词条 #${entry.uid}`}
-                              </div>
-                              <div className="muted" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                                {entry.constant
-                                  ? '常驻词条（开局自动注入）'
-                                  : `关键词：${entry.keys.slice(0, 4).join('、') || '无'}`}
-                              </div>
+                      {loreEditorTarget?.source === 'embedded' &&
+                        loreEditorTarget.id === activeCard.id &&
+                        editingLoreUid === '__new__' && (
+                          <div
+                            style={{
+                              padding: 8,
+                              borderRadius: 6,
+                              border: '1px solid rgba(99,102,241,0.45)',
+                              background: 'rgba(30,41,59,0.9)',
+                              display: 'flex',
+                              flexDirection: 'column',
+                              gap: 6,
+                              marginBottom: 4,
+                            }}
+                          >
+                            <div style={{ fontSize: 11.5, fontWeight: 600 }}>新建内嵌词条</div>
+                            <input
+                              className="input"
+                              style={{ fontSize: 12, padding: '4px 8px' }}
+                              placeholder="词条标题 / 注释（comment）"
+                              value={loreDraft.comment}
+                              onChange={(e) => setLoreDraft((d) => ({ ...d, comment: e.target.value }))}
+                            />
+                            <input
+                              className="input"
+                              style={{ fontSize: 11.5, padding: '4px 8px' }}
+                              placeholder="触发关键词（逗号分隔；蓝灯常驻可留空）"
+                              value={loreDraft.keysText}
+                              onChange={(e) => setLoreDraft((d) => ({ ...d, keysText: e.target.value }))}
+                            />
+                            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center', fontSize: 11 }}>
+                              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                                <input
+                                  type="checkbox"
+                                  checked={loreDraft.constant}
+                                  onChange={(e) => setLoreDraft((d) => ({ ...d, constant: e.target.checked }))}
+                                />
+                                📌 常驻（蓝灯）
+                              </label>
+                              <select
+                                className="input"
+                                style={{ fontSize: 11, padding: '2px 6px', height: 24, width: 'auto' }}
+                                value={loreDraft.position}
+                                onChange={(e) =>
+                                  setLoreDraft((d) => ({
+                                    ...d,
+                                    position: e.target.value as 'before_char' | 'after_char' | 'in_chat',
+                                  }))
+                                }
+                              >
+                                <option value="before_char">角色前</option>
+                                <option value="after_char">角色后</option>
+                                <option value="in_chat">对话内</option>
+                              </select>
+                              {loreDraft.position === 'in_chat' && (
+                                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                                  深度
+                                  <input
+                                    type="number"
+                                    className="input"
+                                    style={{ width: 52, padding: '2px 4px', fontSize: 11 }}
+                                    value={loreDraft.depth}
+                                    onChange={(e) =>
+                                      setLoreDraft((d) => ({ ...d, depth: Math.max(0, Number(e.target.value) || 0) }))
+                                    }
+                                  />
+                                </label>
+                              )}
+                              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                                排序
+                                <input
+                                  type="number"
+                                  className="input"
+                                  style={{ width: 58, padding: '2px 4px', fontSize: 11 }}
+                                  value={loreDraft.order}
+                                  onChange={(e) =>
+                                    setLoreDraft((d) => ({ ...d, order: Math.max(0, Number(e.target.value) || 0) }))
+                                  }
+                                />
+                              </label>
+                            </div>
+                            <textarea
+                              className="textarea"
+                              style={{ minHeight: 120, fontSize: 12, lineHeight: 1.55 }}
+                              placeholder="词条正文内容…"
+                              value={loreDraft.content}
+                              onChange={(e) => setLoreDraft((d) => ({ ...d, content: e.target.value }))}
+                            />
+                            <div style={{ display: 'flex', gap: 6, justifyContent: 'flex-end' }}>
+                              <button className="btn btn-xs" onClick={() => setEditingLoreUid(null)}>
+                                取消
+                              </button>
+                              <button className="btn btn-xs btn-primary" onClick={() => void saveLoreEntryDraft()}>
+                                💾 保存
+                              </button>
                             </div>
                           </div>
-                          <div className="st-prompt-right">
-                            <label className="st-switch">
-                              <input
-                                type="checkbox"
-                                checked={entry.enabled}
-                                onChange={(e) =>
-                                  callTool('story_app_toggle_card_lore_entry', {
-                                    cardId: activeCard.id,
-                                    uid: entry.uid,
-                                    enabled: e.target.checked,
-                                  })
+                        )}
+                      {(activeCard.embeddedLorebookEntries ?? []).map((entry) => {
+                        const isExpanded =
+                          loreEditorTarget?.source === 'embedded' &&
+                          loreEditorTarget.id === activeCard.id &&
+                          editingLoreUid === entry.uid;
+                        return (
+                          <div key={entry.uid} style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                            <div className={`st-prompt-row ${entry.enabled ? '' : 'disabled'}`}>
+                              <div
+                                className="st-prompt-left"
+                                style={{ cursor: 'pointer', flex: 1, minWidth: 0 }}
+                                title="点击原地展开编辑该词条"
+                                onClick={() =>
+                                  void openLorebookEditor(
+                                    'embedded',
+                                    activeCard.id,
+                                    activeCard.embeddedLorebookName || activeCard.name,
+                                    entry.uid,
+                                  )
                                 }
-                              />
-                              <span className="st-slider" />
-                            </label>
+                              >
+                                <span className="st-star">{isExpanded ? '▾' : entry.constant ? '📌' : '🔑'}</span>
+                                <div style={{ minWidth: 0 }}>
+                                  <div className="st-prompt-name" title={entry.comment}>
+                                    {entry.comment || `词条 #${entry.uid}`}
+                                  </div>
+                                  <div className="muted" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                    {entry.constant
+                                      ? '常驻词条（点击展开编辑）'
+                                      : `关键词：${entry.keys.slice(0, 4).join('、') || '无'}（点击展开编辑）`}
+                                  </div>
+                                </div>
+                              </div>
+                              <div className="st-prompt-right">
+                                <label className="st-switch">
+                                  <input
+                                    type="checkbox"
+                                    checked={entry.enabled}
+                                    onChange={(e) =>
+                                      callTool('story_app_toggle_card_lore_entry', {
+                                        cardId: activeCard.id,
+                                        uid: entry.uid,
+                                        enabled: e.target.checked,
+                                      })
+                                    }
+                                  />
+                                  <span className="st-slider" />
+                                </label>
+                              </div>
+                            </div>
+                            {isExpanded && (
+                              <div
+                                style={{
+                                  padding: 8,
+                                  borderRadius: 6,
+                                  border: '1px solid rgba(99,102,241,0.45)',
+                                  background: 'rgba(30,41,59,0.9)',
+                                  display: 'flex',
+                                  flexDirection: 'column',
+                                  gap: 6,
+                                }}
+                              >
+                                <input
+                                  className="input"
+                                  style={{ fontSize: 12, padding: '4px 8px' }}
+                                  placeholder="词条标题 / 注释（comment）"
+                                  value={loreDraft.comment}
+                                  onChange={(e) => setLoreDraft((d) => ({ ...d, comment: e.target.value }))}
+                                />
+                                <input
+                                  className="input"
+                                  style={{ fontSize: 11.5, padding: '4px 8px' }}
+                                  placeholder="触发关键词（逗号分隔；蓝灯常驻可留空）"
+                                  value={loreDraft.keysText}
+                                  onChange={(e) => setLoreDraft((d) => ({ ...d, keysText: e.target.value }))}
+                                />
+                                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center', fontSize: 11 }}>
+                                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                                    <input
+                                      type="checkbox"
+                                      checked={loreDraft.constant}
+                                      onChange={(e) => setLoreDraft((d) => ({ ...d, constant: e.target.checked }))}
+                                    />
+                                    📌 常驻（蓝灯）
+                                  </label>
+                                  <select
+                                    className="input"
+                                    style={{ fontSize: 11, padding: '2px 6px', height: 24, width: 'auto' }}
+                                    value={loreDraft.position}
+                                    onChange={(e) =>
+                                      setLoreDraft((d) => ({
+                                        ...d,
+                                        position: e.target.value as 'before_char' | 'after_char' | 'in_chat',
+                                      }))
+                                    }
+                                  >
+                                    <option value="before_char">角色前</option>
+                                    <option value="after_char">角色后</option>
+                                    <option value="in_chat">对话内</option>
+                                  </select>
+                                  {loreDraft.position === 'in_chat' && (
+                                    <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                                      深度
+                                      <input
+                                        type="number"
+                                        className="input"
+                                        style={{ width: 52, padding: '2px 4px', fontSize: 11 }}
+                                        value={loreDraft.depth}
+                                        onChange={(e) =>
+                                          setLoreDraft((d) => ({ ...d, depth: Math.max(0, Number(e.target.value) || 0) }))
+                                        }
+                                      />
+                                    </label>
+                                  )}
+                                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                                    排序
+                                    <input
+                                      type="number"
+                                      className="input"
+                                      style={{ width: 58, padding: '2px 4px', fontSize: 11 }}
+                                      value={loreDraft.order}
+                                      onChange={(e) =>
+                                        setLoreDraft((d) => ({ ...d, order: Math.max(0, Number(e.target.value) || 0) }))
+                                      }
+                                    />
+                                  </label>
+                                </div>
+                                <textarea
+                                  className="textarea"
+                                  style={{ minHeight: 130, fontSize: 12, lineHeight: 1.55 }}
+                                  placeholder="词条正文内容…"
+                                  value={loreDraft.content}
+                                  onChange={(e) => setLoreDraft((d) => ({ ...d, content: e.target.value }))}
+                                />
+                                <div style={{ display: 'flex', gap: 6, justifyContent: 'space-between' }}>
+                                  <button
+                                    className="btn btn-xs btn-danger"
+                                    onClick={() => void deleteLoreEntryByUid(entry.uid)}
+                                  >
+                                    删除词条
+                                  </button>
+                                  <div style={{ display: 'flex', gap: 6 }}>
+                                    <button className="btn btn-xs" onClick={() => setEditingLoreUid(null)}>
+                                      收起
+                                    </button>
+                                    <button className="btn btn-xs btn-primary" onClick={() => void saveLoreEntryDraft()}>
+                                      💾 保存
+                                    </button>
+                                  </div>
+                                </div>
+                              </div>
+                            )}
                           </div>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   )}
                 </div>
@@ -3111,278 +3367,309 @@ export function AppView() {
               )}
               {data.lorebooks.map((book) => {
                 const active = data.config.activeLorebookIds.includes(book.id);
+                const isBookExpanded =
+                  loreEditorTarget?.source === 'external' && loreEditorTarget.id === book.id;
                 return (
-                  <div key={book.id} className={`st-prompt-row ${active ? '' : 'disabled'}`}>
-                    <div className="st-prompt-left">
-                      <span className="st-star">📖</span>
-                      <div>
-                        <div className="st-prompt-name">{book.name}</div>
-                        <div className="muted">
-                          共 {book.entryCount} 条 · 常驻 {book.constantCount} 条 · 深度 {book.scanDepth}
+                  <div key={book.id} style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    <div className={`st-prompt-row ${active ? '' : 'disabled'}`}>
+                      <div
+                        className="st-prompt-left"
+                        style={{ cursor: 'pointer', flex: 1, minWidth: 0 }}
+                        title="点击展开该世界书的词条列表"
+                        onClick={() => {
+                          if (isBookExpanded) {
+                            setLoreEditorTarget(null);
+                            setEditingLoreUid(null);
+                          } else {
+                            void openLorebookEditor('external', book.id, book.name);
+                          }
+                        }}
+                      >
+                        <span className="st-star">{isBookExpanded ? '▾' : '▸'}</span>
+                        <div>
+                          <div className="st-prompt-name">📖 {book.name}</div>
+                          <div className="muted">
+                            共 {book.entryCount} 条 · 常驻 {book.constantCount} 条 · 深度 {book.scanDepth}（点击展开编辑）
+                          </div>
                         </div>
                       </div>
+                      <div className="st-prompt-right">
+                        <label className="st-switch">
+                          <input
+                            type="checkbox"
+                            checked={active}
+                            onChange={(e) => {
+                              const next = e.target.checked
+                                ? [...data.config.activeLorebookIds, book.id]
+                                : data.config.activeLorebookIds.filter((x) => x !== book.id);
+                              callTool('story_app_update_config', { activeLorebookIds: next });
+                            }}
+                          />
+                          <span className="st-slider" />
+                        </label>
+                        <button
+                          className="btn btn-danger"
+                          onClick={() => callTool('story_app_delete_asset', { kind: 'lorebook', id: book.id })}
+                        >
+                          删
+                        </button>
+                      </div>
                     </div>
-                    <div className="st-prompt-right">
-                      <button
-                        className="btn btn-xs btn-primary"
-                        onClick={() => void openLorebookEditor('external', book.id, book.name)}
+
+                    {isBookExpanded && (
+                      <div
+                        style={{
+                          padding: 8,
+                          borderRadius: 8,
+                          border: '1px solid rgba(99,102,241,0.35)',
+                          background: 'rgba(15,23,42,0.55)',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: 6,
+                        }}
                       >
-                        编辑词条
-                      </button>
-                      <label className="st-switch">
-                        <input
-                          type="checkbox"
-                          checked={active}
-                          onChange={(e) => {
-                            const next = e.target.checked
-                              ? [...data.config.activeLorebookIds, book.id]
-                              : data.config.activeLorebookIds.filter((x) => x !== book.id);
-                            callTool('story_app_update_config', { activeLorebookIds: next });
-                          }}
-                        />
-                        <span className="st-slider" />
-                      </label>
-                      <button
-                        className="btn btn-danger"
-                        onClick={() => callTool('story_app_delete_asset', { kind: 'lorebook', id: book.id })}
-                      >
-                        删
-                      </button>
-                    </div>
+                        <div className="row" style={{ gap: 6 }}>
+                          <input
+                            className="input"
+                            style={{ fontSize: 11.5, padding: '4px 8px', flex: 1 }}
+                            placeholder="搜索词条标题、关键词或内容…"
+                            value={loreEditorSearch}
+                            onChange={(e) => setLoreEditorSearch(e.target.value)}
+                          />
+                          <button
+                            className="btn btn-xs btn-primary"
+                            onClick={() => {
+                              setEditingLoreUid('__new__');
+                              setLoreDraft({
+                                comment: '',
+                                keysText: '',
+                                content: '',
+                                constant: false,
+                                enabled: true,
+                                position: 'after_char',
+                                depth: 4,
+                                order: 100,
+                              });
+                            }}
+                          >
+                            + 新增词条
+                          </button>
+                        </div>
+
+                        {editingLoreUid === '__new__' && (
+                          <div
+                            style={{
+                              padding: 8,
+                              borderRadius: 6,
+                              border: '1px solid rgba(99,102,241,0.45)',
+                              background: 'rgba(30,41,59,0.9)',
+                              display: 'flex',
+                              flexDirection: 'column',
+                              gap: 6,
+                            }}
+                          >
+                            <div style={{ fontSize: 11.5, fontWeight: 600 }}>新建词条</div>
+                            <input
+                              className="input"
+                              style={{ fontSize: 12, padding: '4px 8px' }}
+                              placeholder="词条标题 / 注释（comment）"
+                              value={loreDraft.comment}
+                              onChange={(e) => setLoreDraft((d) => ({ ...d, comment: e.target.value }))}
+                            />
+                            <input
+                              className="input"
+                              style={{ fontSize: 11.5, padding: '4px 8px' }}
+                              placeholder="触发关键词（逗号分隔；蓝灯常驻可留空）"
+                              value={loreDraft.keysText}
+                              onChange={(e) => setLoreDraft((d) => ({ ...d, keysText: e.target.value }))}
+                            />
+                            <textarea
+                              className="textarea"
+                              style={{ minHeight: 120, fontSize: 12, lineHeight: 1.55 }}
+                              placeholder="词条正文内容…"
+                              value={loreDraft.content}
+                              onChange={(e) => setLoreDraft((d) => ({ ...d, content: e.target.value }))}
+                            />
+                            <div style={{ display: 'flex', gap: 6, justifyContent: 'flex-end' }}>
+                              <button className="btn btn-xs" onClick={() => setEditingLoreUid(null)}>
+                                取消
+                              </button>
+                              <button className="btn btn-xs btn-primary" onClick={() => void saveLoreEntryDraft()}>
+                                💾 保存
+                              </button>
+                            </div>
+                          </div>
+                        )}
+
+                        <div style={{ maxHeight: 340, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 4 }}>
+                          {loreEditorEntries
+                            .filter((entry) => {
+                              const q = loreEditorSearch.trim().toLowerCase();
+                              if (!q) return true;
+                              return (
+                                (entry.comment || '').toLowerCase().includes(q) ||
+                                (entry.keys || []).join(',').toLowerCase().includes(q) ||
+                                (entry.content || '').toLowerCase().includes(q)
+                              );
+                            })
+                            .map((entry) => {
+                              const isEntryOpen = editingLoreUid === entry.uid;
+                              return (
+                                <div key={entry.uid} style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                                  <div
+                                    className={`st-prompt-row ${entry.enabled ? '' : 'disabled'}`}
+                                    style={{ padding: '5px 8px', cursor: 'pointer' }}
+                                    onClick={() => {
+                                      if (isEntryOpen) {
+                                        setEditingLoreUid(null);
+                                      } else {
+                                        setEditingLoreUid(entry.uid);
+                                        setLoreDraft({
+                                          comment: entry.comment || '',
+                                          keysText: (entry.keys ?? []).join('，'),
+                                          content: entry.content || '',
+                                          constant: Boolean(entry.constant),
+                                          enabled: Boolean(entry.enabled),
+                                          position: entry.position || 'after_char',
+                                          depth: entry.depth ?? 4,
+                                          order: entry.order ?? 100,
+                                        });
+                                      }
+                                    }}
+                                  >
+                                    <div className="st-prompt-left" style={{ minWidth: 0 }}>
+                                      <span className="st-star">{isEntryOpen ? '▾' : entry.constant ? '📌' : '🔑'}</span>
+                                      <div style={{ minWidth: 0 }}>
+                                        <div className="st-prompt-name" title={entry.comment}>
+                                          {entry.comment || `词条 #${entry.uid}`}
+                                        </div>
+                                        <div className="muted" style={{ fontSize: 10.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                          {entry.constant ? '常驻' : `关键词：${(entry.keys ?? []).slice(0, 4).join('、') || '无'}`}
+                                          {' · '}
+                                          {(entry.content ?? '').length}字
+                                        </div>
+                                      </div>
+                                    </div>
+                                  </div>
+                                  {isEntryOpen && (
+                                    <div
+                                      style={{
+                                        padding: 8,
+                                        borderRadius: 6,
+                                        border: '1px solid rgba(99,102,241,0.45)',
+                                        background: 'rgba(30,41,59,0.9)',
+                                        display: 'flex',
+                                        flexDirection: 'column',
+                                        gap: 6,
+                                      }}
+                                    >
+                                      <input
+                                        className="input"
+                                        style={{ fontSize: 12, padding: '4px 8px' }}
+                                        placeholder="词条标题 / 注释（comment）"
+                                        value={loreDraft.comment}
+                                        onChange={(e) => setLoreDraft((d) => ({ ...d, comment: e.target.value }))}
+                                      />
+                                      <input
+                                        className="input"
+                                        style={{ fontSize: 11.5, padding: '4px 8px' }}
+                                        placeholder="触发关键词（逗号分隔；蓝灯常驻可留空）"
+                                        value={loreDraft.keysText}
+                                        onChange={(e) => setLoreDraft((d) => ({ ...d, keysText: e.target.value }))}
+                                      />
+                                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center', fontSize: 11 }}>
+                                        <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                                          <input
+                                            type="checkbox"
+                                            checked={loreDraft.constant}
+                                            onChange={(e) => setLoreDraft((d) => ({ ...d, constant: e.target.checked }))}
+                                          />
+                                          📌 常驻（蓝灯）
+                                        </label>
+                                        <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                                          <input
+                                            type="checkbox"
+                                            checked={loreDraft.enabled}
+                                            onChange={(e) => setLoreDraft((d) => ({ ...d, enabled: e.target.checked }))}
+                                          />
+                                          启用
+                                        </label>
+                                        <select
+                                          className="input"
+                                          style={{ fontSize: 11, padding: '2px 6px', height: 24, width: 'auto' }}
+                                          value={loreDraft.position}
+                                          onChange={(e) =>
+                                            setLoreDraft((d) => ({
+                                              ...d,
+                                              position: e.target.value as 'before_char' | 'after_char' | 'in_chat',
+                                            }))
+                                          }
+                                        >
+                                          <option value="before_char">角色前</option>
+                                          <option value="after_char">角色后</option>
+                                          <option value="in_chat">对话内</option>
+                                        </select>
+                                        {loreDraft.position === 'in_chat' && (
+                                          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                                            深度
+                                            <input
+                                              type="number"
+                                              className="input"
+                                              style={{ width: 52, padding: '2px 4px', fontSize: 11 }}
+                                              value={loreDraft.depth}
+                                              onChange={(e) =>
+                                                setLoreDraft((d) => ({ ...d, depth: Math.max(0, Number(e.target.value) || 0) }))
+                                              }
+                                            />
+                                          </label>
+                                        )}
+                                        <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                                          排序
+                                          <input
+                                            type="number"
+                                            className="input"
+                                            style={{ width: 58, padding: '2px 4px', fontSize: 11 }}
+                                            value={loreDraft.order}
+                                            onChange={(e) =>
+                                              setLoreDraft((d) => ({ ...d, order: Math.max(0, Number(e.target.value) || 0) }))
+                                            }
+                                          />
+                                        </label>
+                                      </div>
+                                      <textarea
+                                        className="textarea"
+                                        style={{ minHeight: 130, fontSize: 12, lineHeight: 1.55 }}
+                                        placeholder="词条正文内容…"
+                                        value={loreDraft.content}
+                                        onChange={(e) => setLoreDraft((d) => ({ ...d, content: e.target.value }))}
+                                      />
+                                      <div style={{ display: 'flex', gap: 6, justifyContent: 'space-between' }}>
+                                        <button
+                                          className="btn btn-xs btn-danger"
+                                          onClick={() => void deleteLoreEntryByUid(entry.uid)}
+                                        >
+                                          删除词条
+                                        </button>
+                                        <div style={{ display: 'flex', gap: 6 }}>
+                                          <button className="btn btn-xs" onClick={() => setEditingLoreUid(null)}>
+                                            收起
+                                          </button>
+                                          <button className="btn btn-xs btn-primary" onClick={() => void saveLoreEntryDraft()}>
+                                            💾 保存
+                                          </button>
+                                        </div>
+                                      </div>
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            })}
+                        </div>
+                      </div>
+                    )}
                   </div>
                 );
               })}
-
-              {loreEditorTarget && (
-                <div
-                  style={{
-                    marginTop: 10,
-                    padding: 10,
-                    borderRadius: 8,
-                    border: '1px solid rgba(99,102,241,0.4)',
-                    background: 'rgba(15,23,42,0.6)',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: 8,
-                  }}
-                >
-                  <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
-                    <strong style={{ fontSize: 12.5 }}>
-                      ✏️ 编辑世界书：{loreEditorTarget.name}（{loreEditorEntries.length} 条）
-                    </strong>
-                    <div style={{ display: 'flex', gap: 6 }}>
-                      <button
-                        className="btn btn-xs btn-primary"
-                        onClick={() => {
-                          setEditingLoreUid('__new__');
-                          setLoreDraft({
-                            comment: '',
-                            keysText: '',
-                            content: '',
-                            constant: false,
-                            enabled: true,
-                            position: 'after_char',
-                            depth: 4,
-                            order: 100,
-                          });
-                        }}
-                      >
-                        + 新增词条
-                      </button>
-                      <button
-                        className="btn btn-xs"
-                        onClick={() => {
-                          setLoreEditorTarget(null);
-                          setEditingLoreUid(null);
-                        }}
-                      >
-                        关闭编辑器
-                      </button>
-                    </div>
-                  </div>
-
-                  <input
-                    className="input"
-                    style={{ fontSize: 11.5, padding: '4px 8px' }}
-                    placeholder="搜索词条标题、关键词或内容…"
-                    value={loreEditorSearch}
-                    onChange={(e) => setLoreEditorSearch(e.target.value)}
-                  />
-
-                  {editingLoreUid && (
-                    <div
-                      style={{
-                        padding: 8,
-                        borderRadius: 6,
-                        border: '1px solid rgba(148,163,184,0.3)',
-                        background: 'rgba(30,41,59,0.85)',
-                        display: 'flex',
-                        flexDirection: 'column',
-                        gap: 6,
-                      }}
-                    >
-                      <div style={{ fontSize: 11.5, fontWeight: 600 }}>
-                        {editingLoreUid === '__new__' ? '新建词条' : `编辑词条 #${editingLoreUid}`}
-                      </div>
-                      <input
-                        className="input"
-                        style={{ fontSize: 12, padding: '4px 8px' }}
-                        placeholder="词条标题 / 注释（comment）"
-                        value={loreDraft.comment}
-                        onChange={(e) => setLoreDraft((d) => ({ ...d, comment: e.target.value }))}
-                      />
-                      <input
-                        className="input"
-                        style={{ fontSize: 11.5, padding: '4px 8px' }}
-                        placeholder="触发关键词（逗号分隔；蓝灯常驻时可留空）"
-                        value={loreDraft.keysText}
-                        onChange={(e) => setLoreDraft((d) => ({ ...d, keysText: e.target.value }))}
-                      />
-                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center', fontSize: 11 }}>
-                        <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                          <input
-                            type="checkbox"
-                            checked={loreDraft.constant}
-                            onChange={(e) => setLoreDraft((d) => ({ ...d, constant: e.target.checked }))}
-                          />
-                          📌 常驻（蓝灯）
-                        </label>
-                        <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                          <input
-                            type="checkbox"
-                            checked={loreDraft.enabled}
-                            onChange={(e) => setLoreDraft((d) => ({ ...d, enabled: e.target.checked }))}
-                          />
-                          启用
-                        </label>
-                        <select
-                          className="input"
-                          style={{ fontSize: 11, padding: '2px 6px', height: 24, width: 'auto' }}
-                          value={loreDraft.position}
-                          onChange={(e) =>
-                            setLoreDraft((d) => ({
-                              ...d,
-                              position: e.target.value as 'before_char' | 'after_char' | 'in_chat',
-                            }))
-                          }
-                        >
-                          <option value="before_char">角色前 (before)</option>
-                          <option value="after_char">角色后 (after)</option>
-                          <option value="in_chat">对话内 (in_chat)</option>
-                        </select>
-                        {loreDraft.position === 'in_chat' && (
-                          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                            深度
-                            <input
-                              type="number"
-                              className="input"
-                              style={{ width: 56, padding: '2px 4px', fontSize: 11 }}
-                              min={0}
-                              max={999}
-                              value={loreDraft.depth}
-                              onChange={(e) =>
-                                setLoreDraft((d) => ({ ...d, depth: Math.max(0, Number(e.target.value) || 0) }))
-                              }
-                            />
-                          </label>
-                        )}
-                        <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                          排序
-                          <input
-                            type="number"
-                            className="input"
-                            style={{ width: 64, padding: '2px 4px', fontSize: 11 }}
-                            min={0}
-                            max={9999}
-                            value={loreDraft.order}
-                            onChange={(e) =>
-                              setLoreDraft((d) => ({ ...d, order: Math.max(0, Number(e.target.value) || 0) }))
-                            }
-                          />
-                        </label>
-                      </div>
-                      <textarea
-                        className="textarea"
-                        style={{ minHeight: 140, fontSize: 12, lineHeight: 1.55 }}
-                        placeholder="词条正文内容…"
-                        value={loreDraft.content}
-                        onChange={(e) => setLoreDraft((d) => ({ ...d, content: e.target.value }))}
-                      />
-                      <div style={{ display: 'flex', gap: 6, justifyContent: 'flex-end' }}>
-                        <button className="btn btn-xs" onClick={() => setEditingLoreUid(null)}>
-                          取消
-                        </button>
-                        <button className="btn btn-xs btn-primary" onClick={() => void saveLoreEntryDraft()}>
-                          💾 保存词条
-                        </button>
-                      </div>
-                    </div>
-                  )}
-
-                  <div style={{ maxHeight: 320, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 4 }}>
-                    {loreEditorEntries
-                      .filter((entry) => {
-                        const q = loreEditorSearch.trim().toLowerCase();
-                        if (!q) return true;
-                        return (
-                          (entry.comment || '').toLowerCase().includes(q) ||
-                          (entry.keys || []).join(',').toLowerCase().includes(q) ||
-                          (entry.content || '').toLowerCase().includes(q)
-                        );
-                      })
-                      .map((entry) => (
-                        <div
-                          key={entry.uid}
-                          className={`st-prompt-row ${entry.enabled ? '' : 'disabled'}`}
-                          style={{ padding: '5px 8px' }}
-                        >
-                          <div className="st-prompt-left" style={{ minWidth: 0 }}>
-                            <span className="st-star">{entry.constant ? '📌' : '🔑'}</span>
-                            <div style={{ minWidth: 0 }}>
-                              <div className="st-prompt-name" title={entry.comment}>
-                                {entry.comment || `词条 #${entry.uid}`}
-                              </div>
-                              <div className="muted" style={{ fontSize: 10.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                                {entry.constant ? '常驻' : `关键词：${(entry.keys ?? []).slice(0, 4).join('、') || '无'}`}
-                                {' · '}
-                                {entry.position}
-                                {entry.position === 'in_chat' ? `@D${entry.depth ?? 4}` : ''}
-                                {' · '}
-                                #{entry.order} · {(entry.content ?? '').length}字
-                              </div>
-                            </div>
-                          </div>
-                          <div className="st-prompt-right" style={{ gap: 4 }}>
-                            <button
-                              className="btn btn-xs"
-                              onClick={() => {
-                                setEditingLoreUid(entry.uid);
-                                setLoreDraft({
-                                  comment: entry.comment || '',
-                                  keysText: (entry.keys ?? []).join('，'),
-                                  content: entry.content || '',
-                                  constant: Boolean(entry.constant),
-                                  enabled: Boolean(entry.enabled),
-                                  position: entry.position || 'after_char',
-                                  depth: entry.depth ?? 4,
-                                  order: entry.order ?? 100,
-                                });
-                              }}
-                            >
-                              编辑
-                            </button>
-                            <button
-                              className="btn btn-xs btn-danger"
-                              onClick={() => void deleteLoreEntryByUid(entry.uid)}
-                            >
-                              删
-                            </button>
-                          </div>
-                        </div>
-                      ))}
-                  </div>
-                </div>
-              )}
             </div>
           )}
 
