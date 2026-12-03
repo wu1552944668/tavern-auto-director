@@ -252,18 +252,35 @@ function syncSessionToStoryKey(
   storage.saveSession(session);
 }
 
+function resolvePanelConversationId(explicitConvId?: string): string | undefined {
+  const trimmed = (explicitConvId ?? '').trim();
+  if (trimmed && trimmed !== DEFAULT_SESSION_ID) {
+    return trimmed;
+  }
+  const shared = storage.getSession(DEFAULT_SESSION_ID);
+  const recentId = shared.lastRpActivatedConversationId?.trim();
+  const recentAt = shared.lastRpActivatedAt ?? 0;
+  if (recentId && recentId !== DEFAULT_SESSION_ID && Date.now() - recentAt <= 12 * 60 * 60 * 1000) {
+    if (storage.getWindowBinding(recentId)) {
+      return recentId;
+    }
+  }
+  return undefined;
+}
+
 function buildBootstrapPayload(opts?: {
   omitAvatars?: boolean;
   slimForPanelOpen?: boolean;
   conversationId?: string;
 }) {
   const config = storage.getConfig();
-  const activeCtx = storage.resolveActiveContext(opts?.conversationId, config);
+  const effectiveConvId = resolvePanelConversationId(opts?.conversationId);
+  const activeCtx = storage.resolveActiveContext(effectiveConvId, config);
   const cards = storage.listCards();
   const presets = storage.listPresets();
   const lorebooks = storage.listLorebooks();
   const snapshots = opts?.slimForPanelOpen ? [] : storage.listSnapshots();
-  const sessionId = activeCtx.isWindowBound && opts?.conversationId ? opts.conversationId : DEFAULT_SESSION_ID;
+  const sessionId = activeCtx.isWindowBound && effectiveConvId ? effectiveConvId : DEFAULT_SESSION_ID;
   const session = storage.getSession(sessionId);
   const cardId = activeCtx.cardId || 'default';
   const activeChatSlot = activeCtx.slotId || 'default';
@@ -297,7 +314,7 @@ function buildBootstrapPayload(opts?: {
   let remainingAvatarBudget = 1_200_000;
   return {
     config: effectiveConfig,
-    boundConversationId: opts?.conversationId && opts.conversationId !== DEFAULT_SESSION_ID ? opts.conversationId : null,
+    boundConversationId: effectiveConvId ?? null,
     activeStoryKey: storyKey,
     activeWindowBinding: activeCtx.binding,
     windowBindings: storage.listWindowBindings(),
@@ -1048,7 +1065,7 @@ server.registerTool(
   },
   async (args) => {
     const config = storage.getConfig();
-    const targetConvId = (args.conversationId && args.conversationId.trim()) || DEFAULT_SESSION_ID;
+    const targetConvId = resolvePanelConversationId(args.conversationId) || DEFAULT_SESSION_ID;
     const activeCtx = storage.resolveActiveContext(targetConvId, config);
     const card = activeCtx.cardId ? storage.getCard(activeCtx.cardId) : null;
     if (!card) {
@@ -1274,7 +1291,7 @@ server.registerTool(
   },
   async ({ conversationId }) => {
     const config = storage.getConfig();
-    const targetConvId = (conversationId && conversationId.trim()) || DEFAULT_SESSION_ID;
+    const targetConvId = resolvePanelConversationId(conversationId) || DEFAULT_SESSION_ID;
     const activeCtx = storage.resolveActiveContext(targetConvId, config);
     const session =
       activeCtx.isWindowBound && targetConvId !== DEFAULT_SESSION_ID
@@ -1388,7 +1405,7 @@ server.registerTool(
   },
   async (args) => {
     const config = storage.getConfig();
-    const targetConvId = (args.conversationId && args.conversationId.trim()) || DEFAULT_SESSION_ID;
+    const targetConvId = resolvePanelConversationId(args.conversationId) || DEFAULT_SESSION_ID;
     const activeCtx = storage.resolveActiveContext(targetConvId, config);
     const session =
       activeCtx.isWindowBound && targetConvId !== DEFAULT_SESSION_ID
@@ -1851,7 +1868,7 @@ server.registerTool(
   },
   async ({ conversationId }) => {
     const config = storage.getConfig();
-    const targetConvId = (conversationId && conversationId.trim()) || DEFAULT_SESSION_ID;
+    const targetConvId = resolvePanelConversationId(conversationId) || DEFAULT_SESSION_ID;
     const activeCtx = storage.resolveActiveContext(targetConvId, config);
     const session =
       activeCtx.isWindowBound && targetConvId !== DEFAULT_SESSION_ID
@@ -2654,7 +2671,7 @@ server.registerTool(
   },
   async (rawPatch) => {
     const { conversationId, ...patch } = rawPatch;
-    const convId = (conversationId ?? '').trim();
+    const convId = resolvePanelConversationId(conversationId) ?? '';
     const isPerWindow = Boolean(convId && convId !== DEFAULT_SESSION_ID);
     const prev = storage.getConfig();
     const prevCtx = storage.resolveActiveContext(convId || undefined, prev);
@@ -3566,7 +3583,7 @@ server.registerTool(
   },
   async (args) => {
     const config = storage.getConfig();
-    const targetConvId = (args.conversationId && args.conversationId.trim()) || DEFAULT_SESSION_ID;
+    const targetConvId = resolvePanelConversationId(args.conversationId) || DEFAULT_SESSION_ID;
     const activeCtx = storage.resolveActiveContext(targetConvId, config);
     const card = activeCtx.cardId ? storage.getCard(activeCtx.cardId) : null;
     if (!card) {
@@ -3777,7 +3794,7 @@ server.registerTool(
   },
   async ({ conversationId }) => {
     const config = storage.getConfig();
-    const targetConvId = (conversationId && conversationId.trim()) || DEFAULT_SESSION_ID;
+    const targetConvId = resolvePanelConversationId(conversationId) || DEFAULT_SESSION_ID;
     const activeCtx = storage.resolveActiveContext(targetConvId, config);
     const session =
       activeCtx.isWindowBound && targetConvId !== DEFAULT_SESSION_ID
