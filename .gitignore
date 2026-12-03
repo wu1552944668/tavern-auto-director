@@ -3,6 +3,8 @@ node_modules/
 dist/
 coverage/
 写卡助手/
+写卡助手.zip
+角色卡/
 参考世界书-*.json
 *.tsbuildinfo
 
