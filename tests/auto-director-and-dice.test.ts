@@ -187,7 +187,7 @@ describe('Auto-Director Turn Planning, Focus Rotation & Ticket Injection', () =>
     expect(fullPrompt).toContain('1d100 = 98');
     expect(fullPrompt).toContain('不替主角做重大决定');
     expect(fullPrompt).toContain('多视角与多人物联动');
-    expect(fullPrompt).toContain('角色自主能动性');
+    expect(fullPrompt).toContain('严禁客服式端菜单 OOC');
     expect(fullPrompt).toContain('严禁角色全知');
     expect(fullPrompt).not.toContain('天气变化');
 
