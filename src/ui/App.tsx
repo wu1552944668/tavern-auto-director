@@ -315,6 +315,46 @@ export function AppView() {
   const [showCardRegexList, setShowCardRegexList] = useState<boolean>(false);
   const [showCardHelperList, setShowCardHelperList] = useState<boolean>(false);
   const [showEmbeddedLore, setShowEmbeddedLore] = useState<boolean>(true);
+  const [loreEditorTarget, setLoreEditorTarget] = useState<{
+    source: 'embedded' | 'external';
+    id: string;
+    name: string;
+  } | null>(null);
+  const [loreEditorEntries, setLoreEditorEntries] = useState<
+    Array<{
+      uid: string;
+      comment: string;
+      content: string;
+      keys: string[];
+      secondaryKeys?: string[];
+      constant: boolean;
+      enabled: boolean;
+      position: 'before_char' | 'after_char' | 'in_chat';
+      depth?: number;
+      order: number;
+    }>
+  >([]);
+  const [loreEditorSearch, setLoreEditorSearch] = useState<string>('');
+  const [editingLoreUid, setEditingLoreUid] = useState<string | null>(null);
+  const [loreDraft, setLoreDraft] = useState<{
+    comment: string;
+    keysText: string;
+    content: string;
+    constant: boolean;
+    enabled: boolean;
+    position: 'before_char' | 'after_char' | 'in_chat';
+    depth: number;
+    order: number;
+  }>({
+    comment: '',
+    keysText: '',
+    content: '',
+    constant: false,
+    enabled: true,
+    position: 'after_char',
+    depth: 4,
+    order: 100,
+  });
   const [editingPromptId, setEditingPromptId] = useState<string | null>(null);
   const [editingPromptContent, setEditingPromptContent] = useState<string>('');
   const [editingPromptRole, setEditingPromptRole] = useState<'system' | 'user' | 'assistant'>('system');
@@ -862,6 +902,79 @@ export function AppView() {
     } finally {
       e.target.value = '';
     }
+  }
+
+  async function openLorebookEditor(
+    source: 'embedded' | 'external',
+    id: string,
+    name: string,
+  ): Promise<void> {
+    const app = appRef.current;
+    if (!app) return;
+    try {
+      const res = await app.callServerTool({
+        name: 'story_app_get_lorebook_detail',
+        arguments: source === 'embedded' ? { source, cardId: id } : { source, lorebookId: id },
+      });
+      const sc = res?.structuredContent as
+        | { entries?: typeof loreEditorEntries; name?: string }
+        | undefined;
+      setLoreEditorTarget({ source, id, name: sc?.name || name });
+      setLoreEditorEntries(sc?.entries ?? []);
+      setLoreEditorSearch('');
+      setEditingLoreUid(null);
+      setStatusMsg(`已打开世界书编辑器：${sc?.name || name}`);
+    } catch (err) {
+      setStatusMsg(`读取世界书失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  async function saveLoreEntryDraft(): Promise<void> {
+    if (!loreEditorTarget) return;
+    const keys = loreDraft.keysText
+      .split(/[,，\n；;]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const res = (await callTool('story_app_save_lorebook_entry', {
+      source: loreEditorTarget.source,
+      ...(loreEditorTarget.source === 'embedded'
+        ? { cardId: loreEditorTarget.id }
+        : { lorebookId: loreEditorTarget.id }),
+      action: 'upsert',
+      uid: editingLoreUid && editingLoreUid !== '__new__' ? editingLoreUid : undefined,
+      entry: {
+        comment: loreDraft.comment.trim() || '未命名词条',
+        content: loreDraft.content,
+        keys,
+        constant: loreDraft.constant,
+        enabled: loreDraft.enabled,
+        position: loreDraft.position,
+        depth: loreDraft.depth,
+        order: loreDraft.order,
+      },
+    })) as (BootstrapData & { updatedEntries?: typeof loreEditorEntries }) | undefined;
+    if (res?.updatedEntries) {
+      setLoreEditorEntries(res.updatedEntries);
+    }
+    setEditingLoreUid(null);
+    setStatusMsg(`已保存世界书词条「${loreDraft.comment.trim() || '未命名词条'}」`);
+  }
+
+  async function deleteLoreEntryByUid(uid: string): Promise<void> {
+    if (!loreEditorTarget) return;
+    const res = (await callTool('story_app_save_lorebook_entry', {
+      source: loreEditorTarget.source,
+      ...(loreEditorTarget.source === 'embedded'
+        ? { cardId: loreEditorTarget.id }
+        : { lorebookId: loreEditorTarget.id }),
+      action: 'delete',
+      uid,
+    })) as (BootstrapData & { updatedEntries?: typeof loreEditorEntries }) | undefined;
+    if (res?.updatedEntries) {
+      setLoreEditorEntries(res.updatedEntries);
+    }
+    if (editingLoreUid === uid) setEditingLoreUid(null);
+    setStatusMsg('已删除世界书词条');
   }
 
   async function handleLorebookUpload(e: React.ChangeEvent<HTMLInputElement>) {
@@ -2925,16 +3038,30 @@ export function AppView() {
               </div>
               {activeCard && activeCard.hasEmbeddedLorebook && (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                  <div
-                    className="section-header"
-                    onClick={() => setShowEmbeddedLore((v) => !v)}
-                  >
-                    <span>
+                  <div className="section-header" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+                    <span
+                      style={{ cursor: 'pointer', flex: 1 }}
+                      onClick={() => setShowEmbeddedLore((v) => !v)}
+                    >
                       {showEmbeddedLore ? '▾' : '▸'} 角色卡自带世界书：{activeCard.embeddedLorebookName || activeCard.name}
                     </span>
-                    <span className="muted">
-                      {(activeCard.embeddedLorebookEntries ?? []).filter((e) => e.enabled).length}/{activeCard.embeddedLorebookCount}
-                    </span>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                      <button
+                        className="btn btn-xs btn-primary"
+                        onClick={() =>
+                          void openLorebookEditor(
+                            'embedded',
+                            activeCard.id,
+                            activeCard.embeddedLorebookName || activeCard.name,
+                          )
+                        }
+                      >
+                        编辑词条
+                      </button>
+                      <span className="muted">
+                        {(activeCard.embeddedLorebookEntries ?? []).filter((e) => e.enabled).length}/{activeCard.embeddedLorebookCount}
+                      </span>
+                    </div>
                   </div>
                   {showEmbeddedLore && (
                     <div className="st-prompt-list">
@@ -2996,6 +3123,12 @@ export function AppView() {
                       </div>
                     </div>
                     <div className="st-prompt-right">
+                      <button
+                        className="btn btn-xs btn-primary"
+                        onClick={() => void openLorebookEditor('external', book.id, book.name)}
+                      >
+                        编辑词条
+                      </button>
                       <label className="st-switch">
                         <input
                           type="checkbox"
@@ -3019,6 +3152,237 @@ export function AppView() {
                   </div>
                 );
               })}
+
+              {loreEditorTarget && (
+                <div
+                  style={{
+                    marginTop: 10,
+                    padding: 10,
+                    borderRadius: 8,
+                    border: '1px solid rgba(99,102,241,0.4)',
+                    background: 'rgba(15,23,42,0.6)',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 8,
+                  }}
+                >
+                  <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+                    <strong style={{ fontSize: 12.5 }}>
+                      ✏️ 编辑世界书：{loreEditorTarget.name}（{loreEditorEntries.length} 条）
+                    </strong>
+                    <div style={{ display: 'flex', gap: 6 }}>
+                      <button
+                        className="btn btn-xs btn-primary"
+                        onClick={() => {
+                          setEditingLoreUid('__new__');
+                          setLoreDraft({
+                            comment: '',
+                            keysText: '',
+                            content: '',
+                            constant: false,
+                            enabled: true,
+                            position: 'after_char',
+                            depth: 4,
+                            order: 100,
+                          });
+                        }}
+                      >
+                        + 新增词条
+                      </button>
+                      <button
+                        className="btn btn-xs"
+                        onClick={() => {
+                          setLoreEditorTarget(null);
+                          setEditingLoreUid(null);
+                        }}
+                      >
+                        关闭编辑器
+                      </button>
+                    </div>
+                  </div>
+
+                  <input
+                    className="input"
+                    style={{ fontSize: 11.5, padding: '4px 8px' }}
+                    placeholder="搜索词条标题、关键词或内容…"
+                    value={loreEditorSearch}
+                    onChange={(e) => setLoreEditorSearch(e.target.value)}
+                  />
+
+                  {editingLoreUid && (
+                    <div
+                      style={{
+                        padding: 8,
+                        borderRadius: 6,
+                        border: '1px solid rgba(148,163,184,0.3)',
+                        background: 'rgba(30,41,59,0.85)',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 6,
+                      }}
+                    >
+                      <div style={{ fontSize: 11.5, fontWeight: 600 }}>
+                        {editingLoreUid === '__new__' ? '新建词条' : `编辑词条 #${editingLoreUid}`}
+                      </div>
+                      <input
+                        className="input"
+                        style={{ fontSize: 12, padding: '4px 8px' }}
+                        placeholder="词条标题 / 注释（comment）"
+                        value={loreDraft.comment}
+                        onChange={(e) => setLoreDraft((d) => ({ ...d, comment: e.target.value }))}
+                      />
+                      <input
+                        className="input"
+                        style={{ fontSize: 11.5, padding: '4px 8px' }}
+                        placeholder="触发关键词（逗号分隔；蓝灯常驻时可留空）"
+                        value={loreDraft.keysText}
+                        onChange={(e) => setLoreDraft((d) => ({ ...d, keysText: e.target.value }))}
+                      />
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center', fontSize: 11 }}>
+                        <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                          <input
+                            type="checkbox"
+                            checked={loreDraft.constant}
+                            onChange={(e) => setLoreDraft((d) => ({ ...d, constant: e.target.checked }))}
+                          />
+                          📌 常驻（蓝灯）
+                        </label>
+                        <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                          <input
+                            type="checkbox"
+                            checked={loreDraft.enabled}
+                            onChange={(e) => setLoreDraft((d) => ({ ...d, enabled: e.target.checked }))}
+                          />
+                          启用
+                        </label>
+                        <select
+                          className="input"
+                          style={{ fontSize: 11, padding: '2px 6px', height: 24, width: 'auto' }}
+                          value={loreDraft.position}
+                          onChange={(e) =>
+                            setLoreDraft((d) => ({
+                              ...d,
+                              position: e.target.value as 'before_char' | 'after_char' | 'in_chat',
+                            }))
+                          }
+                        >
+                          <option value="before_char">角色前 (before)</option>
+                          <option value="after_char">角色后 (after)</option>
+                          <option value="in_chat">对话内 (in_chat)</option>
+                        </select>
+                        {loreDraft.position === 'in_chat' && (
+                          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                            深度
+                            <input
+                              type="number"
+                              className="input"
+                              style={{ width: 56, padding: '2px 4px', fontSize: 11 }}
+                              min={0}
+                              max={999}
+                              value={loreDraft.depth}
+                              onChange={(e) =>
+                                setLoreDraft((d) => ({ ...d, depth: Math.max(0, Number(e.target.value) || 0) }))
+                              }
+                            />
+                          </label>
+                        )}
+                        <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                          排序
+                          <input
+                            type="number"
+                            className="input"
+                            style={{ width: 64, padding: '2px 4px', fontSize: 11 }}
+                            min={0}
+                            max={9999}
+                            value={loreDraft.order}
+                            onChange={(e) =>
+                              setLoreDraft((d) => ({ ...d, order: Math.max(0, Number(e.target.value) || 0) }))
+                            }
+                          />
+                        </label>
+                      </div>
+                      <textarea
+                        className="textarea"
+                        style={{ minHeight: 140, fontSize: 12, lineHeight: 1.55 }}
+                        placeholder="词条正文内容…"
+                        value={loreDraft.content}
+                        onChange={(e) => setLoreDraft((d) => ({ ...d, content: e.target.value }))}
+                      />
+                      <div style={{ display: 'flex', gap: 6, justifyContent: 'flex-end' }}>
+                        <button className="btn btn-xs" onClick={() => setEditingLoreUid(null)}>
+                          取消
+                        </button>
+                        <button className="btn btn-xs btn-primary" onClick={() => void saveLoreEntryDraft()}>
+                          💾 保存词条
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  <div style={{ maxHeight: 320, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 4 }}>
+                    {loreEditorEntries
+                      .filter((entry) => {
+                        const q = loreEditorSearch.trim().toLowerCase();
+                        if (!q) return true;
+                        return (
+                          (entry.comment || '').toLowerCase().includes(q) ||
+                          (entry.keys || []).join(',').toLowerCase().includes(q) ||
+                          (entry.content || '').toLowerCase().includes(q)
+                        );
+                      })
+                      .map((entry) => (
+                        <div
+                          key={entry.uid}
+                          className={`st-prompt-row ${entry.enabled ? '' : 'disabled'}`}
+                          style={{ padding: '5px 8px' }}
+                        >
+                          <div className="st-prompt-left" style={{ minWidth: 0 }}>
+                            <span className="st-star">{entry.constant ? '📌' : '🔑'}</span>
+                            <div style={{ minWidth: 0 }}>
+                              <div className="st-prompt-name" title={entry.comment}>
+                                {entry.comment || `词条 #${entry.uid}`}
+                              </div>
+                              <div className="muted" style={{ fontSize: 10.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                {entry.constant ? '常驻' : `关键词：${(entry.keys ?? []).slice(0, 4).join('、') || '无'}`}
+                                {' · '}
+                                {entry.position}
+                                {entry.position === 'in_chat' ? `@D${entry.depth ?? 4}` : ''}
+                                {' · '}
+                                #{entry.order} · {(entry.content ?? '').length}字
+                              </div>
+                            </div>
+                          </div>
+                          <div className="st-prompt-right" style={{ gap: 4 }}>
+                            <button
+                              className="btn btn-xs"
+                              onClick={() => {
+                                setEditingLoreUid(entry.uid);
+                                setLoreDraft({
+                                  comment: entry.comment || '',
+                                  keysText: (entry.keys ?? []).join('，'),
+                                  content: entry.content || '',
+                                  constant: Boolean(entry.constant),
+                                  enabled: Boolean(entry.enabled),
+                                  position: entry.position || 'after_char',
+                                  depth: entry.depth ?? 4,
+                                  order: entry.order ?? 100,
+                                });
+                              }}
+                            >
+                              编辑
+                            </button>
+                            <button
+                              className="btn btn-xs btn-danger"
+                              onClick={() => void deleteLoreEntryByUid(entry.uid)}
+                            >
+                              删
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                  </div>
+                </div>
+              )}
             </div>
           )}
 

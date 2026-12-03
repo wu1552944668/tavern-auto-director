@@ -3361,6 +3361,154 @@ server.registerTool(
 );
 
 server.registerTool(
+  'story_app_get_lorebook_detail',
+  {
+    title: 'Get Full Lorebook Entries for Editor',
+    description: 'Fetch full editable entries (including content, keys, position, depth, order) for an embedded or external lorebook.',
+    inputSchema: {
+      source: z.enum(['embedded', 'external']),
+      cardId: z.string().optional(),
+      lorebookId: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ source, cardId, lorebookId }) => {
+    if (source === 'embedded') {
+      const card = cardId ? storage.getCard(cardId) : null;
+      if (!card) throw new Error(`Card not found: ${cardId ?? ''}`);
+      const book = card.embeddedLorebook;
+      return {
+        content: [{ type: 'text', text: 'ok' }],
+        structuredContent: {
+          source: 'embedded',
+          cardId: card.id,
+          name: book?.name || `${card.name} 内嵌世界书`,
+          entries: book?.entries ?? [],
+        },
+      };
+    }
+    const book = lorebookId ? storage.getLorebook(lorebookId) : null;
+    if (!book) throw new Error(`Lorebook not found: ${lorebookId ?? ''}`);
+    return {
+      content: [{ type: 'text', text: 'ok' }],
+      structuredContent: {
+        source: 'external',
+        lorebookId: book.id,
+        name: book.name,
+        entries: book.entries ?? [],
+      },
+    };
+  },
+);
+
+server.registerTool(
+  'story_app_save_lorebook_entry',
+  {
+    title: 'Save or Delete Lorebook Entry',
+    description: 'Create, update, or delete a single entry in an embedded character card lorebook or an external lorebook and persist to disk immediately.',
+    inputSchema: {
+      source: z.enum(['embedded', 'external']),
+      cardId: z.string().optional(),
+      lorebookId: z.string().optional(),
+      action: z.enum(['upsert', 'delete']),
+      uid: z.string().optional(),
+      entry: z
+        .object({
+          comment: z.string(),
+          content: z.string(),
+          keys: z.array(z.string()).default([]),
+          secondaryKeys: z.array(z.string()).optional(),
+          constant: z.boolean().default(false),
+          enabled: z.boolean().default(true),
+          position: z.enum(['before_char', 'after_char', 'in_chat']).default('after_char'),
+          depth: z.number().int().min(0).max(999).default(4),
+          order: z.number().int().min(0).max(9999).default(100),
+        })
+        .optional(),
+      conversationId: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ source, cardId, lorebookId, action, uid, entry, conversationId }) => {
+    const applyMutation = (entries: Lorebook['entries']): Lorebook['entries'] => {
+      if (action === 'delete') {
+        if (!uid) return entries;
+        return entries.filter((e) => e.uid !== uid);
+      }
+      if (!entry) throw new Error('Missing entry payload for upsert');
+      const cleanedKeys = entry.keys.map((k) => k.trim()).filter(Boolean);
+      const cleanedSecondary = (entry.secondaryKeys ?? []).map((k) => k.trim()).filter(Boolean);
+      const targetUid = uid?.trim() || `entry_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`;
+      const existingIdx = entries.findIndex((e) => e.uid === targetUid);
+      const existing = existingIdx >= 0 ? entries[existingIdx] : undefined;
+      const nextItem: Lorebook['entries'][number] = {
+        ...(existing ?? {
+          selectiveLogic: 0 as const,
+          role: 'system' as const,
+          caseSensitive: false,
+          matchWholeWords: false,
+          excludeRecursion: false,
+          preventRecursion: false,
+          delayUntilRecursion: false,
+        }),
+        uid: targetUid,
+        comment: entry.comment.trim() || `词条 #${targetUid}`,
+        content: entry.content,
+        keys: cleanedKeys,
+        secondaryKeys: cleanedSecondary,
+        constant: entry.constant,
+        selective: !entry.constant,
+        enabled: entry.enabled,
+        position: entry.position,
+        depth: entry.depth,
+        order: entry.order,
+      };
+      if (existingIdx >= 0) {
+        const copy = [...entries];
+        copy[existingIdx] = nextItem;
+        return copy;
+      }
+      return [...entries, nextItem];
+    };
+
+    let updatedEntries: Lorebook['entries'] = [];
+    if (source === 'embedded') {
+      const card = cardId ? storage.getCard(cardId) : null;
+      if (!card) throw new Error(`Card not found: ${cardId ?? ''}`);
+      if (!card.embeddedLorebook) {
+        card.embeddedLorebook = {
+          id: `${card.id}_embedded`,
+          name: `${card.name} 内嵌世界书`,
+          scanDepth: 4,
+          tokenBudget: 2048,
+          recursiveScanning: true,
+          maxRecursionSteps: 3,
+          entries: [],
+          importedAt: new Date().toISOString(),
+        };
+      }
+      card.embeddedLorebook.entries = applyMutation(card.embeddedLorebook.entries);
+      updatedEntries = card.embeddedLorebook.entries;
+      storage.saveCard(card);
+    } else {
+      const book = lorebookId ? storage.getLorebook(lorebookId) : null;
+      if (!book) throw new Error(`Lorebook not found: ${lorebookId ?? ''}`);
+      book.entries = applyMutation(book.entries ?? []);
+      updatedEntries = book.entries;
+      storage.saveLorebook(book);
+    }
+
+    return {
+      content: [{ type: 'text', text: `${action} lorebook entry ok` }],
+      structuredContent: {
+        ...buildBootstrapPayload({ conversationId }),
+        updatedEntries,
+      },
+    };
+  },
+);
+
+server.registerTool(
   'story_app_stage_director_input',
   {
     title: 'Stage Real User Input for Director Mode',
