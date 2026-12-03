@@ -189,6 +189,8 @@ describe('Auto-Director Turn Planning, Focus Rotation & Ticket Injection', () =>
     expect(fullPrompt).toContain('多视角与多人物联动');
     expect(fullPrompt).toContain('严禁客服式端菜单 OOC');
     expect(fullPrompt).toContain('严禁角色全知');
+    expect(fullPrompt).toContain('严禁前后文、时间线与世界设定打架');
+    expect(fullPrompt).toContain('色色与正剧/人设双轨平衡');
     expect(fullPrompt).not.toContain('天气变化');
 
     // StoryLogStore.truncateToCount cleanly rolls back an auto-run batch
