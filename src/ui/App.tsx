@@ -1713,7 +1713,7 @@ export function AppView() {
                             if (ticket) {
                               await app.sendMessage({
                                 role: 'user',
-                                content: [{ type: 'text', text: `[Gatekeeper] 派发导演参谋 [turn:${ticket}]` }],
+                                content: [{ type: 'text', text: '[Gatekeeper] 派发已就绪的导演参谋' }],
                               } as Parameters<App['sendMessage']>[0]);
                               setStatusMsg('已唤醒全上下文对话导演，回复将自动送达本面板…');
                             } else {
@@ -1863,7 +1863,7 @@ export function AppView() {
                             if (ticket) {
                               await app.sendMessage({
                                 role: 'user',
-                                content: [{ type: 'text', text: `[Gatekeeper] 派发导演参谋 [turn:${ticket}]` }],
+                                content: [{ type: 'text', text: '[Gatekeeper] 派发已就绪的导演参谋' }],
                               } as Parameters<App['sendMessage']>[0]);
                             } else {
                               setDirectorSending(false);
@@ -1887,7 +1887,7 @@ export function AppView() {
                           if (ticket) {
                             await app.sendMessage({
                               role: 'user',
-                              content: [{ type: 'text', text: `[Gatekeeper] 派发导演参谋 [turn:${ticket}]` }],
+                              content: [{ type: 'text', text: '[Gatekeeper] 派发已就绪的导演参谋' }],
                             } as Parameters<App['sendMessage']>[0]);
                           } else {
                             setDirectorSending(false);

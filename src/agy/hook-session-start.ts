@@ -3,11 +3,8 @@ import { fileURLToPath } from 'node:url';
 import { TavernStorage, resolveDataDir } from '../core/storage.js';
 import {
   assembleSessionStart,
-  formatCompactState,
   splitIntoInjectChunks,
 } from '../core/prompt-assembler.js';
-import { scanLorebooks } from '../core/lorebook-engine.js';
-import { evaluateMacros } from '../core/macro-engine.js';
 import { StoryLogStore, resolveStoryKey } from '../core/story-log.js';
 import type { DispatchTicket, Lorebook } from '../core/types.js';
 
@@ -149,108 +146,19 @@ export function buildWriterTicketInjection(
     recentTurnTexts.push(ticket.input);
   }
 
-  if (isAdvisor) {
-    const userName = config.userName || 'User';
-    const macroCtx = {
-      char: card.name,
-      user: userName,
-      persona: config.userPersona || '',
-      scenario: card.scenario || '',
-      vars: { ...parentSession.variables },
-      statData: { ...(parentSession.statData ?? {}) },
-    };
-    const renderMacro = (txt: string) => evaluateMacros(txt, macroCtx);
-    const renderedGreeting = selectedGreetingRaw ? renderMacro(selectedGreetingRaw) : '';
-    const renderedLatestScene = latestSceneAnchor ? renderMacro(latestSceneAnchor) : '';
-
-    // Scan BOTH embedded card lorebook AND active external lorebooks so the advisor NEVER guesses world lore blindly!
-    const allBooks: Lorebook[] = card.embeddedLorebook ? [card.embeddedLorebook, ...lorebooks] : lorebooks;
-    const loreScan = scanLorebooks(allBooks, {
-      recentMessages: recentTurnTexts.slice(-8),
-      currentTurn: parentSession.turnCount + 1,
-      cooldownTurns: 0,
-      injectedLorebookTurns: {},
-    });
-    const constantInChat = allBooks.flatMap((b) =>
-      b.entries.filter((e) => e.enabled && e.constant && e.position === 'in_chat'),
-    );
-    const loreEntries = [
-      ...loreScan.constantBefore.map((x) => x.entry),
-      ...loreScan.constantAfter.map((x) => x.entry),
-      ...constantInChat,
-      ...loreScan.triggered.map((x) => x.entry),
-    ];
-    const seenLore = new Set<string>();
-    const renderedLoreParts: string[] = [];
-    let loreBudgetChars = 0;
-    for (const entry of loreEntries) {
-      const dedupKey = `${entry.uid}:${entry.comment}:${entry.content.slice(0, 40)}`;
-      if (seenLore.has(dedupKey)) continue;
-      seenLore.add(dedupKey);
-      const body = renderMacro(entry.content).trim();
-      if (!body) continue;
-      if (loreBudgetChars + body.length > 36000) break;
-      loreBudgetChars += body.length;
-      renderedLoreParts.push(`### [${entry.constant ? '常驻设定' : '触发词条'}] ${entry.comment || entry.keys.join('/')}\n${body}`);
-    }
-
-    const convArg = targetConvId !== 'default' ? `"conversationId": ${JSON.stringify(targetConvId)}, ` : '';
-    const recentDirectorHistory = (parentSession.directorChat ?? [])
-      .slice(-10)
-      .map((m) => `[${m.role === 'user' ? '玩家' : '导演参谋'}] ${m.content}`)
-      .join('\n\n');
-    const poolText = (parentSession.customEventPool ?? [])
-      .map((e, i) => `${i + 1}. [${e.used ? '已触发' : '待触发'}/${e.polarity ?? 'neutral'}] ${e.title}：${e.detail}`)
-      .join('\n');
-    const compactLiveState = formatCompactState(parentSession.state, card.name);
-
-    const advisorBlocks = [
-      `[Interactive Director Console · 全上下文真实场记导演模式]`,
-      `你是当前互动小说的「真正导演与剧情参谋」。你已完整掌握角色卡、玩家人设、内嵌与外部世界书词条全文、MVU 状态、第 #0 楼开场白以及上一幕最新定格现场。你正在右侧独立导演控制台与玩家对话，绝不直接写正文楼层！`,
-      config.userPersona?.trim()
-        ? `# 玩家角色设定 (${userName})\n${renderMacro(config.userPersona)}`
-        : `# 玩家名称：${userName}`,
-      `# 角色卡设定 (${card.name})\n${renderMacro(card.description || '')}\n${card.personality ? `性格：${renderMacro(card.personality)}\n` : ''}${card.scenario ? `背景场景：${renderMacro(card.scenario)}` : ''}`,
-      renderedLoreParts.length > 0
-        ? `# 世界书真实设定词条（严禁违背或凭刻板印象脑补相反设定！）\n${renderedLoreParts.join('\n\n')}`
-        : '',
-      compactLiveState || '',
-      Object.keys(parentSession.statData ?? {}).length > 0
-        ? `# 当前 MVU 状态变量\n\`\`\`json\n${JSON.stringify(parentSession.statData, null, 2).slice(0, 6000)}\n\`\`\``
-        : '',
-      renderedGreeting
-        ? `# 第 #0 楼开场白原文（若尚未产生后续楼层，这就是当前正在发生的第一现场！）\n${renderedGreeting}`
-        : '',
-      resumedStoryBlock ? `# 历史剧情脉络与楼层记录\n${resumedStoryBlock.slice(-22000)}` : '',
-      renderedLatestScene
-        ? `# 🎯【前一幕最新定格现场（一切下一步推演必须 100% 从此刻此地接续！）】\n${renderedLatestScene.slice(-4500)}`
-        : '',
-      (parentSession.directorToneTags ?? []).length > 0
-        ? `# 当前选定故事基调标签\n${parentSession.directorToneTags!.join('、')}`
-        : '',
-      poolText ? `# 当前专属随机事件池\n${poolText}` : '',
-      recentDirectorHistory ? `# 导演控制台历史对话\n${recentDirectorHistory}` : '',
-      `# 玩家本轮提问 / 讨论内容\n${ticket.input}`,
-      [
-        '[Director Advisor Methodology & Delivery Contract]',
-        '1. **严禁脱离前一幕现状瞎编场景**！分析下一幕剧情走向时，必须严格按以下「五步现场推演法」组织你的 `reply`：',
-        '   - **① 📍 当前定格现状**：先讲明白前一幕末尾（或第 #0 楼末尾）正停在什么时间、什么地点、{{user}} 与在场人物刚发生了什么、当前即时气氛与处境是什么（证明你真正读懂了现场与世界书，绝不瞬移跳戏！）。',
-        '   - **② 👁️ 主要人物状态、视角边界与自主行动**：逐一分析当前在场（及紧邻关联）角色此刻知道什么/不知道什么（严防全知）、内心真实想法是什么，以及**基于她们自身性格，下一秒她们会主动做出什么反应或行动**（不被动等 {{user}} 推一步动一步）。',
-        '   - **③ 💡 有趣的下一步点子（2~3 个差异化分支）**：必须从当前这一秒的现场自然生长出来！给出 2~3 个有意思、有反差或有戏剧张力的发展点子（如：顺势破冰/误会发酵/触发世界观特殊细节或新人物介入），讲清每个点子的看点与后续连锁反应。',
-        '   - **④ 🎤 询问玩家意图**：在回复末尾热情、具体地询问玩家对哪个方向感兴趣、希望 {{user}} 采取什么态度，或想微调哪个细节。',
-        '2. **多方案一键采纳**：若你提出了多个分支点子（如方案 A / B / C），请在调用 `director_commit_reply` 时把它们全部填入 `suggestedBranches: [{"label": "方案A：简短标题", "direction": "可直接执行的完整本幕方向描述", "guidelines": ["可选注意事项"], "redlines": ["可选红线"]}]`，方便玩家在侧边栏直接点击任一按钮一键采纳！',
-        '3. 严禁调用 `story_commit_turn`！必须通过 `call_mcp_tool(ServerName="tavern-in-agy_tavern-in-agy", ToolName="director_commit_reply", Arguments={' + convArg + '"reply": "...", "suggestedBranches": [...], "suggestedEventPool": [...]})` 提交回复。',
-        '4. 提交成功后，向左侧守门员仅回复一行极简确认：`🎬 导演参谋回复已送达侧边栏`（严禁在主对话复述回复内容）。',
-      ].join('\n'),
-    ].filter(Boolean);
-
-    const chunks = splitIntoInjectChunks(advisorBlocks.join('\n\n---\n\n'), 20480);
-    return {
-      injectSteps: chunks.map((chunk) => ({
-        systemMessage: { systemMessage: chunk },
-      })),
-    };
-  }
+  const advisorMeta = isAdvisor
+    ? {
+        latestSceneAnchor,
+        recentDirectorHistory: (parentSession.directorChat ?? [])
+          .slice(-10)
+          .map((m) => `[${m.role === 'user' ? '玩家' : '导演参谋'}] ${m.content}`)
+          .join('\n\n'),
+        customEventPoolText: (parentSession.customEventPool ?? [])
+          .map((e, i) => `${i + 1}. [${e.used ? '已触发' : '待触发'}/${e.polarity ?? 'neutral'}] ${e.title}：${e.detail}`)
+          .join('\n'),
+        toneTags: parentSession.directorToneTags ?? [],
+      }
+    : undefined;
 
   const bundle = assembleSessionStart({
     config,
@@ -264,6 +172,7 @@ export function buildWriterTicketInjection(
     slotId: ticket.slotId,
     commitConversationId: targetConvId !== 'default' ? targetConvId : undefined,
     autoTurnMeta: ticket.autoTurnMeta,
+    advisorMeta,
   });
 
   writerSession.variables = bundle.variables;

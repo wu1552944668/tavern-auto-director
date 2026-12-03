@@ -382,6 +382,8 @@ export interface SessionRuntime {
   directorToneTags?: string[];
   /** Per-window custom random event pool generated/edited in Director Console (inspired by random-event-director) */
   customEventPool?: CustomRandomEvent[];
+  /** Staged director_advisor ticket ID awaiting Gatekeeper dispatch (keeps ticket ID out of main chat user input) */
+  pendingDirectorAdvisorTicket?: string;
 }
 
 export interface SessionSnapshot {

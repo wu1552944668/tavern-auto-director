@@ -64,34 +64,37 @@ export function handlePreInvocation(
     if (earlySession.isWriterSubagent) {
       return {};
     }
-    const subagentInit = !lastUserInput ? readSubagentInitialMessage(payload.transcriptPath) : null;
-    const candidatePrompt = lastUserInput || subagentInit?.content || '';
-    const explicitTicketId = candidatePrompt ? extractDispatchTicketId(candidatePrompt) : null;
-    const senderConvId = subagentInit?.senderConversationId;
-    const isFallbackWriterTrigger =
-      !explicitTicketId &&
-      !earlySession.rpModeActive &&
-      Boolean(candidatePrompt) &&
-      FALLBACK_WRITER_TRIGGER_RE.test(candidatePrompt);
+    // CRITICAL GUARD: Main `/rp` Gatekeeper windows have `rpModeActive === true` and MUST NEVER
+    // claim a dispatch ticket or receive full card/lorebook injection! Only spawned subagent sessions claim tickets.
+    if (!earlySession.rpModeActive) {
+      const subagentInit = !lastUserInput ? readSubagentInitialMessage(payload.transcriptPath) : null;
+      const candidatePrompt = lastUserInput || subagentInit?.content || '';
+      const explicitTicketId = candidatePrompt ? extractDispatchTicketId(candidatePrompt) : null;
+      const senderConvId = subagentInit?.senderConversationId;
+      const isFallbackWriterTrigger =
+        !explicitTicketId &&
+        Boolean(candidatePrompt) &&
+        FALLBACK_WRITER_TRIGGER_RE.test(candidatePrompt);
 
-    if (explicitTicketId || isFallbackWriterTrigger) {
-      const ticket =
-        (explicitTicketId ? storage.claimDispatchTicket(explicitTicketId) : null) ||
-        (senderConvId ? storage.claimDispatchByConversation(senderConvId) : null) ||
-        (!explicitTicketId ? storage.claimSoleDispatchTicket() : null);
-      if (ticket) {
-        return buildWriterTicketInjection(ticket, convId, storage);
-      }
-      return {
-        injectSteps: [
-          {
-            systemMessage: {
-              systemMessage:
-                '[TavernInAGY · Dispatch Ticket Missing] No matching unclaimed dispatch ticket was found for this story-writer turn (expired, already claimed, or ambiguous concurrent dispatches without `[turn:<ticket>]`). Do NOT fabricate story prose or call `story_commit_turn`; report this error back to the director immediately.',
+      if (explicitTicketId || isFallbackWriterTrigger) {
+        const ticket =
+          (explicitTicketId ? storage.claimDispatchTicket(explicitTicketId) : null) ||
+          (senderConvId ? storage.claimDispatchByConversation(senderConvId) : null) ||
+          (!explicitTicketId ? storage.claimSoleDispatchTicket() : null);
+        if (ticket) {
+          return buildWriterTicketInjection(ticket, convId, storage);
+        }
+        return {
+          injectSteps: [
+            {
+              systemMessage: {
+                systemMessage:
+                  '[TavernInAGY · Dispatch Ticket Missing] No matching unclaimed dispatch ticket was found for this story-writer turn (expired, already claimed, or ambiguous concurrent dispatches without `[turn:<ticket>]`). Do NOT fabricate story prose or call `story_commit_turn`; report this error back to the director immediately.',
+              },
             },
-          },
-        ],
-      };
+          ],
+        };
+      }
     }
   }
 
@@ -347,15 +350,19 @@ export function handlePreInvocation(
       dispatchedAt = now;
     }
 
-    // Direct routing for Interactive Director Advisor ticket triggered quietly from side-pane Director Console
-    const advisorTicketMatch = /^\[Gatekeeper\]\s*派发导演参谋\s*\[turn:([a-zA-Z0-9_-]+)\]/i.exec(
+    // Direct routing for Interactive Director Advisor triggered quietly from side-pane Director Console
+    const advisorTriggerMatch = /^\[Gatekeeper\]\s*(?:派发已就绪的导演参谋|派发导演参谋(?:\s*\[turn:([a-zA-Z0-9_-]+)\])?)/i.exec(
       lastUserInput.trim(),
     );
-    if (!hasFreshStagedInput && advisorTicketMatch) {
-      const ticketId = advisorTicketMatch[1];
+    if (!hasFreshStagedInput && advisorTriggerMatch) {
+      const ticketId = advisorTriggerMatch[1] || session.pendingDirectorAdvisorTicket;
+      session.pendingDirectorAdvisorTicket = undefined;
       session.lastUserInputHash = inputHash;
       session.lastDispatchedUserStep = currentUserStepStamp ?? undefined;
       storage.saveSession(session);
+      if (!ticketId) {
+        return {};
+      }
       const modelTier = config.autoDirectorModel ?? 'inherit';
       return {
         injectSteps: [

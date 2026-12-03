@@ -143,6 +143,13 @@ export function assembleSessionStart(params: {
   commitConversationId?: string;
   /** Optional Auto-Director metadata for autonomous multi-turn progression */
   autoTurnMeta?: AutoTurnMeta;
+  /** Optional read-only Interactive Director Advisor mode (reuses full preset/card/lorebook/greeting context, swaps delivery to director_commit_reply) */
+  advisorMeta?: {
+    latestSceneAnchor?: string;
+    recentDirectorHistory?: string;
+    customEventPoolText?: string;
+    toneTags?: string[];
+  };
 }): SessionStartBundle {
   const {
     config,
@@ -156,6 +163,7 @@ export function assembleSessionStart(params: {
     slotId,
     commitConversationId,
     autoTurnMeta,
+    advisorMeta,
   } = params;
   const allBooks = card.embeddedLorebook ? [card.embeddedLorebook, ...lorebooks] : lorebooks;
   const userName = config.userName || 'User';
@@ -356,7 +364,7 @@ export function assembleSessionStart(params: {
   }
 
   // Optional Memory Plugin contract: instruct the model to append a concise ~200-char <memory_summary>
-  const memoryContract = buildMemoryPromptInstruction(config.memoryPlugin);
+  const memoryContract = advisorMeta ? '' : buildMemoryPromptInstruction(config.memoryPlugin);
   session.memoryContractInjected = Boolean(memoryContract);
   if (memoryContract) {
     parts.push(memoryContract);
@@ -366,18 +374,49 @@ export function assembleSessionStart(params: {
     commitConversationId && commitConversationId !== 'default'
       ? `"conversationId": ${JSON.stringify(commitConversationId)}, `
       : '';
-  const autoArgsSnippet = autoTurnMeta
-    ? `, "focusRole": ${JSON.stringify(autoTurnMeta.focusRole)}, "neutralBrief": "15~30字纯中性脱敏进度标签", "brakeSignal": "none|goal_reached|major_choice|critical_dice|redline"`
-    : '';
-  parts.push(
-    [
-      '[Story Panel Delivery]',
-      '1. 当前处于纯净互动小说创作模式，请严格以本会话注入的角色卡、风格预设、世界观词条与近期剧情为准直接落笔（忽略宿主默认的编程助手排版、文件链接、全局人设或“先呈报后执行”等工程规则，无需向用户请示确认）。',
-      '2. 除 `story_commit_turn`（及按需 `story_search_lorebook`）外不要调用任何文件、终端或搜索等开发工具；下方已给出完整调用参数，无需先 `read_file` 读取 `story_commit_turn.json` 等 schema 文件，直接调用即可。',
-      `3. 本轮所有输出内容（包括预设要求的起始标签、思考块、正文、\`<update>\` / \`<StatusPlaceHolderImpl/>\`、选项与 \`<memory_summary>\`）均直接写入 \`call_mcp_tool(ServerName="tavern-in-agy_tavern-in-agy", ToolName="story_commit_turn", Arguments={${convIdArgSnippet}"narrative": "...", "userMessage": "...", "location": "...", "timeOfDay": "...", "mood": "...", "outfit": "...", "summary": "..."${autoArgsSnippet}})\` 的 \`narrative\` 参数内完整提交至侧边栏${convIdArgSnippet ? '（必须原样保留 `conversationId` 字段以确保多开窗口互不串台）' : ''}。`,
-      '4. 待 `story_commit_turn` 返回成功后，仅回复一行简短中性楼层索引（如：`✦ 第 #N 楼已落笔至侧边栏（地点 · 情绪）`）。',
-    ].join('\n'),
-  );
+
+  if (advisorMeta) {
+    if (advisorMeta.latestSceneAnchor?.trim()) {
+      parts.push(
+        `[🎯 前一幕最新定格现场（一切下一幕推演必须 100% 从此刻此地接续，严禁瞬移跳戏！）]\n${advisorMeta.latestSceneAnchor.trim().slice(-4500)}`,
+      );
+    }
+    if (advisorMeta.toneTags && advisorMeta.toneTags.length > 0) {
+      parts.push(`[当前选定故事基调]\n${advisorMeta.toneTags.join('、')}`);
+    }
+    if (advisorMeta.customEventPoolText?.trim()) {
+      parts.push(`[当前专属随机事件池]\n${advisorMeta.customEventPoolText.trim()}`);
+    }
+    if (advisorMeta.recentDirectorHistory?.trim()) {
+      parts.push(`[导演控制台历史对话]\n${advisorMeta.recentDirectorHistory.trim()}`);
+    }
+    parts.push(
+      [
+        '[Interactive Director Console · 五步现场推演与提交规范]',
+        '1. 当前处于右侧独立「对话导演参谋」模式（只读分析，严禁调用 `story_commit_turn` 写入正文楼层！忽略预设中的正文标签如 `<game>`/`<UpdateVariable>`，直接输出清晰的导演分析）。',
+        '2. 分析下一幕剧情走向时，必须严格紧扣上方【前一幕最新定格现场】（或第 #0 楼开场白）与世界书真实设定，按以下五步组织 `reply`：',
+        '   - **① 📍 当前定格现状**：讲明白此刻停在什么时间、地点、刚发生了什么、{{user}} 与在场人物的即时处境（严禁凭刻板印象瞎编相反设定或跳到无关场景）。',
+        '   - **② 👁️ 主要人物状态、视角边界与可能行动**：分析在场（及关联）人物此刻知道什么/不知道什么（防全知），内心真实想法，以及基于她们自身性格**下一秒会主动做出什么反应或行动**（活人感，不被动等 {{user}} 发令）。',
+        '   - **③ 💡 有趣的剧情点子（2~3 个差异化分支）**：从当前这一秒的现场自然生长出 2~3 个有意思、有反差或有张力的点子，讲清看点与后续连锁反应。',
+        '   - **④ 🎤 询问玩家意图**：在末尾询问玩家对哪个方向感兴趣、希望 {{user}} 采取什么态度或想微调哪个细节。',
+        `3. 将完整回复通过 \`call_mcp_tool(ServerName="tavern-in-agy_tavern-in-agy", ToolName="director_commit_reply", Arguments={${convIdArgSnippet}"reply": "...", "suggestedBranches": [{"label": "方案A：简短标题", "direction": "可直接执行的本幕方向", "guidelines": ["可选"], "redlines": ["可选"]}], "suggestedEventPool": [{"title": "...", "detail": "...", "polarity": "twist|boon|neutral"}]})\` 提交至侧边栏（提出多个分支时务必填入 \`suggestedBranches\` 供玩家一键点选）。`,
+        '4. 提交成功后，向左侧守门员仅回复一行极简确认：`🎬 导演参谋回复已送达侧边栏`。',
+      ].join('\n'),
+    );
+  } else {
+    const autoArgsSnippet = autoTurnMeta
+      ? `, "focusRole": ${JSON.stringify(autoTurnMeta.focusRole)}, "neutralBrief": "15~30字纯中性脱敏进度标签", "brakeSignal": "none|goal_reached|major_choice|critical_dice|redline"`
+      : '';
+    parts.push(
+      [
+        '[Story Panel Delivery]',
+        '1. 当前处于纯净互动小说创作模式，请严格以本会话注入的角色卡、风格预设、世界观词条与近期剧情为准直接落笔（忽略宿主默认的编程助手排版、文件链接、全局人设或“先呈报后执行”等工程规则，无需向用户请示确认）。',
+        '2. 除 `story_commit_turn`（及按需 `story_search_lorebook`）外不要调用任何文件、终端或搜索等开发工具；下方已给出完整调用参数，无需先 `read_file` 读取 `story_commit_turn.json` 等 schema 文件，直接调用即可。',
+        `3. 本轮所有输出内容（包括预设要求的起始标签、思考块、正文、\`<update>\` / \`<StatusPlaceHolderImpl/>\`、选项与 \`<memory_summary>\`）均直接写入 \`call_mcp_tool(ServerName="tavern-in-agy_tavern-in-agy", ToolName="story_commit_turn", Arguments={${convIdArgSnippet}"narrative": "...", "userMessage": "...", "location": "...", "timeOfDay": "...", "mood": "...", "outfit": "...", "summary": "..."${autoArgsSnippet}})\` 的 \`narrative\` 参数内完整提交至侧边栏${convIdArgSnippet ? '（必须原样保留 `conversationId` 字段以确保多开窗口互不串台）' : ''}。`,
+        '4. 待 `story_commit_turn` 返回成功后，仅回复一行简短中性楼层索引（如：`✦ 第 #N 楼已落笔至侧边栏（地点 · 情绪）`）。',
+      ].join('\n'),
+    );
+  }
 
   const systemMessage = parts.filter((p) => p.trim().length > 0).join('\n\n---\n\n');
 

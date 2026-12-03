@@ -256,7 +256,25 @@ describe('Auto-Director Turn Planning, Focus Rotation & Ticket Injection', () =>
       dispatchedAt: Date.now(),
     });
 
-    const advisorInject = buildWriterTicketInjection(advisorTicket, 'advisor_sub_1', storage);
+    const gatekeeperSess = storage.getSession('conv_kemono');
+    gatekeeperSess.rpModeActive = true;
+    gatekeeperSess.pendingDirectorAdvisorTicket = advisorTicket.ticket;
+    storage.saveSession(gatekeeperSess);
+
+    // Main Gatekeeper window MUST ONLY receive the 1-line subagent router, ZERO lorebook/card prose!
+    const mainHook = handlePreInvocation(
+      { conversationId: 'conv_kemono', lastUserInput: '[Gatekeeper] 派发已就绪的导演参谋', invocationNum: 1 },
+      storage,
+    );
+    const mainInjected = (mainHook.injectSteps ?? []).map((s) => s.systemMessage?.systemMessage ?? '').join('\n');
+    expect(mainInjected).toContain('[Gatekeeper · Director Advisor Router]');
+    expect(mainInjected).toContain(`turn:${advisorTicket.ticket}`);
+    expect(mainInjected).not.toContain('全人类天生拥有兽耳与尾巴');
+
+    // Ticket remains unclaimed on disk until the spawned director-advisor subagent claims it!
+    const claimed = storage.claimDispatchTicket(advisorTicket.ticket);
+    expect(claimed).not.toBeNull();
+    const advisorInject = buildWriterTicketInjection(claimed!, 'advisor_sub_1', storage);
     const advisorPrompt = (advisorInject.injectSteps ?? [])
       .map((s) => s.systemMessage?.systemMessage ?? '')
       .join('\n');

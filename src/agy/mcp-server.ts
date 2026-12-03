@@ -3526,6 +3526,9 @@ server.registerTool(
       dispatchedAt: Date.now(),
     });
 
+    session.pendingDirectorAdvisorTicket = ticket.ticket;
+    storage.saveSession(session);
+
     return {
       content: [{ type: 'text', text: 'staged' }],
       structuredContent: {
