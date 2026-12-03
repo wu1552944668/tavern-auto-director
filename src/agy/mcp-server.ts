@@ -1364,6 +1364,16 @@ server.registerTool(
       suggestedDirection: z.string().optional(),
       suggestedGuidelines: z.array(z.string()).optional(),
       suggestedRedlines: z.array(z.string()).optional(),
+      suggestedBranches: z
+        .array(
+          z.object({
+            label: z.string().min(1),
+            direction: z.string().min(1),
+            guidelines: z.array(z.string()).optional(),
+            redlines: z.array(z.string()).optional(),
+          }),
+        )
+        .optional(),
       suggestedEventPool: z
         .array(
           z.object({
@@ -1394,6 +1404,15 @@ server.registerTool(
       used: false,
     }));
 
+    const normalizedBranches = (args.suggestedBranches ?? [])
+      .filter((b) => b.label.trim() && b.direction.trim())
+      .map((b) => ({
+        label: b.label.trim(),
+        direction: b.direction.trim(),
+        guidelines: b.guidelines?.map((s) => s.trim()).filter(Boolean),
+        redlines: b.redlines?.map((s) => s.trim()).filter(Boolean),
+      }));
+
     const msg = {
       id: `dmsg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       role: 'director' as const,
@@ -1401,6 +1420,7 @@ server.registerTool(
       suggestedDirection: args.suggestedDirection?.trim() || undefined,
       suggestedGuidelines: args.suggestedGuidelines?.map((s) => s.trim()).filter(Boolean),
       suggestedRedlines: args.suggestedRedlines?.map((s) => s.trim()).filter(Boolean),
+      suggestedBranches: normalizedBranches.length > 0 ? normalizedBranches : undefined,
       suggestedEventPool: normalizedPool.length > 0 ? normalizedPool : undefined,
       createdAt: now,
     };

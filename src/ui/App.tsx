@@ -226,6 +226,13 @@ interface CustomEventItem {
   used?: boolean;
 }
 
+interface DirectorBranchItem {
+  label: string;
+  direction: string;
+  guidelines?: string[];
+  redlines?: string[];
+}
+
 interface DirectorChatItem {
   id: string;
   role: 'user' | 'director';
@@ -233,6 +240,7 @@ interface DirectorChatItem {
   suggestedDirection?: string;
   suggestedGuidelines?: string[];
   suggestedRedlines?: string[];
+  suggestedBranches?: DirectorBranchItem[];
   suggestedEventPool?: CustomEventItem[];
   createdAt: string;
 }
@@ -1677,12 +1685,12 @@ export function AppView() {
                         {
                           label: '🎲 生成专属事件池',
                           prompt:
-                            '请结合当前角色卡、世界书与最新剧情，生成 5 个贴合当前世界观的专属随机事件（涵盖阻力变数与正向契机），并通过 suggestedEventPool 提交给我一键导入。',
+                            '请紧扣前一幕定格现场与当前世界书设定，生成 5 个自然衔接此刻处境的专属随机事件（涵盖暗流变数与意外契机，禁止脱离当前场景瞎编），并通过 suggestedEventPool 提交给我一键导入。',
                         },
                         {
                           label: '🧭 讨论下一步走向',
                           prompt:
-                            '请基于最新剧情楼层、角色动机与伏笔，分析接下来的 2~3 条高张力剧情走向，并给出 1 条最推荐的下一幕方向（通过 suggestedDirection 提供）。',
+                            '请严格从前一幕末尾（或第 #0 楼开场白）的现场出发按五步法分析：① 讲明白当前定格现状与处境；② 在场主要人物此刻的心理、知识边界与她们接下来最可能主动采取的行动；③ 提出 2~3 个从当前现场自然生长出来的有趣剧情点子（同步填入 suggestedBranches 供我任选）；④ 询问我对哪个方向感兴趣或想怎么微调。',
                         },
                         {
                           label: '🔍 伏笔与 MVU 体检',
@@ -1730,7 +1738,7 @@ export function AppView() {
 
                     <div
                       style={{
-                        maxHeight: 220,
+                        maxHeight: 280,
                         overflowY: 'auto',
                         display: 'flex',
                         flexDirection: 'column',
@@ -1763,9 +1771,31 @@ export function AppView() {
                               {m.role === 'user' ? '你' : '🎬 导演参谋'}
                             </div>
                             <div>{m.content}</div>
-                            {(m.suggestedDirection || (m.suggestedEventPool?.length ?? 0) > 0) && (
+                            {((m.suggestedBranches?.length ?? 0) > 0 ||
+                              m.suggestedDirection ||
+                              (m.suggestedEventPool?.length ?? 0) > 0) && (
                               <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 6 }}>
-                                {m.suggestedDirection && (
+                                {(m.suggestedBranches ?? []).map((b, bIdx) => (
+                                  <button
+                                    key={`${m.id}_br_${bIdx}`}
+                                    className="btn btn-xs btn-primary"
+                                    title={b.direction}
+                                    onClick={() => {
+                                      setAutoDirection(b.direction);
+                                      if (b.guidelines?.length) {
+                                        setAutoGuidelines(b.guidelines.join('，'));
+                                      }
+                                      if (b.redlines?.length) {
+                                        setAutoRedlines(b.redlines.join('，'));
+                                      }
+                                      setDirectorTab('cruise');
+                                      setStatusMsg(`已采纳「${b.label}」至自动推进面板`);
+                                    }}
+                                  >
+                                    📋 采纳 {b.label}
+                                  </button>
+                                ))}
+                                {!(m.suggestedBranches?.length) && m.suggestedDirection && (
                                   <button
                                     className="btn btn-xs btn-primary"
                                     onClick={() => {

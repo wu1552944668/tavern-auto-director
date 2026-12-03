@@ -191,6 +191,13 @@ export interface CustomRandomEvent {
   used?: boolean;
 }
 
+export interface DirectorBranchOption {
+  label: string;
+  direction: string;
+  guidelines?: string[];
+  redlines?: string[];
+}
+
 export interface DirectorChatMessage {
   id: string;
   role: 'user' | 'director';
@@ -198,6 +205,7 @@ export interface DirectorChatMessage {
   suggestedDirection?: string;
   suggestedGuidelines?: string[];
   suggestedRedlines?: string[];
+  suggestedBranches?: DirectorBranchOption[];
   suggestedEventPool?: CustomRandomEvent[];
   createdAt: string;
 }

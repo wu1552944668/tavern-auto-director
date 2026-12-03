@@ -201,4 +201,70 @@ describe('Auto-Director Turn Planning, Focus Rotation & Ticket Injection', () =>
     expect(kept).toHaveLength(1);
     expect(kept[0].narrative).toBe('开场第1楼');
   });
+
+  it('injects Greeting #0, embedded lorebook entries, and 5-step scene methodology into director-advisor on turn 0', () => {
+    const dir = makeTempDir();
+    const storage = new TavernStorage(dir);
+
+    storage.saveCard({
+      id: 'card_kemono',
+      name: '轻音少女_兽耳少女',
+      description: '兽耳世界观角色卡',
+      personality: '元气温柔',
+      scenario: '街头初遇',
+      firstMessage: '“忧，你看，那个哥哥的头顶……好光滑哦。”妹妹的水豚耳朵因担忧竖了起来。',
+      alternateGreetings: [],
+      messageExample: '',
+      systemPrompt: '',
+      postHistoryInstructions: '',
+      creatorNotes: '',
+      tags: [],
+      embeddedLorebook: {
+        id: 'emb_kemono',
+        name: '兽耳世界设定',
+        scanDepth: 4,
+        tokenBudget: 2048,
+        recursiveScanning: true,
+        maxRecursionSteps: 2,
+        importedAt: new Date().toISOString(),
+        entries: [
+          {
+            uid: '1',
+            keys: ['兽耳'],
+            secondaryKeys: [],
+            selective: false,
+            selectiveLogic: 0,
+            constant: true,
+            comment: '世界常识',
+            content: '本世界全人类天生拥有兽耳与尾巴，没有兽耳的人极为罕见。',
+            enabled: true,
+            order: 10,
+            position: 'before_char',
+          },
+        ],
+      },
+      importedAt: new Date().toISOString(),
+    });
+    storage.saveConfig({ activeCardId: 'card_kemono', userPersona: '穿越而来的无兽耳少年' });
+
+    const advisorTicket = storage.createDispatchTicket({
+      ticketKind: 'director_advisor',
+      conversationId: 'conv_kemono',
+      cardId: 'card_kemono',
+      slotId: 'default',
+      input: '请讨论下一步走向',
+      dispatchedAt: Date.now(),
+    });
+
+    const advisorInject = buildWriterTicketInjection(advisorTicket, 'advisor_sub_1', storage);
+    const advisorPrompt = (advisorInject.injectSteps ?? [])
+      .map((s) => s.systemMessage?.systemMessage ?? '')
+      .join('\n');
+
+    expect(advisorPrompt).toContain('全人类天生拥有兽耳与尾巴');
+    expect(advisorPrompt).toContain('那个哥哥的头顶……好光滑哦');
+    expect(advisorPrompt).toContain('穿越而来的无兽耳少年');
+    expect(advisorPrompt).toContain('前一幕最新定格现场');
+    expect(advisorPrompt).toContain('suggestedBranches');
+  });
 });
