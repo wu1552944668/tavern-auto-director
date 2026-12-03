@@ -3559,10 +3559,24 @@ server.registerTool(
         )
         .optional(),
       clearDirectorChat: z.boolean().optional(),
+      editDirectorMessage: z
+        .object({
+          id: z.string().min(1),
+          content: z.string().min(1),
+        })
+        .optional(),
+      rollbackDirectorMessageId: z.string().optional(),
     },
     _meta: APP_ONLY_META,
   },
-  async ({ conversationId, directorToneTags, customEventPool, clearDirectorChat }) => {
+  async ({
+    conversationId,
+    directorToneTags,
+    customEventPool,
+    clearDirectorChat,
+    editDirectorMessage,
+    rollbackDirectorMessageId,
+  }) => {
     const config = storage.getConfig();
     const targetConvId = (conversationId && conversationId.trim()) || DEFAULT_SESSION_ID;
     const activeCtx = storage.resolveActiveContext(targetConvId, config);
@@ -3579,6 +3593,20 @@ server.registerTool(
     }
     if (clearDirectorChat) {
       session.directorChat = [];
+      session.pendingDirectorAdvisorTicket = undefined;
+    }
+    if (editDirectorMessage) {
+      session.directorChat = (session.directorChat ?? []).map((m) =>
+        m.id === editDirectorMessage.id ? { ...m, content: editDirectorMessage.content.trim() } : m,
+      );
+    }
+    if (rollbackDirectorMessageId) {
+      const list = session.directorChat ?? [];
+      const cutIdx = list.findIndex((m) => m.id === rollbackDirectorMessageId);
+      if (cutIdx >= 0) {
+        session.directorChat = list.slice(0, cutIdx);
+        session.pendingDirectorAdvisorTicket = undefined;
+      }
     }
     storage.saveSession(session);
 

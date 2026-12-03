@@ -334,6 +334,8 @@ export function AppView() {
   const [directorTab, setDirectorTab] = useState<'cruise' | 'chat'>('cruise');
   const [directorInput, setDirectorInput] = useState<string>('');
   const [directorSending, setDirectorSending] = useState<boolean>(false);
+  const [editingDirectorMsgId, setEditingDirectorMsgId] = useState<string | null>(null);
+  const [editingDirectorDraft, setEditingDirectorDraft] = useState<string>('');
   const [autoDirection, setAutoDirection] = useState<string>('');
   const [autoGuidelines, setAutoGuidelines] = useState<string>('');
   const [autoRedlines, setAutoRedlines] = useState<string>('');
@@ -1767,10 +1769,86 @@ export function AppView() {
                               fontSize: 11.5,
                             }}
                           >
-                            <div className="muted" style={{ fontSize: 10, marginBottom: 3 }}>
-                              {m.role === 'user' ? '你' : '🎬 导演参谋'}
+                            <div
+                              className="row"
+                              style={{ justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}
+                            >
+                              <span className="muted" style={{ fontSize: 10 }}>
+                                {m.role === 'user' ? '你' : '🎬 导演参谋'}
+                              </span>
+                              <div style={{ display: 'flex', gap: 4 }}>
+                                {editingDirectorMsgId === m.id ? (
+                                  <>
+                                    <button
+                                      className="btn btn-xs btn-primary"
+                                      onClick={async () => {
+                                        if (!editingDirectorDraft.trim()) return;
+                                        await callTool('story_app_update_director_panel', {
+                                          editDirectorMessage: {
+                                            id: m.id,
+                                            content: editingDirectorDraft.trim(),
+                                          },
+                                        });
+                                        setEditingDirectorMsgId(null);
+                                        setStatusMsg('已保存导演对话修改');
+                                      }}
+                                    >
+                                      保存
+                                    </button>
+                                    <button
+                                      className="btn btn-xs"
+                                      onClick={() => setEditingDirectorMsgId(null)}
+                                    >
+                                      取消
+                                    </button>
+                                  </>
+                                ) : (
+                                  <>
+                                    <button
+                                      className="btn btn-xs"
+                                      style={{ fontSize: 10, padding: '1px 5px' }}
+                                      title="编辑这条消息"
+                                      onClick={() => {
+                                        setEditingDirectorMsgId(m.id);
+                                        setEditingDirectorDraft(m.content);
+                                      }}
+                                    >
+                                      编辑
+                                    </button>
+                                    <button
+                                      className="btn btn-xs btn-danger"
+                                      style={{ fontSize: 10, padding: '1px 5px' }}
+                                      title="撤回此条及之后的导演对话（若是你的提问会回填到输入框）"
+                                      onClick={async () => {
+                                        await callTool('story_app_update_director_panel', {
+                                          rollbackDirectorMessageId: m.id,
+                                        });
+                                        setDirectorSending(false);
+                                        if (editingDirectorMsgId === m.id) {
+                                          setEditingDirectorMsgId(null);
+                                        }
+                                        if (m.role === 'user') {
+                                          setDirectorInput(m.content);
+                                        }
+                                        setStatusMsg('已撤回该条导演对话');
+                                      }}
+                                    >
+                                      撤回
+                                    </button>
+                                  </>
+                                )}
+                              </div>
                             </div>
-                            <div>{m.content}</div>
+                            {editingDirectorMsgId === m.id ? (
+                              <textarea
+                                className="textarea"
+                                style={{ minHeight: 72, fontSize: 11.5 }}
+                                value={editingDirectorDraft}
+                                onChange={(e) => setEditingDirectorDraft(e.target.value)}
+                              />
+                            ) : (
+                              <div>{m.content}</div>
+                            )}
                             {((m.suggestedBranches?.length ?? 0) > 0 ||
                               m.suggestedDirection ||
                               (m.suggestedEventPool?.length ?? 0) > 0) && (
