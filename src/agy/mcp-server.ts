@@ -1333,7 +1333,11 @@ server.registerTool(
       recommendedAction = 'already_braked';
     } else if (committedSinceStaged) {
       recommendedAction = 'advance_next';
-    } else if (elapsedSec < 170 && ticketClaimed) {
+    } else if (ticketClaimed && elapsedSec < 360) {
+      // Claimed writers on slower/high-thinking models (e.g. ~10k output tokens with deep <think_nya> + prose + MVU)
+      // routinely take 200-320s; allow up to 360s (6 min) before declaring stalled so we never kill near-complete turns.
+      recommendedAction = 'wait_once_more';
+    } else if (!ticketClaimed && elapsedSec < 90) {
       recommendedAction = 'wait_once_more';
     } else if (retries < 1) {
       recommendedAction = 'retry_turn';
