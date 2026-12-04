@@ -1843,7 +1843,61 @@ server.registerTool(
 
 const APP_ONLY_META = { ui: { visibility: ['app'] as const } };
 
+type AppActionExtra = { signal?: AbortSignal };
+type AppActionResult = {
+  content: Array<{ type: 'text'; text: string }>;
+  structuredContent?: Record<string, unknown>;
+  isError?: boolean;
+};
+
+interface RegisteredAppAction {
+  schema: z.ZodObject<z.ZodRawShape>;
+  handler: (args: Record<string, unknown>, extra: AppActionExtra) => Promise<AppActionResult> | AppActionResult;
+}
+
+const appActions = new Map<string, RegisteredAppAction>();
+
+function registerAppAction<TShape extends z.ZodRawShape>(
+  name: string,
+  config: {
+    title?: string;
+    description?: string;
+    inputSchema: TShape;
+    _meta?: typeof APP_ONLY_META;
+  },
+  handler: (
+    args: z.infer<z.ZodObject<TShape>>,
+    extra: AppActionExtra,
+  ) => Promise<AppActionResult> | AppActionResult,
+) {
+  appActions.set(name, {
+    schema: z.object(config.inputSchema),
+    handler: handler as RegisteredAppAction['handler'],
+  });
+}
+
 server.registerTool(
+  'story_app_call',
+  {
+    title: 'TavernInAGY App Action',
+    description: 'Unified side-pane action dispatcher for TavernInAGY MCP App.',
+    inputSchema: {
+      action: z.string(),
+      params: z.record(z.string(), z.unknown()).optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ action, params }, extra) => {
+    const entry = appActions.get(action);
+    if (!entry) {
+      throw new Error(`Unknown app action: ${action}`);
+    }
+    const parsed = entry.schema.parse(params ?? {});
+    return entry.handler(parsed, extra);
+  },
+);
+
+registerAppAction(
   'story_app_bootstrap',
   {
     title: 'Bootstrap App Data',
@@ -1859,7 +1913,7 @@ server.registerTool(
   }),
 );
 
-server.registerTool(
+registerAppAction(
   'story_app_poll_sync',
   {
     title: 'Lightweight Floor & Auto-Run Sync Probe',
@@ -2051,7 +2105,7 @@ function normalizeSandboxEntryToLorebookEntry(
   };
 }
 
-server.registerTool(
+registerAppAction(
   'story_app_get_card_frontend',
   {
     title: 'Get Active Card Frontend Assets',
@@ -2130,7 +2184,7 @@ server.registerTool(
   },
 );
 
-server.registerTool(
+registerAppAction(
   'story_app_get_worldbook',
   {
     title: 'Get Single Worldbook Entries On Demand',
@@ -2184,7 +2238,7 @@ server.registerTool(
   },
 );
 
-server.registerTool(
+registerAppAction(
   'story_app_replace_worldbook_entries',
   {
     title: 'Replace Worldbook Entries from Sandbox Script',
@@ -2266,7 +2320,7 @@ function consumeUploadPayload(uploadId: string): string {
   return rec.chunks.join('');
 }
 
-server.registerTool(
+registerAppAction(
   'story_app_upload_chunk',
   {
     title: 'Upload Asset Chunk',
@@ -2299,7 +2353,7 @@ server.registerTool(
   },
 );
 
-server.registerTool(
+registerAppAction(
   'story_app_import_card',
   {
     title: 'Import Character Card',
@@ -2355,7 +2409,7 @@ server.registerTool(
   },
 );
 
-server.registerTool(
+registerAppAction(
   'story_app_import_preset',
   {
     title: 'Import Community Preset',
@@ -2394,7 +2448,7 @@ server.registerTool(
   },
 );
 
-server.registerTool(
+registerAppAction(
   'story_app_import_lorebook',
   {
     title: 'Import World Info Lorebook',
@@ -2428,7 +2482,7 @@ server.registerTool(
   },
 );
 
-server.registerTool(
+registerAppAction(
   'story_app_toggle_preset_prompt',
   {
     title: 'Toggle Preset Prompt Item',
@@ -2456,7 +2510,7 @@ server.registerTool(
   },
 );
 
-server.registerTool(
+registerAppAction(
   'story_app_get_preset_prompt',
   {
     title: 'Get Preset Prompt Full Content',
@@ -2479,7 +2533,7 @@ server.registerTool(
   },
 );
 
-server.registerTool(
+registerAppAction(
   'story_app_edit_preset_prompt',
   {
     title: 'Edit Preset Prompt Content',
@@ -2510,7 +2564,7 @@ server.registerTool(
   },
 );
 
-server.registerTool(
+registerAppAction(
   'story_app_toggle_preset_regex',
   {
     title: 'Toggle Preset Regex Script',
@@ -2538,7 +2592,7 @@ server.registerTool(
   },
 );
 
-server.registerTool(
+registerAppAction(
   'story_app_toggle_preset_helper_script',
   {
     title: 'Toggle Preset Helper Script',
@@ -2566,7 +2620,7 @@ server.registerTool(
   },
 );
 
-server.registerTool(
+registerAppAction(
   'story_app_toggle_card_regex',
   {
     title: 'Toggle Character Card Regex Script',
@@ -2594,7 +2648,7 @@ server.registerTool(
   },
 );
 
-server.registerTool(
+registerAppAction(
   'story_app_toggle_card_helper_script',
   {
     title: 'Toggle Character Card Helper Script',
@@ -2622,7 +2676,7 @@ server.registerTool(
   },
 );
 
-server.registerTool(
+registerAppAction(
   'story_app_update_config',
   {
     title: 'Update Tavern Config',
@@ -2749,7 +2803,7 @@ server.registerTool(
   },
 );
 
-server.registerTool(
+registerAppAction(
   'story_app_select_greeting',
   {
     title: 'Select Opening Greeting (Alternate Greetings)',
@@ -2790,7 +2844,7 @@ server.registerTool(
   },
 );
 
-server.registerTool(
+registerAppAction(
   'story_app_edit_greeting',
   {
     title: 'Edit Active Opening Greeting Content',
@@ -2829,7 +2883,7 @@ server.registerTool(
   },
 );
 
-server.registerTool(
+registerAppAction(
   'story_app_new_chat_slot',
   {
     title: 'Start New Playthrough Chat Slot',
@@ -2870,7 +2924,7 @@ server.registerTool(
   },
 );
 
-server.registerTool(
+registerAppAction(
   'story_app_switch_chat_slot',
   {
     title: 'Switch Playthrough Chat Slot',
@@ -2911,7 +2965,7 @@ server.registerTool(
   },
 );
 
-server.registerTool(
+registerAppAction(
   'story_app_delete_chat_slot',
   {
     title: 'Delete Playthrough Chat Slot',
@@ -2960,7 +3014,7 @@ server.registerTool(
   },
 );
 
-server.registerTool(
+registerAppAction(
   'story_app_rename_slot',
   {
     title: 'Rename Playthrough Chat Slot',
@@ -2997,7 +3051,7 @@ server.registerTool(
   },
 );
 
-server.registerTool(
+registerAppAction(
   'story_app_export_slot',
   {
     title: 'Export Playthrough Chat Slot',
@@ -3075,7 +3129,7 @@ server.registerTool(
   },
 );
 
-server.registerTool(
+registerAppAction(
   'story_app_import_slot',
   {
     title: 'Import Playthrough Chat Slot',
@@ -3141,7 +3195,7 @@ server.registerTool(
   },
 );
 
-server.registerTool(
+registerAppAction(
   'story_app_set_card_lorebook_lock',
   {
     title: 'Lock Card Lorebooks',
@@ -3180,7 +3234,7 @@ server.registerTool(
   },
 );
 
-server.registerTool(
+registerAppAction(
   'story_app_set_window_binding',
   {
     title: 'Bind Window to Independent Card & Slot',
@@ -3215,7 +3269,7 @@ server.registerTool(
   },
 );
 
-server.registerTool(
+registerAppAction(
   'story_app_set_stat_data',
   {
     title: 'Update MVU stat_data from Side-Pane Shim',
@@ -3243,21 +3297,31 @@ server.registerTool(
   },
 );
 
-server.registerTool(
+registerAppAction(
   'story_app_edit_turn',
   {
     title: 'Edit Story Turn Narrative',
-    description: 'Edit a committed turn narrative in the local JSONL story log.',
+    description: 'Edit a committed turn narrative and/or its user message in the local JSONL story log.',
     inputSchema: {
       turnId: z.string(),
-      narrative: z.string(),
+      narrative: z.string().optional(),
+      userMessage: z.string().optional(),
       conversationId: z.string().optional(),
     },
     _meta: APP_ONLY_META,
   },
-  async ({ turnId, narrative, conversationId }) => {
+  async ({ turnId, narrative, userMessage, conversationId }) => {
     const config = storage.getConfig();
-    storyLog.editTurn(getActiveStoryKey(config, conversationId), turnId, narrative);
+    const storyKey = getActiveStoryKey(config, conversationId);
+    if (narrative === undefined && userMessage === undefined) {
+      throw new Error('narrative 与 userMessage 至少需要提供一个');
+    }
+    if (narrative !== undefined) {
+      storyLog.editTurn(storyKey, turnId, narrative);
+    }
+    if (userMessage !== undefined) {
+      storyLog.editTurnUserMessage(storyKey, turnId, userMessage);
+    }
     return {
       content: [{ type: 'text', text: 'turn edited' }],
       structuredContent: buildBootstrapPayload({ conversationId }),
@@ -3265,7 +3329,40 @@ server.registerTool(
   },
 );
 
-server.registerTool(
+registerAppAction(
+  'story_app_append_turn',
+  {
+    title: 'Append Assistant Floor',
+    description: 'Append an assistant floor from script-supplied text without a model round-trip (TavernHelper.createChatMessages).',
+    inputSchema: {
+      narrative: z.string(),
+      userMessage: z.string().optional(),
+      conversationId: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ narrative, userMessage, conversationId }) => {
+    const config = storage.getConfig();
+    const targetConvId = resolvePanelConversationId(conversationId) || DEFAULT_SESSION_ID;
+    const storyKey = getActiveStoryKey(config, targetConvId);
+    const activeCtx = storage.resolveActiveContext(targetConvId, config);
+    const session =
+      activeCtx.isWindowBound && targetConvId !== DEFAULT_SESSION_ID
+        ? storage.getSession(targetConvId)
+        : storage.getSession(DEFAULT_SESSION_ID);
+    const turn = storyLog.appendTurn(storyKey, {
+      narrative,
+      ...(userMessage?.trim() ? { userMessage: userMessage.trim() } : {}),
+      statData: session.statData,
+    });
+    return {
+      content: [{ type: 'text', text: `appended turn #${turn.index}` }],
+      structuredContent: buildBootstrapPayload({ conversationId: targetConvId }),
+    };
+  },
+);
+
+registerAppAction(
   'story_app_edit_turn_summary',
   {
     title: 'Edit Story Turn Memory Summary',
@@ -3287,7 +3384,7 @@ server.registerTool(
   },
 );
 
-server.registerTool(
+registerAppAction(
   'story_app_rollback_turn',
   {
     title: 'Rollback or Delete Story Turn (with MVU stat_data restore)',
@@ -3315,7 +3412,7 @@ server.registerTool(
   },
 );
 
-server.registerTool(
+registerAppAction(
   'story_app_prepare_fork',
   {
     title: 'Prepare Branched Session Fork',
@@ -3353,7 +3450,7 @@ server.registerTool(
   },
 );
 
-server.registerTool(
+registerAppAction(
   'story_app_toggle_card_lore_entry',
   {
     title: 'Toggle Embedded Card Lorebook Entry',
@@ -3381,7 +3478,7 @@ server.registerTool(
   },
 );
 
-server.registerTool(
+registerAppAction(
   'story_app_get_lorebook_detail',
   {
     title: 'Get Full Lorebook Entries for Editor',
@@ -3422,7 +3519,7 @@ server.registerTool(
   },
 );
 
-server.registerTool(
+registerAppAction(
   'story_app_save_lorebook_entry',
   {
     title: 'Save or Delete Lorebook Entry',
@@ -3529,7 +3626,7 @@ server.registerTool(
   },
 );
 
-server.registerTool(
+registerAppAction(
   'story_app_stage_director_input',
   {
     title: 'Stage Real User Input for Director Mode',
@@ -3561,7 +3658,7 @@ server.registerTool(
   },
 );
 
-server.registerTool(
+registerAppAction(
   'story_app_prepare_auto_run',
   {
     title: 'Prepare Auto-Director Run Quietly From Side Pane',
@@ -3647,7 +3744,7 @@ server.registerTool(
   },
 );
 
-server.registerTool(
+registerAppAction(
   'story_app_stage_director_chat',
   {
     title: 'Stage Interactive Director Console Query',
@@ -3708,7 +3805,7 @@ server.registerTool(
   },
 );
 
-server.registerTool(
+registerAppAction(
   'story_app_update_director_panel',
   {
     title: 'Update Director Console Tone Tags, Event Pool, or Clear Chat',
@@ -3786,7 +3883,7 @@ server.registerTool(
   },
 );
 
-server.registerTool(
+registerAppAction(
   'story_app_rollback_auto_run',
   {
     title: 'Rollback Latest Auto-Director Run',
@@ -3835,7 +3932,7 @@ server.registerTool(
   },
 );
 
-server.registerTool(
+registerAppAction(
   'story_app_delete_asset',
   {
     title: 'Delete Tavern Asset',

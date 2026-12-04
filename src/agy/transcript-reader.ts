@@ -6,6 +6,40 @@ export interface ParsedWaveOption {
   text: string;
 }
 
+const DEFAULT_TAIL_BYTES = 1024 * 1024; // 1 MiB
+const EXTENDED_STAMP_TAIL_BYTES = 4 * 1024 * 1024; // 4 MiB
+
+/**
+ * Reads up to `maxBytes` from the tail of a UTF-8 JSONL file in O(1) time/memory.
+ * When reading from a non-zero offset, drops the first partial line to avoid malformed JSON/UTF-8.
+ */
+function readTailLines(filePath: string, maxBytes = DEFAULT_TAIL_BYTES): { lines: string[]; truncated: boolean } {
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const { size } = fs.fstatSync(fd);
+    if (size === 0) return { lines: [], truncated: false };
+    const startOffset = Math.max(0, size - maxBytes);
+    const readLen = size - startOffset;
+    const buf = Buffer.allocUnsafe(readLen);
+    let totalRead = 0;
+    while (totalRead < readLen) {
+      const n = fs.readSync(fd, buf, totalRead, readLen - totalRead, startOffset + totalRead);
+      if (n <= 0) break;
+      totalRead += n;
+    }
+    const raw = buf.subarray(0, totalRead).toString('utf8');
+    let lines = raw.split(/\r?\n/);
+    const truncated = startOffset > 0;
+    if (truncated && lines.length > 0) {
+      // Drop potentially sliced first line when seeking mid-file
+      lines = lines.slice(1);
+    }
+    return { lines: lines.filter(Boolean), truncated };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 /**
  * Defensively reads recent text snippets from an Antigravity transcript.jsonl file.
  * Never throws if the file is missing or its internal schema changes in future AGY versions.
@@ -18,8 +52,8 @@ export function readRecentTranscriptTexts(
     return [];
   }
   try {
-    const raw = fs.readFileSync(transcriptPath, 'utf8');
-    const lines = raw.split(/\r?\n/).filter(Boolean).slice(-maxLines);
+    const { lines: tailLines } = readTailLines(transcriptPath, DEFAULT_TAIL_BYTES);
+    const lines = tailLines.slice(-maxLines);
     const texts: string[] = [];
 
     for (const line of lines) {
@@ -53,6 +87,24 @@ function extractTextFromRecord(obj: Record<string, unknown>, depth = 0): string 
   return '';
 }
 
+function findLastUserInputStampInLines(lines: string[]): string | null {
+  for (let i = lines.length - 1; i >= 0; i--) {
+    try {
+      const obj = JSON.parse(lines[i]) as Record<string, unknown>;
+      if (obj.type === 'USER_INPUT' || obj.source === 'USER_EXPLICIT') {
+        const step = obj.step_index !== undefined ? String(obj.step_index) : '';
+        const ts = typeof obj.created_at === 'string' ? obj.created_at : '';
+        if (step || ts) {
+          return `${step}|${ts}`;
+        }
+      }
+    } catch {
+      // Ignore malformed lines
+    }
+  }
+  return null;
+}
+
 /**
  * Reads a stable stamp (`step_index|created_at`) for the most recent USER_INPUT record
  * in an Antigravity transcript.jsonl file so PreInvocation can deduplicate all follow-up
@@ -63,23 +115,13 @@ export function readLastUserInputStamp(transcriptPath: string | undefined): stri
     return null;
   }
   try {
-    const raw = fs.readFileSync(transcriptPath, 'utf8');
-    const lines = raw.split(/\r?\n/).filter(Boolean);
-    for (let i = lines.length - 1; i >= 0; i--) {
-      try {
-        const obj = JSON.parse(lines[i]) as Record<string, unknown>;
-        if (obj.type === 'USER_INPUT' || obj.source === 'USER_EXPLICIT') {
-          const step = obj.step_index !== undefined ? String(obj.step_index) : '';
-          const ts = typeof obj.created_at === 'string' ? obj.created_at : '';
-          if (step || ts) {
-            return `${step}|${ts}`;
-          }
-        }
-      } catch {
-        // Ignore malformed lines
-      }
+    const first = readTailLines(transcriptPath, DEFAULT_TAIL_BYTES);
+    const stamp = findLastUserInputStampInLines(first.lines);
+    if (stamp || !first.truncated) {
+      return stamp;
     }
-    return null;
+    const extended = readTailLines(transcriptPath, EXTENDED_STAMP_TAIL_BYTES);
+    return findLastUserInputStampInLines(extended.lines);
   } catch {
     return null;
   }

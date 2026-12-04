@@ -414,8 +414,8 @@ describe('sandbox-shim inline script escape safety', () => {
     vm.runInContext(shimJs, sandbox);
 
     const TH = fakeWindow.TavernHelper as Record<string, any>;
-    expect(TH.tavern_events.GENERATION_ENDED).toBe('GENERATION_ENDED');
-    expect(TH.iframe_events.GENERATION_ENDED).toBe('GENERATION_ENDED');
+    expect(TH.tavern_events.GENERATION_ENDED).toBe('generation_ended');
+    expect(TH.iframe_events.GENERATION_ENDED).toBe('js_generation_ended');
     expect(TH.getScriptId()).toBe('w-test-api');
     expect(TH.getCurrentCharacterName()).toBe('Alice');
     expect(TH.getCharData().description).toBe('Heroine');

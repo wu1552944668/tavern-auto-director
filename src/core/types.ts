@@ -34,10 +34,18 @@ export interface Lorebook {
   importedAt: string;
 }
 
+export interface TavernHelperScriptButton {
+  name: string;
+  visible: boolean;
+}
+
 export interface TavernHelperScript {
+  id?: string;
   name: string;
   content: string;
   enabled: boolean;
+  buttons?: TavernHelperScriptButton[];
+  data?: Record<string, unknown>;
 }
 
 export interface CharacterCard {

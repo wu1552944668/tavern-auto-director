@@ -216,6 +216,21 @@ export class StoryLogStore {
     return turns;
   }
 
+  editTurnUserMessage(storyKey: string, turnId: string, userMessage: string): StoryTurn[] {
+    const turns = this.readTurns(storyKey);
+    const target = turns.find((t) => t.turnId === turnId);
+    if (target) {
+      const cleaned = userMessage.trim();
+      if (cleaned) {
+        target.userMessage = cleaned;
+      } else {
+        delete target.userMessage;
+      }
+      this.rewrite(storyKey, turns);
+    }
+    return turns;
+  }
+
   editTurnSummary(storyKey: string, turnId: string, memorySummary: string): StoryTurn[] {
     const turns = this.readTurns(storyKey);
     const target = turns.find((t) => t.turnId === turnId);

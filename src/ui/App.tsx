@@ -8,7 +8,15 @@ import { MvuTreeView } from './MvuTreeView';
 import { TavernFrontendHost, type CardFrontendPayload } from './TavernFrontendHost';
 import { MvuZodRuntimeHost } from './MvuZodRuntimeHost';
 import { FloorRenderer } from './FloorRenderer';
-import { isProseBeautifierScript, type SandboxWorldbookEntry } from './sandbox-shim';
+import {
+  isProseBeautifierScript,
+  type SandboxMessageMutator,
+  type SandboxMessageOp,
+  type SandboxMessageResult,
+  type SandboxWorldbookEntry,
+} from './sandbox-shim';
+import { buildChatRows, type ChatRowTarget } from './chat-rows';
+import { callAppTool } from './app-rpc';
 import { unpackCharacterCardPng } from './png-unpack';
 
 if (typeof window !== 'undefined') {
@@ -590,10 +598,11 @@ export function AppView() {
       const app = appRef.current;
       if (!app) return;
       try {
-        const res = await app.callServerTool({
-          name: 'story_app_bootstrap',
-          arguments: windowConvIdRef.current ? { conversationId: windowConvIdRef.current } : {},
-        });
+        const res = await callAppTool(
+          app,
+          'story_app_bootstrap',
+          windowConvIdRef.current ? { conversationId: windowConvIdRef.current } : {},
+        );
         const sc = res?.structuredContent as BootstrapData | undefined;
         if (!cancelled && sc && sc.config) {
           const turns = sc.storyTurns ?? [];
@@ -645,10 +654,11 @@ export function AppView() {
       if (!app) return;
       busy = true;
       try {
-        const probeRes = await app.callServerTool({
-          name: 'story_app_poll_sync',
-          arguments: windowConvIdRef.current ? { conversationId: windowConvIdRef.current } : {},
-        });
+        const probeRes = await callAppTool(
+          app,
+          'story_app_poll_sync',
+          windowConvIdRef.current ? { conversationId: windowConvIdRef.current } : {},
+        );
         const probe = probeRes?.structuredContent as
           | {
               turnCount?: number;
@@ -673,10 +683,11 @@ export function AppView() {
           typeof probe.directorChatCount === 'number' &&
           probe.directorChatCount !== known.directorChatCount;
         if (hasNewFloor || hasAutoChange || hasDirectorChatChange) {
-          const bootRes = await app.callServerTool({
-            name: 'story_app_bootstrap',
-            arguments: windowConvIdRef.current ? { conversationId: windowConvIdRef.current } : {},
-          });
+          const bootRes = await callAppTool(
+            app,
+            'story_app_bootstrap',
+            windowConvIdRef.current ? { conversationId: windowConvIdRef.current } : {},
+          );
           const sc = bootRes?.structuredContent as BootstrapData | undefined;
           if (!cancelled && sc && sc.config) {
             setData(sc);
@@ -721,7 +732,7 @@ export function AppView() {
         ? { ...args, conversationId: windowConvIdRef.current }
         : args;
     try {
-      const res = await app.callServerTool({ name, arguments: finalArgs });
+      const res = await callAppTool(app, name, finalArgs);
       if (res?.isError) {
         const errText =
           (res.content ?? [])
@@ -761,9 +772,11 @@ export function AppView() {
       setStatusMsg(`正在分片上传${label} (${i + 1}/${totalChunks})...`);
       const slice = text.slice(i * CHUNK_SIZE, (i + 1) * CHUNK_SIZE);
       try {
-        const res = await app.callServerTool({
-          name: 'story_app_upload_chunk',
-          arguments: { uploadId, chunkIndex: i, totalChunks, data: slice },
+        const res = await callAppTool(app, 'story_app_upload_chunk', {
+          uploadId,
+          chunkIndex: i,
+          totalChunks,
+          data: slice,
         });
         if (res?.isError) {
           const errText =
@@ -809,12 +822,13 @@ export function AppView() {
       let outboundText = text;
       if (useDirector) {
         try {
-          const stageRes = await app.callServerTool({
-            name: 'story_app_stage_director_input',
-            arguments: windowConvIdRef.current
+          const stageRes = await callAppTool(
+            app,
+            'story_app_stage_director_input',
+            windowConvIdRef.current
               ? { text, conversationId: windowConvIdRef.current }
               : { text },
-          });
+          );
           if (!stageRes?.isError) {
             const nextFloor = currentTurns.length + 1;
             outboundText = `第 #${nextFloor} 楼 · 开始演绎`;
@@ -915,10 +929,11 @@ export function AppView() {
     try {
       let entries = loreEditorEntries;
       if (!loreEditorTarget || loreEditorTarget.source !== source || loreEditorTarget.id !== id) {
-        const res = await app.callServerTool({
-          name: 'story_app_get_lorebook_detail',
-          arguments: source === 'embedded' ? { source, cardId: id } : { source, lorebookId: id },
-        });
+        const res = await callAppTool(
+          app,
+          'story_app_get_lorebook_detail',
+          source === 'embedded' ? { source, cardId: id } : { source, lorebookId: id },
+        );
         const sc = res?.structuredContent as
           | { entries?: typeof loreEditorEntries; name?: string }
           | undefined;
@@ -1164,13 +1179,13 @@ export function AppView() {
     let cancelled = false;
     const app = appRef.current;
     if (!app) return;
-    app
-      .callServerTool({
-        name: 'story_app_get_card_frontend',
-        arguments: windowConvIdRef.current
-          ? { cardId: activeCard.id, conversationId: windowConvIdRef.current }
-          : { cardId: activeCard.id },
-      })
+    callAppTool(
+      app,
+      'story_app_get_card_frontend',
+      windowConvIdRef.current
+        ? { cardId: activeCard.id, conversationId: windowConvIdRef.current }
+        : { cardId: activeCard.id },
+    )
       .then((res) => {
         if (cancelled || res?.isError) return;
         const sc = res?.structuredContent as CardFrontendPayload | undefined;
@@ -1196,12 +1211,13 @@ export function AppView() {
       const app = appRef.current;
       if (!app) return { found: false, entries: [] };
       try {
-        const res = await app.callServerTool({
-          name: 'story_app_get_worldbook',
-          arguments: windowConvIdRef.current
+        const res = await callAppTool(
+          app,
+          'story_app_get_worldbook',
+          windowConvIdRef.current
             ? { bookName, conversationId: windowConvIdRef.current }
             : { bookName },
-        });
+        );
         if (res?.isError) return { found: false, entries: [] };
         const sc = res?.structuredContent as
           | { found?: boolean; entries?: SandboxWorldbookEntry[] }
@@ -1222,6 +1238,129 @@ export function AppView() {
       callTool('story_app_replace_worldbook_entries', { bookName, entries, allowEmpty });
       // eslint-disable-next-line react-hooks/exhaustive-deps
     },
+    [],
+  );
+
+  const emptySnapshotsRef = useRef<Map<string, Record<string, unknown> | null>>(new Map());
+  const chatView = useMemo(() => {
+    const openingText = activeCard?.allGreetings?.[activeCard.activeGreetingIndex ?? 0] ?? activeCard?.firstMessage;
+    const greetingsList = activeCard?.allGreetings?.length
+      ? activeCard.allGreetings
+      : openingText !== undefined
+        ? [openingText]
+        : [];
+    return buildChatRows({
+      opening: openingText,
+      characterName: activeCard?.name || 'Character',
+      userName: data?.config.userName || 'User',
+      activeGreetingIndex: activeCard?.activeGreetingIndex ?? 0,
+      greetings: greetingsList,
+      turns: data?.storyTurns ?? [],
+      statData: data?.statData ?? {},
+      savedSnapshots: emptySnapshotsRef.current,
+      recentSnapshots: emptySnapshotsRef.current,
+    });
+  }, [
+    activeCard?.name,
+    activeCard?.firstMessage,
+    activeCard?.allGreetings,
+    activeCard?.activeGreetingIndex,
+    data?.config.userName,
+    data?.storyTurns,
+    data?.statData,
+  ]);
+  const chatViewRef = useRef(chatView);
+  chatViewRef.current = chatView;
+
+  const handleMutateMessages = useCallback<SandboxMessageMutator>(
+    async (ops: SandboxMessageOp[]) => {
+      const results: SandboxMessageResult[] = [];
+      for (const op of ops) {
+        results.push(await applyOp(op));
+      }
+      return results;
+
+      async function applyOp(op: SandboxMessageOp): Promise<SandboxMessageResult> {
+        const view = chatViewRef.current;
+        const targets = view.targets;
+        try {
+          if (op.kind === 'edit') {
+            const messageId = op.message_id;
+            const target = typeof messageId === 'number' ? targets[messageId] : null;
+            if (!target) return { ok: false, reason: '楼层不存在或尚未加载' };
+            const text = op.message ?? '';
+            if (target.kind === 'greeting') {
+              const res = await callTool('story_app_edit_greeting', { index: target.greetingIndex, content: text });
+              if (!res) return { ok: false, reason: '开场白写入失败' };
+            } else if (target.kind === 'assistant') {
+              const res = await callTool('story_app_edit_turn', { turnId: target.turnId, narrative: text });
+              if (!res) return { ok: false, reason: '正文写入失败' };
+            } else {
+              const res = await callTool('story_app_edit_turn', { turnId: target.turnId, userMessage: text });
+              if (!res) return { ok: false, reason: '用户消息写入失败' };
+            }
+            return { ok: true };
+          }
+          if (op.kind === 'create') {
+            const text = op.message ?? '';
+            if (op.role === 'user') {
+              composerTextRef.current = text;
+              setComposerText(text);
+              return { ok: true };
+            }
+            if (op.role === 'assistant') {
+              const res = await callTool('story_app_append_turn', { narrative: text });
+              return res ? { ok: true } : { ok: false, reason: '追加楼层失败' };
+            }
+            return { ok: false, reason: '暂不支持插入 system 楼层' };
+          }
+          if (op.kind === 'delete') {
+            const ids = op.message_ids ?? [];
+            const lastIndex = view.lastTurnIndex;
+            const removable: ChatRowTarget[] = [];
+            for (const id of ids) {
+              const target = targets[id];
+              if (!target) return { ok: false, reason: '楼层不存在或尚未加载' };
+              if (target.kind === 'greeting') return { ok: false, reason: '开场白楼层不可删除' };
+              if (lastIndex === null || target.index !== lastIndex) {
+                return { ok: false, reason: '仅支持删除最新一楼' };
+              }
+              removable.push(target);
+            }
+            if (removable.length === 0) return { ok: true };
+            const assistantTarget = removable.find((t) => t.kind === 'assistant');
+            if (assistantTarget) {
+              const res = await callTool('story_app_rollback_turn', {
+                turnId: assistantTarget.turnId,
+                inclusive: true,
+              });
+              if (!res) return { ok: false, reason: '删除楼层失败' };
+            } else {
+              const userTarget = removable[0];
+              const res = await callTool('story_app_edit_turn', {
+                turnId: userTarget.turnId,
+                userMessage: '',
+              });
+              if (!res) return { ok: false, reason: '删除用户楼层失败' };
+            }
+            return { ok: true };
+          }
+          if (op.kind === 'rotate') {
+            const messageId = op.message_id;
+            const target = typeof messageId === 'number' ? targets[messageId] : null;
+            if (!target || target.kind !== 'greeting') {
+              return { ok: false, reason: '仅开场白支持切换 swipe' };
+            }
+            const res = await callTool('story_app_select_greeting', { index: op.swipe_id ?? 0 });
+            return res ? { ok: true } : { ok: false, reason: '切换开场白失败' };
+          }
+          return { ok: false, reason: '不支持的楼层修改操作' };
+        } catch (err) {
+          return { ok: false, reason: err instanceof Error ? err.message : String(err) };
+        }
+      }
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
     [],
   );
 
@@ -1314,6 +1453,7 @@ export function AppView() {
         onUpdateStatData={handleSilentStatUpdate}
         onGetWorldbook={handleGetWorldbook}
         onReplaceWorldbook={handleReplaceWorldbook}
+        onMutateMessages={handleMutateMessages}
         onSchemaCountChange={setMvuSchemaCount}
         onScriptError={handleScriptError}
       />
@@ -1532,6 +1672,7 @@ export function AppView() {
                       }
                       onGetWorldbook={handleGetWorldbook}
                       onReplaceWorldbook={handleReplaceWorldbook}
+                      onMutateMessages={handleMutateMessages}
                       onSelectGreeting={selectGreeting}
                     />
                   )}
@@ -1764,6 +1905,7 @@ export function AppView() {
                         }
                         onGetWorldbook={handleGetWorldbook}
                         onReplaceWorldbook={handleReplaceWorldbook}
+                        onMutateMessages={handleMutateMessages}
                       />
                     )}
                   </div>
@@ -2941,12 +3083,9 @@ export function AppView() {
                                         }
                                         const app = appRef.current;
                                         if (!app) return;
-                                        const res = await app.callServerTool({
-                                          name: 'story_app_get_preset_prompt',
-                                          arguments: {
-                                            presetId: activePreset.id,
-                                            identifier: item.identifier,
-                                          },
+                                        const res = await callAppTool(app, 'story_app_get_preset_prompt', {
+                                          presetId: activePreset.id,
+                                          identifier: item.identifier,
                                         });
                                         const sc = res?.structuredContent as
                                           | { item?: { content: string; role: 'system' | 'user' | 'assistant' } }
@@ -3970,6 +4109,7 @@ export function AppView() {
                     }
                     onGetWorldbook={handleGetWorldbook}
                     onReplaceWorldbook={handleReplaceWorldbook}
+                    onMutateMessages={handleMutateMessages}
                     onScriptError={handleScriptError}
                   />
                 ) : (
@@ -3989,12 +4129,13 @@ export function AppView() {
                           const requestedCardId = activeCard.id;
                           setStatusMsg('正在加载角色卡前端资源...');
                           try {
-                            const res = await app.callServerTool({
-                              name: 'story_app_get_card_frontend',
-                              arguments: windowConvIdRef.current
+                            const res = await callAppTool(
+                              app,
+                              'story_app_get_card_frontend',
+                              windowConvIdRef.current
                                 ? { cardId: requestedCardId, conversationId: windowConvIdRef.current }
                                 : { cardId: requestedCardId },
-                            });
+                            );
                             if (res?.isError) {
                               setStatusMsg('加载角色卡前端资源失败');
                               return;
