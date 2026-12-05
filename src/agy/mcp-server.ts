@@ -2922,17 +2922,21 @@ registerAppAction(
     inputSchema: {
       presetId: z.string(),
       identifier: z.string(),
+      name: z.string().optional(),
       content: z.string(),
       role: z.enum(['system', 'user', 'assistant']).optional(),
       conversationId: z.string().optional(),
     },
     _meta: APP_ONLY_META,
   },
-  async ({ presetId, identifier, content, role, conversationId }) => {
+  async ({ presetId, identifier, name, content, role, conversationId }) => {
     const preset = storage.getPreset(presetId);
     if (!preset) throw new Error(`Preset not found: ${presetId}`);
     const target = preset.prompts.find((p) => p.identifier === identifier);
     if (target) {
+      if (name !== undefined && name.trim().length > 0) {
+        target.name = name.trim();
+      }
       target.content = content;
       target.isSectionHeader = !target.marker && content.trim().length === 0;
       if (role) target.role = role;

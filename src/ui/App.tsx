@@ -370,6 +370,7 @@ export function AppView() {
     order: 100,
   });
   const [editingPromptId, setEditingPromptId] = useState<string | null>(null);
+  const [editingPromptName, setEditingPromptName] = useState<string>('');
   const [editingPromptContent, setEditingPromptContent] = useState<string>('');
   const [editingPromptRole, setEditingPromptRole] = useState<'system' | 'user' | 'assistant'>('system');
   const [draftUiScale, setDraftUiScale] = useState<number | null>(null);
@@ -3170,6 +3171,7 @@ export function AppView() {
                                           | undefined;
                                         if (sc?.item) {
                                           setEditingPromptId(item.identifier);
+                                          setEditingPromptName(item.name);
                                           setEditingPromptContent(sc.item.content);
                                           setEditingPromptRole(sc.item.role);
                                         }
@@ -3202,11 +3204,19 @@ export function AppView() {
                                   </div>
                                   {isEditingPrompt && (
                                     <div className="prompt-inline-editor">
-                                      <div className="row">
-                                        <span className="muted">角色（Role）</span>
+                                      <div className="row" style={{ gap: 6, marginBottom: 4 }}>
+                                        <span className="muted" style={{ whiteSpace: 'nowrap' }}>条目名称</span>
+                                        <input
+                                          className="input"
+                                          style={{ flex: 1 }}
+                                          value={editingPromptName}
+                                          onChange={(e) => setEditingPromptName(e.target.value)}
+                                          placeholder="预设条目名称"
+                                        />
+                                        <span className="muted" style={{ whiteSpace: 'nowrap' }}>角色</span>
                                         <select
                                           className="input"
-                                          style={{ width: 120 }}
+                                          style={{ width: 100 }}
                                           value={editingPromptRole}
                                           onChange={(e) =>
                                             setEditingPromptRole(
@@ -3235,15 +3245,17 @@ export function AppView() {
                                         <button
                                           className="btn btn-xs btn-primary"
                                           onClick={async () => {
+                                            const nextName = editingPromptName.trim() || item.name;
                                             const ok = await callTool('story_app_edit_preset_prompt', {
                                               presetId: activePreset.id,
                                               identifier: item.identifier,
+                                              name: nextName,
                                               content: editingPromptContent,
                                               role: editingPromptRole,
                                             });
                                             if (ok) {
                                               setEditingPromptId(null);
-                                              setStatusMsg(`已保存预设条目「${item.name}」`);
+                                              setStatusMsg(`已保存预设条目「${nextName}」`);
                                             }
                                           }}
                                         >
