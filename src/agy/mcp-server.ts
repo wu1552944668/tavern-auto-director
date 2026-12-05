@@ -1954,7 +1954,7 @@ server.registerTool(
     description:
       'Used by isolated `world-forge` subagent to fetch full content of specific entries by uid list or keyword query from a card embedded lorebook, external lorebook, or mounted local reference JSON file.',
     inputSchema: {
-      source: z.enum(['card_embedded', 'lorebook', 'reference']),
+      source: z.enum(['card_embedded', 'card_fields', 'lorebook', 'reference']),
       targetId: z.string().optional(),
       referencePath: z.string().optional(),
       uids: z.array(z.string()).optional(),
@@ -1981,6 +1981,29 @@ server.registerTool(
         isDynamicScript: (e.content || '').includes('@@preprocessing') || /<%[\s\S]*?%>/.test(e.content || ''),
         content: e.content || '',
       }));
+    } else if (source === 'card_fields') {
+      if (!targetId) return { content: [{ type: 'text', text: '缺少 targetId (cardId)' }], isError: true };
+      const card = storage.getCard(targetId);
+      if (!card) return { content: [{ type: 'text', text: `未找到角色卡 ${targetId}` }], isError: true };
+      label = `${card.name}（角色卡字段与开场白）`;
+      const fieldList: ForgeReadableEntry[] = [
+        { uid: 'description', comment: '核心设定 Description', keys: ['description'], constant: true, enabled: true, isDynamicScript: false, content: card.description || '' },
+        { uid: 'personality', comment: '性格 Personality', keys: ['personality'], constant: true, enabled: true, isDynamicScript: false, content: card.personality || '' },
+        { uid: 'scenario', comment: '场景 Scenario', keys: ['scenario'], constant: true, enabled: true, isDynamicScript: false, content: card.scenario || '' },
+        { uid: 'system_prompt', comment: 'System Prompt', keys: ['systemPrompt'], constant: true, enabled: true, isDynamicScript: false, content: card.systemPrompt || '' },
+        { uid: 'post_history', comment: 'Post-History Instructions', keys: ['postHistoryInstructions'], constant: true, enabled: true, isDynamicScript: false, content: card.postHistoryInstructions || '' },
+        { uid: 'greeting_0', comment: '主开场白 #0 (firstMessage)', keys: ['firstMessage', 'greeting'], constant: true, enabled: true, isDynamicScript: false, content: card.firstMessage || '' },
+        ...(card.alternateGreetings ?? []).map((g, idx) => ({
+          uid: `greeting_${idx + 1}`,
+          comment: `备用开场白 #${idx + 1}`,
+          keys: ['alternateGreetings', 'greeting'],
+          constant: false,
+          enabled: true,
+          isDynamicScript: false,
+          content: g || '',
+        })),
+      ];
+      entries = fieldList.filter((e) => e.content.length > 0);
     } else if (source === 'lorebook') {
       if (!targetId) return { content: [{ type: 'text', text: '缺少 targetId (lorebookId)' }], isError: true };
       const lb = storage.getLorebook(targetId);

@@ -144,7 +144,7 @@ export function buildWriterTicketInjection(
         `- 工作模式：${modeDesc}\n` +
         `- 目标类型：${task.targetType} | 目标ID：${task.targetId} | 名称：${task.targetName}\n` +
         `- 归属会话 conversationId：${targetConvId}\n` +
-        `- 精读工具：如需按 uid 或关键词拉取目标内嵌书/外部世界书/参考书的完整原文，请直接调用 \`forge_read_entries(source="card_embedded" | "lorebook" | "reference", targetId="${task.targetId}" 或 referencePath="...", uids=[...], query="...")\`。`,
+        `- 精读工具：如需按 uid 或关键词拉取目标内嵌书/角色卡字段与开场白/外部世界书/参考书的完整原文，请直接调用 \`forge_read_entries(source="card_embedded" | "card_fields" | "lorebook" | "reference", targetId="${task.targetId}" 或 referencePath="...", uids=[...], query="...", indexOnly=true|false)\`。`,
       `## 本次用户需求（最高优先级，请严格据此执行）\n${task.instruction}`,
     );
 
@@ -178,7 +178,7 @@ export function buildWriterTicketInjection(
     const assetInventoryLines: string[] = [];
     if (allCards.length > 0) {
       assetInventoryLines.push(
-        `已导入角色卡（共 ${allCards.length} 张；可调用 \`forge_read_entries(source="card_embedded", targetId="<cardId>", indexOnly=true 或 query="...")\` 跨卡查阅）：\n` +
+        `已导入角色卡（共 ${allCards.length} 张；可调用 \`forge_read_entries(source="card_embedded" | "card_fields", targetId="<cardId>", indexOnly=true 或 uids=["greeting_0"] 或 query="...")\` 跨卡查阅内嵌书与开场白/人设字段）：\n` +
           allCards
             .map(
               (c) =>
