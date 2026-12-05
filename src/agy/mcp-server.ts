@@ -463,6 +463,7 @@ function buildBootstrapPayload(opts?: {
     customEventPool: session.customEventPool ?? [],
     forgeChat: (session.forgeChat ?? []).slice(-40),
     pendingForgePatch: session.pendingForgePatch ?? null,
+    forgeSelectedRefs: session.forgeSelectedRefs ?? [],
     activeCardDetail:
       !opts?.slimForPanelOpen && activeCardObj
         ? {
@@ -1994,18 +1995,59 @@ server.registerTool(
         content: e.content || '',
       }));
     } else {
-      if (!referencePath) return { content: [{ type: 'text', text: '缺少 referencePath' }], isError: true };
-      const resolved = path.resolve(referencePath);
-      const allowedRoots = [
-        path.resolve(storage.rootDir, 'forge', 'references'),
-        path.resolve(process.cwd(), 'antigravity-card'),
-        path.resolve(process.cwd(), '写卡助手'),
+      const refRoots = [
+        { dir: path.join(storage.rootDir, 'forge', 'references'), source: 'forge/references' },
+        { dir: path.join(process.cwd(), 'antigravity-card'), source: 'antigravity-card' },
+        { dir: path.join(process.cwd(), '写卡助手'), source: '写卡助手' },
       ];
-      const inAllowed = allowedRoots.some(
-        (root) => resolved.toLowerCase().startsWith(root.toLowerCase() + path.sep) || resolved.toLowerCase() === root.toLowerCase(),
-      );
-      if (!inAllowed) {
-        return { content: [{ type: 'text', text: 'referencePath 不在允许的本地参考目录内' }], isError: true };
+      const availableRefs = listForgeReferenceFiles(refRoots);
+      const rawRef = (referencePath ?? '').trim();
+      if (!rawRef) {
+        const listText =
+          availableRefs.length === 0
+            ? '当前本地参考目录中未找到任何 JSON 参考文件。'
+            : `📚 可用本地参考文件（共 ${availableRefs.length} 份，可传文件名或完整 referencePath）：\n` +
+              availableRefs.map((r) => `- ${r.name} (${r.source}, ${Math.round(r.size / 1024)}KB) | referencePath="${r.path}"`).join('\n');
+        return {
+          content: [{ type: 'text', text: listText }],
+          structuredContent: { availableRefs },
+        };
+      }
+
+      // Support exact full path, bare filename, or partial case-insensitive filename match within allowed roots
+      let resolved = path.resolve(rawRef);
+      const allowedRoots = refRoots.map((r) => path.resolve(r.dir));
+      const isInAllowed = (candidate: string) =>
+        allowedRoots.some(
+          (root) =>
+            candidate.toLowerCase().startsWith(root.toLowerCase() + path.sep) ||
+            candidate.toLowerCase() === root.toLowerCase(),
+        );
+
+      if (!isInAllowed(resolved) || !fs.existsSync(resolved)) {
+        const qLower = path.basename(rawRef).toLowerCase();
+        const exact = availableRefs.find((r) => r.name.toLowerCase() === qLower);
+        const partial =
+          exact ||
+          availableRefs.find((r) => r.name.toLowerCase().includes(qLower)) ||
+          availableRefs.find((r) => r.path.toLowerCase().includes(rawRef.toLowerCase()));
+        if (partial) {
+          resolved = partial.path;
+        }
+      }
+
+      if (!isInAllowed(resolved)) {
+        return {
+          content: [
+            {
+              type: 'text',
+              text:
+                `未在允许的本地参考目录中找到「${rawRef}」。可用文件：\n` +
+                availableRefs.map((r) => `- ${r.name}`).join('\n'),
+            },
+          ],
+          isError: true,
+        };
       }
       label = path.basename(resolved);
       entries = loadReferenceEntries(resolved);
@@ -4369,6 +4411,7 @@ registerAppAction(
       },
     });
     session.pendingForgeTicket = ticket.ticket;
+    session.forgeSelectedRefs = referencePaths ?? [];
     storage.saveSession(session);
     if (targetConvId !== DEFAULT_SESSION_ID) {
       const shared = storage.getSession(DEFAULT_SESSION_ID);

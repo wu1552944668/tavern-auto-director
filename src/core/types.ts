@@ -459,6 +459,8 @@ export interface SessionRuntime {
   pendingForgePatch?: ForgeStagedPatch | null;
   /** Staged world_forge ticket ID awaiting Gatekeeper dispatch */
   pendingForgeTicket?: string;
+  /** Persisted mounted reference file paths for the side-pane Forge Console */
+  forgeSelectedRefs?: string[];
 }
 
 export interface SessionSnapshot {

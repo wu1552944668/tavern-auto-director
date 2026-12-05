@@ -6,7 +6,7 @@ import {
   splitIntoInjectChunks,
 } from '../core/prompt-assembler.js';
 import { StoryLogStore, resolveStoryKey } from '../core/story-log.js';
-import { buildForgeReferenceDigest } from '../core/forge-engine.js';
+import { buildForgeReferenceDigest, listForgeReferenceFiles } from '../core/forge-engine.js';
 import type { DispatchTicket, Lorebook } from '../core/types.js';
 
 export interface SessionStartInput {
@@ -146,9 +146,46 @@ export function buildWriterTicketInjection(
       headerParts.push(
         `## 近期侧边栏工坊对话记录\n` +
           recentForgeChat
-            .map((m) => `${m.role === 'user' ? '用户' : '工坊助手'}: ${m.content.slice(0, 900)}`)
-            .join('\n'),
+            .map((m, idx) => {
+              const isRecent = idx >= recentForgeChat.length - 2;
+              const cap = isRecent ? 6000 : 1800;
+              return `${m.role === 'user' ? '用户' : '工坊助手'}: ${m.content.slice(0, cap)}${m.content.length > cap ? '\n...(更早内容略)...' : ''}`;
+            })
+            .join('\n\n'),
       );
+    }
+
+    if (config.userPersona && config.userPersona.trim()) {
+      headerParts.push(
+        `## 当前用户人设（User Persona · ${config.userName || 'User'}）\n${config.userPersona.trim().slice(0, 4000)}`,
+      );
+    }
+
+    // Always list available local reference files + mounted paths so world-forge can call forge_read_entries reliably
+    const allLocalRefs = listForgeReferenceFiles([
+      { dir: path.join(storage.rootDir, 'forge', 'references'), source: 'forge/references' },
+      { dir: path.join(process.cwd(), 'antigravity-card'), source: 'antigravity-card' },
+      { dir: path.join(process.cwd(), '写卡助手'), source: '写卡助手' },
+    ]);
+    const effectiveRefPaths =
+      task.referencePaths && task.referencePaths.length > 0
+        ? task.referencePaths
+        : parentSession.forgeSelectedRefs ?? [];
+    if (effectiveRefPaths.length > 0 || allLocalRefs.length > 0) {
+      const refManifestLines: string[] = [];
+      if (effectiveRefPaths.length > 0) {
+        refManifestLines.push(
+          `已勾选挂载（${effectiveRefPaths.length} 份）：\n` +
+            effectiveRefPaths.map((p) => `- ${path.basename(p)} | referencePath="${p}"`).join('\n'),
+        );
+      }
+      if (allLocalRefs.length > 0) {
+        refManifestLines.push(
+          `本地参考目录可用文件（共 ${allLocalRefs.length} 份，均可直接传文件名或完整路径给 \`forge_read_entries(source="reference", referencePath="...")\` 精读）：\n` +
+            allLocalRefs.map((r) => `- ${r.name} (${r.source}, ${Math.round(r.size / 1024)}KB)`).join('\n'),
+        );
+      }
+      headerParts.push(`## 本地参考资料清单\n${refManifestLines.join('\n\n')}`);
     }
 
     headerParts.push(
@@ -193,8 +230,8 @@ export function buildWriterTicketInjection(
       }
     }
 
-    if (task.referencePaths && task.referencePaths.length > 0) {
-      const refDigests = task.referencePaths
+    if (effectiveRefPaths.length > 0) {
+      const refDigests = effectiveRefPaths
         .slice(0, 4)
         .map((p) => buildForgeReferenceDigest(p, 14000))
         .filter(Boolean);

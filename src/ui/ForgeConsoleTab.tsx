@@ -48,6 +48,7 @@ interface ForgeConsoleTabProps {
   activeCardId: string | null;
   forgeChat: ForgeConsoleMessage[];
   pendingForgePatch: ForgeStagedPatch | null;
+  initialSelectedRefPaths?: string[];
   onRefreshBootstrap: () => Promise<void>;
   onStatusMsg: (msg: string) => void;
 }
@@ -60,12 +61,19 @@ export function ForgeConsoleTab({
   activeCardId,
   forgeChat,
   pendingForgePatch,
+  initialSelectedRefPaths,
   onRefreshBootstrap,
   onStatusMsg,
 }: ForgeConsoleTabProps) {
   const [refs, setRefs] = useState<ForgeRefItem[]>([]);
-  const [selectedRefPaths, setSelectedRefPaths] = useState<string[]>([]);
+  const [selectedRefPaths, setSelectedRefPaths] = useState<string[]>(initialSelectedRefPaths ?? []);
   const [refsLoading, setRefsLoading] = useState(false);
+
+  useEffect(() => {
+    if (initialSelectedRefPaths && initialSelectedRefPaths.length > 0) {
+      setSelectedRefPaths((prev) => (prev.length === 0 ? initialSelectedRefPaths : prev));
+    }
+  }, [initialSelectedRefPaths]);
 
   const [mode, setMode] = useState<ForgeConsoleMode>('patch');
   const [targetType, setTargetType] = useState<'card' | 'lorebook' | 'embedded_lorebook'>('card');

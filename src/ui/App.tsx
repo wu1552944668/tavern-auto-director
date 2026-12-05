@@ -284,6 +284,7 @@ interface BootstrapData {
   customEventPool?: CustomEventItem[];
   forgeChat?: ForgeConsoleMessage[];
   pendingForgePatch?: ForgeStagedPatch | null;
+  forgeSelectedRefs?: string[];
   activeCardDetail?: ActiveCardDetail | null;
   storyTurns: StoryTurnItem[];
   chatSlots?: ChatSlotSummary[];
@@ -2701,6 +2702,7 @@ export function AppView() {
               activeCardId={data.config.activeCardId}
               forgeChat={data.forgeChat ?? []}
               pendingForgePatch={data.pendingForgePatch ?? null}
+              initialSelectedRefPaths={data.forgeSelectedRefs ?? []}
               onRefreshBootstrap={refreshBootstrap}
               onStatusMsg={setStatusMsg}
             />
