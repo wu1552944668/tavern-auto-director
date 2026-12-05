@@ -368,6 +368,7 @@ export function AppView() {
   const [editingPromptRole, setEditingPromptRole] = useState<'system' | 'user' | 'assistant'>('system');
   const [draftUiScale, setDraftUiScale] = useState<number | null>(null);
   const [draftFontSize, setDraftFontSize] = useState<number | null>(null);
+  const [confirmDeleteSlotId, setConfirmDeleteSlotId] = useState<string | null>(null);
   const [draftLineHeight, setDraftLineHeight] = useState<number | null>(null);
   const [authorsNoteDraft, setAuthorsNoteDraft] = useState<string>('');
   const [userNameDraft, setUserNameDraft] = useState<string>('');
@@ -2534,11 +2535,12 @@ export function AppView() {
                     className="input"
                     style={{ padding: '2px 6px', fontSize: 11, height: 24, width: 'auto', minWidth: 96 }}
                     value={data.activeChatSlot || 'default'}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      setConfirmDeleteSlotId(null);
                       callTool('story_app_switch_chat_slot', { slotId: e.target.value }).then(() =>
                         setStatusMsg('已切换至选定存档'),
-                      )
-                    }
+                      );
+                    }}
                     title="切换该角色卡的历史聊天存档（旧记录全部保留）"
                   >
                     {(data.chatSlots ?? []).map((slot) => (
@@ -2553,6 +2555,7 @@ export function AppView() {
                     className="btn btn-xs"
                     style={{ whiteSpace: 'nowrap' }}
                     onClick={async () => {
+                      setConfirmDeleteSlotId(null);
                       await callTool('story_app_new_chat_slot', {});
                       setStatusMsg('已开启新存档（旧记录完好保留，随时可在下拉栏切回）');
                     }}
@@ -2561,6 +2564,30 @@ export function AppView() {
                     + 新存档
                   </button>
                 )}
+                {activeCard &&
+                  (data.chatSlots?.length ?? 0) > 1 &&
+                  (data.activeChatSlot || 'default') !== 'default' && (
+                    <button
+                      className={`btn btn-xs ${confirmDeleteSlotId === (data.activeChatSlot || 'default') ? 'btn-danger' : ''}`}
+                      style={{ whiteSpace: 'nowrap' }}
+                      onClick={async () => {
+                        const curSlot = data.activeChatSlot || 'default';
+                        if (confirmDeleteSlotId !== curSlot) {
+                          setConfirmDeleteSlotId(curSlot);
+                          window.setTimeout(() => {
+                            setConfirmDeleteSlotId((prev) => (prev === curSlot ? null : prev));
+                          }, 4000);
+                          return;
+                        }
+                        setConfirmDeleteSlotId(null);
+                        await callTool('story_app_delete_chat_slot', { slotId: curSlot });
+                        setStatusMsg('已删除当前存档并切回默认存档');
+                      }}
+                      title="删除当前选中的非默认存档（点击两次确认，防误删）"
+                    >
+                      {confirmDeleteSlotId === (data.activeChatSlot || 'default') ? '确认删档？' : '🗑 删档'}
+                    </button>
+                  )}
                 {activeCard && (
                   <button
                     className="btn btn-xs"
