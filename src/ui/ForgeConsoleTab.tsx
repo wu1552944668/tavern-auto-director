@@ -326,83 +326,11 @@ export function ForgeConsoleTab({
           ))}
         </div>
 
-        {/* Pending Patch Approval Box */}
-        {pendingForgePatch && (
-          <div
-            style={{
-              border: '1px solid var(--accent, #c89b5a)',
-              borderRadius: 6,
-              padding: 8,
-              marginBottom: 8,
-              background: 'rgba(200, 155, 90, 0.08)',
-            }}
-          >
-            <div className="row" style={{ marginBottom: 4 }}>
-              <strong style={{ fontSize: 12 }}>
-                ✨ 待审批提案：{pendingForgePatch.targetName}
-              </strong>
-              <div style={{ display: 'flex', gap: 4 }}>
-                <button className="btn btn-xs btn-primary" onClick={handleApplyPatch}>
-                  ✅ 批准落盘（自动备份）
-                </button>
-                <button className="btn btn-xs" onClick={() => handleManageChat('discard_patch')}>
-                  丢弃
-                </button>
-              </div>
-            </div>
-            <div className="muted" style={{ fontSize: 11, marginBottom: 4 }}>
-              {pendingForgePatch.summary}
-            </div>
-            {pendingForgePatch.lorebookOps && pendingForgePatch.lorebookOps.length > 0 && (
-              <div style={{ fontSize: 11, maxHeight: 180, overflowY: 'auto' }}>
-                {pendingForgePatch.lorebookOps.map((op, i) => (
-                  <div
-                    key={i}
-                    style={{
-                      padding: '4px 6px',
-                      marginBottom: 4,
-                      borderRadius: 4,
-                      background: 'rgba(0,0,0,0.18)',
-                    }}
-                  >
-                    <strong>
-                      [{op.op.toUpperCase()}] {op.comment || op.uid || '(词条)'}
-                    </strong>
-                    {op.keys && op.keys.length > 0 && (
-                      <span className="muted"> · keys: {op.keys.join(', ')}</span>
-                    )}
-                    {op.content && (
-                      <div style={{ whiteSpace: 'pre-wrap', marginTop: 2, opacity: 0.9 }}>
-                        {op.content.slice(0, 600)}
-                        {op.content.length > 600 ? '…' : ''}
-                      </div>
-                    )}
-                  </div>
-                ))}
-              </div>
-            )}
-            {pendingForgePatch.cardPatch && (
-              <div style={{ fontSize: 11, maxHeight: 180, overflowY: 'auto', whiteSpace: 'pre-wrap' }}>
-                {Object.entries(pendingForgePatch.cardPatch)
-                  .filter(([, v]) => v !== undefined)
-                  .map(([k, v]) => (
-                    <div key={k} style={{ marginBottom: 4 }}>
-                      <strong>{k}</strong>:{' '}
-                      {typeof v === 'string'
-                        ? v.slice(0, 400) + (v.length > 400 ? '…' : '')
-                        : JSON.stringify(v).slice(0, 400)}
-                    </div>
-                  ))}
-              </div>
-            )}
-          </div>
-        )}
-
         {/* Forge Chat History */}
         {forgeChat.length > 0 && (
           <div
             style={{
-              maxHeight: 220,
+              maxHeight: 240,
               overflowY: 'auto',
               display: 'flex',
               flexDirection: 'column',
@@ -430,6 +358,79 @@ export function ForgeConsoleTab({
                 {m.content}
               </div>
             ))}
+          </div>
+        )}
+
+        {/* Pending Patch Approval Box — placed right below chat & above input so it is always visible */}
+        {pendingForgePatch && (
+          <div
+            style={{
+              border: '2px solid #d4a359',
+              borderRadius: 6,
+              padding: 8,
+              marginBottom: 8,
+              background: 'rgba(212, 163, 89, 0.14)',
+            }}
+          >
+            <div className="row" style={{ marginBottom: 4, flexWrap: 'wrap', gap: 6 }}>
+              <strong style={{ fontSize: 12, color: '#f3d19c' }}>
+                ✨ 待审批提案：{pendingForgePatch.targetName}
+                {pendingForgePatch.lorebookOps?.length ? `（${pendingForgePatch.lorebookOps.length} 项世界书改动）` : ''}
+              </strong>
+              <div style={{ display: 'flex', gap: 4 }}>
+                <button className="btn btn-xs btn-primary" onClick={handleApplyPatch}>
+                  ✅ 批准落盘（自动备份）
+                </button>
+                <button className="btn btn-xs" onClick={() => handleManageChat('discard_patch')}>
+                  丢弃
+                </button>
+              </div>
+            </div>
+            <div className="muted" style={{ fontSize: 11, marginBottom: 4 }}>
+              {pendingForgePatch.summary}
+            </div>
+            {pendingForgePatch.lorebookOps && pendingForgePatch.lorebookOps.length > 0 && (
+              <div style={{ fontSize: 11, maxHeight: 160, overflowY: 'auto' }}>
+                {pendingForgePatch.lorebookOps.map((op, i) => (
+                  <div
+                    key={i}
+                    style={{
+                      padding: '4px 6px',
+                      marginBottom: 4,
+                      borderRadius: 4,
+                      background: 'rgba(0,0,0,0.22)',
+                    }}
+                  >
+                    <strong>
+                      [{op.op.toUpperCase()}] {op.comment || op.uid || '(词条)'}
+                    </strong>
+                    {op.keys && op.keys.length > 0 && (
+                      <span className="muted"> · keys: {op.keys.join(', ')}</span>
+                    )}
+                    {op.content && (
+                      <div style={{ whiteSpace: 'pre-wrap', marginTop: 2, opacity: 0.9 }}>
+                        {op.content.slice(0, 400)}
+                        {op.content.length > 400 ? '…' : ''}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+            {pendingForgePatch.cardPatch && (
+              <div style={{ fontSize: 11, maxHeight: 160, overflowY: 'auto', whiteSpace: 'pre-wrap' }}>
+                {Object.entries(pendingForgePatch.cardPatch)
+                  .filter(([, v]) => v !== undefined)
+                  .map(([k, v]) => (
+                    <div key={k} style={{ marginBottom: 4 }}>
+                      <strong>{k}</strong>:{' '}
+                      {typeof v === 'string'
+                        ? v.slice(0, 400) + (v.length > 400 ? '…' : '')
+                        : JSON.stringify(v).slice(0, 400)}
+                    </div>
+                  ))}
+              </div>
+            )}
           </div>
         )}
 

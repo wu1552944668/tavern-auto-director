@@ -4479,37 +4479,43 @@ registerAppAction(
     }
 
     let summaryMsg = '';
-    if (patch.targetType === 'lorebook' && patch.lorebookOps) {
+    if (patch.targetType === 'lorebook' && patch.lorebookOps && patch.lorebookOps.length > 0) {
       const lb = storage.getLorebook(patch.targetId);
       if (!lb) return { content: [{ type: 'text', text: `未找到世界书 ${patch.targetId}` }], isError: true };
       forgeStore.saveBackup('sidepane_patches', 'lorebook', lb.id, lb);
       const { entries, appliedCount } = applyLorebookPatchOps(lb.entries, patch.lorebookOps);
       storage.saveLorebook({ ...lb, entries });
-      summaryMsg = `已将 ${appliedCount} 项修改写入世界书「${lb.name}」（已自动备份）`;
-    } else if (patch.targetType === 'embedded_lorebook' && patch.lorebookOps) {
+      summaryMsg = `已将 ${appliedCount} 项修改写入世界书「${lb.name}」（共 ${entries.length} 条，已自动备份）`;
+    } else if (
+      (patch.targetType === 'embedded_lorebook' || patch.targetType === 'card') &&
+      ((patch.lorebookOps && patch.lorebookOps.length > 0) || patch.cardPatch)
+    ) {
       const card = storage.getCard(patch.targetId);
       if (!card) return { content: [{ type: 'text', text: `未找到角色卡 ${patch.targetId}` }], isError: true };
       forgeStore.saveBackup('sidepane_patches', 'card', card.id, card);
-      const baseBook: Lorebook = card.embeddedLorebook ?? {
-        id: `embedded_${card.id}`,
-        name: `${card.name} 内嵌世界书`,
-        entries: [],
-        scanDepth: 4,
-        tokenBudget: 8000,
-        recursiveScanning: false,
-        maxRecursionSteps: 0,
-        importedAt: new Date().toISOString(),
-      };
-      const { entries, appliedCount } = applyLorebookPatchOps(baseBook.entries, patch.lorebookOps);
-      storage.saveCard({ ...card, embeddedLorebook: { ...baseBook, entries } });
-      summaryMsg = `已将 ${appliedCount} 项修改写入「${card.name}」内嵌世界书（已自动备份）`;
-    } else if (patch.targetType === 'card' && patch.cardPatch) {
-      const card = storage.getCard(patch.targetId);
-      if (!card) return { content: [{ type: 'text', text: `未找到角色卡 ${patch.targetId}` }], isError: true };
-      forgeStore.saveBackup('sidepane_patches', 'card', card.id, card);
-      const updated = applyCardFieldPatch(card, patch.cardPatch);
-      storage.saveCard(updated);
-      summaryMsg = `已将字段修改写入角色卡「${updated.name}」（已自动备份）`;
+      let nextCard = card;
+      const parts: string[] = [];
+      if (patch.cardPatch) {
+        nextCard = applyCardFieldPatch(nextCard, patch.cardPatch);
+        parts.push('角色卡字段/开场白');
+      }
+      if (patch.lorebookOps && patch.lorebookOps.length > 0) {
+        const baseBook: Lorebook = nextCard.embeddedLorebook ?? {
+          id: `embedded_${nextCard.id}`,
+          name: `${nextCard.name} 内嵌世界书`,
+          entries: [],
+          scanDepth: 4,
+          tokenBudget: 8000,
+          recursiveScanning: false,
+          maxRecursionSteps: 0,
+          importedAt: new Date().toISOString(),
+        };
+        const { entries, appliedCount } = applyLorebookPatchOps(baseBook.entries, patch.lorebookOps);
+        nextCard = { ...nextCard, embeddedLorebook: { ...baseBook, entries } };
+        parts.push(`${appliedCount} 项内嵌世界书修改（现有 ${entries.length} 条）`);
+      }
+      storage.saveCard(nextCard);
+      summaryMsg = `已将 ${parts.join(' + ')} 写入角色卡「${nextCard.name}」（已自动备份）`;
     } else {
       return { content: [{ type: 'text', text: '提案内没有可应用的修改项' }], isError: true };
     }
