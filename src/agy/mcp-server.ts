@@ -1959,11 +1959,12 @@ server.registerTool(
       referencePath: z.string().optional(),
       uids: z.array(z.string()).optional(),
       query: z.string().optional(),
-      limit: z.number().int().min(1).max(20).optional(),
+      indexOnly: z.boolean().optional(),
+      limit: z.number().int().min(1).max(200).optional(),
       maxCharsPerEntry: z.number().int().min(200).max(12000).optional(),
     },
   },
-  async ({ source, targetId, referencePath, uids, query, limit, maxCharsPerEntry }) => {
+  async ({ source, targetId, referencePath, uids, query, indexOnly, limit, maxCharsPerEntry }) => {
     let entries: ForgeReadableEntry[] = [];
     let label = '';
     if (source === 'card_embedded') {
@@ -2066,6 +2067,30 @@ server.registerTool(
           e.keys.some((k) => k.toLowerCase().includes(q)) ||
           e.content.toLowerCase().includes(q),
       );
+    }
+
+    if (indexOnly) {
+      const cap = limit ?? 200;
+      const idxEntries = matched.slice(0, cap).map((e) => ({
+        uid: e.uid,
+        comment: e.comment,
+        keys: e.keys,
+        constant: e.constant,
+        enabled: e.enabled,
+        isDynamicScript: e.isDynamicScript,
+        fullLength: e.content.length,
+      }));
+      const text = [
+        `📑 目录索引｜${label}（共 ${entries.length} 条，命中 ${matched.length} 条，展示前 ${idxEntries.length} 条）`,
+        ...idxEntries.map(
+          (e) =>
+            `- [uid=${e.uid}] ${e.comment} | ${e.constant ? '常驻' : `绿灯 keys=${JSON.stringify(e.keys.slice(0, 4))}`} | ${e.enabled ? '开' : '关'}${e.isDynamicScript ? ' · EJS脚本' : ''} | ${e.fullLength}字`,
+        ),
+      ].join('\n');
+      return {
+        content: [{ type: 'text', text }],
+        structuredContent: { label, totalEntries: entries.length, matchedCount: matched.length, indexOnly: true, entries: idxEntries },
+      };
     }
 
     const cap = limit ?? 8;

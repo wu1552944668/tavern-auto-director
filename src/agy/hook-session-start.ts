@@ -88,6 +88,9 @@ export function buildWriterTicketInjection(
           `- [uid=${e.uid}] ${e.comment || '(无备注)'} | ${e.constant ? '常驻' : `keys=${JSON.stringify((e.keys ?? []).slice(0, 4))}`} | ${e.enabled === false ? '关' : '开'} | pos=${e.position} | order=${e.order} | ${e.content.length}字`,
       );
 
+      const isDyn = (e: Lorebook['entries'][number]) =>
+        (e.content || '').includes('@@preprocessing') || /<%[\s\S]*?%>/.test(e.content || '');
+
       const scored = entries
         .map((e) => {
           let score = 0;
@@ -103,6 +106,10 @@ export function buildWriterTicketInjection(
             if (cmt.includes(tok)) score += 4;
             if (keysLower.some((k) => k.includes(tok))) score += 3;
           }
+          // Deprioritize huge EJS/preprocessing controllers unless explicitly matched by comment/uid
+          if (isDyn(e) && !queryLower.includes(cmt) && !queryLower.includes('ejs')) {
+            score = Math.floor(score * 0.25);
+          }
           return { e, score };
         })
         .filter((x) => x.score > 0)
@@ -112,7 +119,7 @@ export function buildWriterTicketInjection(
       const detailed =
         scored.length > 0
           ? scored.map((x) => x.e)
-          : entries.filter((e) => e.constant && e.enabled !== false).slice(0, 6);
+          : entries.filter((e) => e.constant && e.enabled !== false && !isDyn(e)).slice(0, 6);
 
       return [
         `### ${title}（共 ${entries.length} 条 · 总计 ${totalChars} 字 · 已自动切换为「目录索引 + 按需精读」防截断模式）`,
@@ -159,6 +166,37 @@ export function buildWriterTicketInjection(
       headerParts.push(
         `## 当前用户人设（User Persona · ${config.userName || 'User'}）\n${config.userPersona.trim().slice(0, 4000)}`,
       );
+    } else {
+      headerParts.push(
+        `## 当前用户人设（User Persona · ${config.userName || 'User'}）\n（全局 User Persona 未填写；如果用户在其他角色卡或外部世界书里写了 \`{{user}}人设\`，请用 \`forge_read_entries\` 查阅下方已导入资产库！）`,
+      );
+    }
+
+    // List ALL imported tavern cards (with embedded lorebook counts) & external lorebooks so world-forge can cross-read any of them!
+    const allCards = storage.listCards();
+    const allExternalBooks = storage.listLorebooks();
+    const assetInventoryLines: string[] = [];
+    if (allCards.length > 0) {
+      assetInventoryLines.push(
+        `已导入角色卡（共 ${allCards.length} 张；可调用 \`forge_read_entries(source="card_embedded", targetId="<cardId>", indexOnly=true 或 query="...")\` 跨卡查阅）：\n` +
+          allCards
+            .map(
+              (c) =>
+                `- ${c.name} | targetId="${c.id}" | 内嵌世界书 ${c.embeddedLorebook?.entries?.length ?? 0} 条`,
+            )
+            .join('\n'),
+      );
+    }
+    if (allExternalBooks.length > 0) {
+      assetInventoryLines.push(
+        `已导入外部世界书（共 ${allExternalBooks.length} 本；可调用 \`forge_read_entries(source="lorebook", targetId="<lorebookId>", indexOnly=true 或 query="...")\` 查阅）：\n` +
+          allExternalBooks
+            .map((b) => `- ${b.name} | targetId="${b.id}" | ${b.entries.length} 条`)
+            .join('\n'),
+      );
+    }
+    if (assetInventoryLines.length > 0) {
+      headerParts.push(`## 酒馆已导入资产库（支持跨卡/跨世界书精读）\n${assetInventoryLines.join('\n\n')}`);
     }
 
     // Always list available local reference files + mounted paths so world-forge can call forge_read_entries reliably
