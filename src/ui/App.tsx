@@ -740,6 +740,10 @@ export function AppView() {
     };
   }, [tab, editingTurnId, editingOpening]);
 
+  async function refreshBootstrap(): Promise<void> {
+    await callTool('story_app_bootstrap', {});
+  }
+
   async function callTool(name: string, args: Record<string, unknown>): Promise<BootstrapData | undefined> {
     const app = appRef.current;
     if (!app) return undefined;
