@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -26,7 +27,13 @@ import {
 import { extractMemorySummary, resolveMemoryPluginConfig } from '../core/memory-engine.js';
 import { closeDanglingCotTags } from '../core/regex-engine.js';
 import { rollAutoTurnEvent, rollDice } from '../core/dice-engine.js';
-import { ForgeStore } from '../core/forge-engine.js';
+import {
+  ForgeStore,
+  applyCardFieldPatch,
+  applyLorebookPatchOps,
+  listForgeReferenceFiles,
+  simulateLorebookTrigger,
+} from '../core/forge-engine.js';
 import {
   applyCustomEventPoolToDice,
   buildAutoTurnMeta,
@@ -452,6 +459,22 @@ function buildBootstrapPayload(opts?: {
     directorChat: (session.directorChat ?? []).slice(-40),
     directorToneTags: session.directorToneTags ?? [],
     customEventPool: session.customEventPool ?? [],
+    forgeChat: (session.forgeChat ?? []).slice(-40),
+    pendingForgePatch: session.pendingForgePatch ?? null,
+    activeCardDetail:
+      !opts?.slimForPanelOpen && activeCardObj
+        ? {
+            id: activeCardObj.id,
+            name: activeCardObj.name,
+            description: activeCardObj.description ?? '',
+            personality: activeCardObj.personality ?? '',
+            scenario: activeCardObj.scenario ?? '',
+            firstMessage: activeCardObj.firstMessage ?? '',
+            alternateGreetings: activeCardObj.alternateGreetings ?? [],
+            systemPrompt: activeCardObj.systemPrompt ?? '',
+            postHistoryInstructions: activeCardObj.postHistoryInstructions ?? '',
+          }
+        : null,
     storyTurns: storyTurns.slice(-200).map(({ statData: _omitStat, ...slimTurn }) => slimTurn),
     chatSlots,
     activeChatSlot,
@@ -1839,6 +1862,155 @@ server.registerTool(
   },
 );
 
+
+const ForgeLorebookPatchOpSchema = z.object({
+  op: z.enum(['add', 'update', 'delete', 'toggle']),
+  uid: z.string().optional(),
+  comment: z.string().optional(),
+  content: z.string().optional(),
+  keys: z.array(z.string()).optional(),
+  secondaryKeys: z.array(z.string()).optional(),
+  constant: z.boolean().optional(),
+  enabled: z.boolean().optional(),
+  position: z.enum(['before_char', 'after_char', 'in_chat']).optional(),
+  depth: z.number().int().optional(),
+  order: z.number().int().optional(),
+});
+
+const ForgeCardFieldPatchSchema = z.object({
+  name: z.string().optional(),
+  description: z.string().optional(),
+  personality: z.string().optional(),
+  scenario: z.string().optional(),
+  firstMessage: z.string().optional(),
+  systemPrompt: z.string().optional(),
+  postHistoryInstructions: z.string().optional(),
+  greetingOps: z
+    .array(
+      z.object({
+        op: z.enum(['add', 'update', 'delete']),
+        index: z.number().int().min(0).optional(),
+        content: z.string().optional(),
+      }),
+    )
+    .optional(),
+});
+
+server.registerTool(
+  'forge_simulate_lorebook',
+  {
+    title: 'Simulate Lorebook Trigger Load (Metadata-Only)',
+    description:
+      'Simulates SillyTavern constant + keyword + optional recursion triggering on a sample dialogue or opening text for an external lorebook or card embedded lorebook. Returns pure metadata (matched titles and character counts) with zero prose leak.',
+    inputSchema: {
+      source: z.enum(['lorebook', 'embedded']),
+      targetId: z.string().min(1),
+      sampleText: z.string(),
+      allowRecursion: z.boolean().optional(),
+    },
+  },
+  async ({ source, targetId, sampleText, allowRecursion }) => {
+    let entries: Lorebook['entries'] = [];
+    let targetName = targetId;
+    if (source === 'lorebook') {
+      const lb = storage.getLorebook(targetId);
+      if (!lb) return { content: [{ type: 'text', text: `未找到世界书 ${targetId}` }], isError: true };
+      entries = lb.entries;
+      targetName = lb.name;
+    } else {
+      const card = storage.getCard(targetId);
+      if (!card) return { content: [{ type: 'text', text: `未找到角色卡 ${targetId}` }], isError: true };
+      entries = card.embeddedLorebook?.entries ?? [];
+      targetName = `${card.name}（内嵌世界书）`;
+    }
+    const sim = simulateLorebookTrigger(entries, sampleText, { allowRecursion: Boolean(allowRecursion) });
+    const text = [
+      `📊 触发负载实测｜${targetName}`,
+      `- 总条目：${sim.totalEntries}（启用 ${sim.enabledEntries}）｜常驻蓝灯：${sim.constantEntries.length} 条（${sim.constantChars} 字）｜本句触发绿灯：${sim.triggeredEntries.length} 条（${sim.triggeredChars} 字）`,
+      `- 本轮合计注入：${sim.totalInjectedChars} 字${sim.recursionHits > 0 ? `（含递归触发 ${sim.recursionHits} 条）` : ''}`,
+      ...(sim.triggeredEntries.length > 0
+        ? [`- 命中条目：${sim.triggeredEntries.map((t) => `${t.comment}[${t.matchedKey},${t.chars}字]`).join('、')}`]
+        : []),
+      ...(sim.warnings.length > 0 ? sim.warnings.map((w) => `⚠️ ${w}`) : ['✅ 触发负载健康']),
+    ].join('\n');
+    return {
+      content: [{ type: 'text', text }],
+      structuredContent: { targetName, ...sim },
+    };
+  },
+);
+
+server.registerTool(
+  'forge_commit_reply',
+  {
+    title: 'Commit Isolated World-Forge Console Reply & Staged Patch',
+    description:
+      'Used exclusively by the isolated `world-forge` subagent to deliver its full reply and optional incremental lorebook/card patch directly to the side-pane Forge Console without leaking NSFW or raw drafts into the main chat.',
+    inputSchema: {
+      conversationId: z.string().optional(),
+      reply: z.string().min(1),
+      stagedPatch: z
+        .object({
+          targetType: z.enum(['card', 'lorebook', 'embedded_lorebook']),
+          targetId: z.string().min(1),
+          targetName: z.string().min(1),
+          summary: z.string().min(1),
+          lorebookOps: z.array(ForgeLorebookPatchOpSchema).optional(),
+          cardPatch: ForgeCardFieldPatchSchema.optional(),
+        })
+        .optional(),
+    },
+  },
+  async ({ conversationId, reply, stagedPatch }) => {
+    const config = storage.getConfig();
+    const targetConvId = resolvePanelConversationId(conversationId) || DEFAULT_SESSION_ID;
+    const activeCtx = storage.resolveActiveContext(targetConvId, config);
+    const session =
+      activeCtx.isWindowBound && targetConvId !== DEFAULT_SESSION_ID
+        ? storage.getSession(targetConvId)
+        : storage.getSession(DEFAULT_SESSION_ID);
+
+    const now = new Date().toISOString();
+    const fullPatch = stagedPatch
+      ? {
+          id: `fpatch_${crypto.randomBytes(4).toString('hex')}`,
+          ...stagedPatch,
+          createdAt: now,
+        }
+      : undefined;
+
+    session.forgeChat = [
+      ...(session.forgeChat ?? []),
+      {
+        id: `fmsg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        role: 'forge' as const,
+        content: reply.trim(),
+        ...(fullPatch ? { stagedPatch: fullPatch } : {}),
+        createdAt: now,
+      },
+    ].slice(-60);
+    if (fullPatch) {
+      session.pendingForgePatch = fullPatch;
+    }
+    storage.saveSession(session);
+
+    const opCount =
+      (fullPatch?.lorebookOps?.length ?? 0) +
+      (fullPatch?.cardPatch ? Object.keys(fullPatch.cardPatch).length : 0);
+    return {
+      content: [
+        {
+          type: 'text',
+          text: fullPatch
+            ? `🧪 工坊回复与增量提案已送达侧边栏（含 ${opCount} 项修改待审批）`
+            : '🧪 工坊回复已送达侧边栏',
+        },
+      ],
+      structuredContent: { ok: true, hasPatch: Boolean(fullPatch), opCount },
+    };
+  },
+);
+
 // --- App-Only Tools (hidden from model, called by Side-Pane MCP App) ---
 
 const APP_ONLY_META = { ui: { visibility: ['app'] as const } };
@@ -1947,6 +2119,8 @@ registerAppAction(
         autoRunCompleted: session.autoRun?.completedTurns ?? 0,
         autoRunUpdatedAt: session.autoRun?.updatedAt ?? null,
         directorChatCount: (session.directorChat ?? []).length,
+        forgeChatCount: (session.forgeChat ?? []).length,
+        pendingForgePatchId: session.pendingForgePatch?.id ?? null,
       },
     };
   },
@@ -3960,6 +4134,285 @@ registerAppAction(
     if (kind === 'lorebook') storage.deleteLorebook(id);
     return {
       content: [{ type: 'text', text: 'deleted' }],
+      structuredContent: buildBootstrapPayload({ conversationId }),
+    };
+  },
+);
+
+
+registerAppAction(
+  'story_app_forge_list_refs',
+  {
+    title: 'List Local Forge Reference Files (Side-Pane Only)',
+    description: 'Lists local reference lorebooks/presets from pluginData/forge/references and workspace antigravity-card/ for mounting inside the side-pane Forge Console.',
+    inputSchema: {},
+    _meta: APP_ONLY_META,
+  },
+  async () => {
+    const roots = [
+      { dir: path.join(storage.rootDir, 'forge', 'references'), source: 'forge/references' },
+      { dir: path.join(process.cwd(), 'antigravity-card'), source: 'antigravity-card' },
+      { dir: path.join(process.cwd(), '写卡助手'), source: '写卡助手' },
+    ];
+    const files = listForgeReferenceFiles(roots);
+    return {
+      content: [{ type: 'text', text: `found ${files.length} reference files` }],
+      structuredContent: { files },
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_forge_simulate',
+  {
+    title: 'Simulate Lorebook Trigger Load from Side Pane',
+    description: 'Runs live keyword/constant/recursion simulation for an external or embedded lorebook from the side pane.',
+    inputSchema: {
+      source: z.enum(['lorebook', 'embedded']),
+      targetId: z.string().min(1),
+      sampleText: z.string(),
+      allowRecursion: z.boolean().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ source, targetId, sampleText, allowRecursion }) => {
+    let entries: Lorebook['entries'] = [];
+    let targetName = targetId;
+    if (source === 'lorebook') {
+      const lb = storage.getLorebook(targetId);
+      if (!lb) return { content: [{ type: 'text', text: '世界书不存在' }], isError: true };
+      entries = lb.entries;
+      targetName = lb.name;
+    } else {
+      const card = storage.getCard(targetId);
+      if (!card) return { content: [{ type: 'text', text: '角色卡不存在' }], isError: true };
+      entries = card.embeddedLorebook?.entries ?? [];
+      targetName = `${card.name}（内嵌世界书）`;
+    }
+    const sim = simulateLorebookTrigger(entries, sampleText, { allowRecursion: Boolean(allowRecursion) });
+    return {
+      content: [{ type: 'text', text: `simulated ${sim.totalInjectedChars} chars` }],
+      structuredContent: { targetName, ...sim },
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_forge_stage_task',
+  {
+    title: 'Stage Isolated Side-Pane Forge Console Task',
+    description: 'Privately stages a World-Forge Console task with mounted local reference files into a one-time DispatchTicket so the main chat never sees NSFW prompts or reference content.',
+    inputSchema: {
+      mode: z.enum(['collaborate', 'patch', 'self_check']),
+      targetType: z.enum(['card', 'lorebook', 'embedded_lorebook']),
+      targetId: z.string().min(1),
+      targetName: z.string().min(1),
+      referencePaths: z.array(z.string()).optional(),
+      instruction: z.string().min(1),
+      conversationId: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ mode, targetType, targetId, targetName, referencePaths, instruction, conversationId }) => {
+    const config = storage.getConfig();
+    const targetConvId = resolvePanelConversationId(conversationId) || DEFAULT_SESSION_ID;
+    const activeCtx = storage.resolveActiveContext(targetConvId, config);
+    const session =
+      activeCtx.isWindowBound && targetConvId !== DEFAULT_SESSION_ID
+        ? storage.getSession(targetConvId)
+        : storage.getSession(DEFAULT_SESSION_ID);
+
+    const now = new Date().toISOString();
+    const cleanInstruction = instruction.trim();
+    session.forgeChat = [
+      ...(session.forgeChat ?? []),
+      {
+        id: `fmsg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        role: 'user' as const,
+        content: cleanInstruction,
+        createdAt: now,
+      },
+    ].slice(-60);
+
+    const ticket = storage.createDispatchTicket({
+      ticketKind: 'world_forge',
+      conversationId: targetConvId,
+      cardId: activeCtx.cardId || targetId,
+      slotId: activeCtx.slotId || 'default',
+      presetId: activeCtx.presetId ?? null,
+      input: cleanInstruction,
+      dispatchedAt: Date.now(),
+      forgeTask: {
+        mode,
+        targetType,
+        targetId,
+        targetName,
+        referencePaths: referencePaths ?? [],
+        instruction: cleanInstruction,
+      },
+    });
+    session.pendingForgeTicket = ticket.ticket;
+    storage.saveSession(session);
+    if (targetConvId !== DEFAULT_SESSION_ID) {
+      const shared = storage.getSession(DEFAULT_SESSION_ID);
+      shared.pendingForgeTicket = ticket.ticket;
+      storage.saveSession(shared);
+    }
+
+    return {
+      content: [{ type: 'text', text: `staged forge ticket ${ticket.ticket}` }],
+      structuredContent: {
+        ...buildBootstrapPayload({ conversationId: targetConvId }),
+        stagedForgeTicket: ticket.ticket,
+      },
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_forge_apply_patch',
+  {
+    title: 'Apply Staged Side-Pane Forge Patch (With Backup)',
+    description: 'Applies the pending Forge Console incremental patch to the target card, external lorebook, or embedded lorebook with automatic backup.',
+    inputSchema: {
+      conversationId: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ conversationId }) => {
+    const config = storage.getConfig();
+    const targetConvId = resolvePanelConversationId(conversationId) || DEFAULT_SESSION_ID;
+    const activeCtx = storage.resolveActiveContext(targetConvId, config);
+    const session =
+      activeCtx.isWindowBound && targetConvId !== DEFAULT_SESSION_ID
+        ? storage.getSession(targetConvId)
+        : storage.getSession(DEFAULT_SESSION_ID);
+
+    const patch = session.pendingForgePatch;
+    if (!patch) {
+      return { content: [{ type: 'text', text: '当前没有待审批的工坊提案' }], isError: true };
+    }
+
+    let summaryMsg = '';
+    if (patch.targetType === 'lorebook' && patch.lorebookOps) {
+      const lb = storage.getLorebook(patch.targetId);
+      if (!lb) return { content: [{ type: 'text', text: `未找到世界书 ${patch.targetId}` }], isError: true };
+      forgeStore.saveBackup('sidepane_patches', 'lorebook', lb.id, lb);
+      const { entries, appliedCount } = applyLorebookPatchOps(lb.entries, patch.lorebookOps);
+      storage.saveLorebook({ ...lb, entries });
+      summaryMsg = `已将 ${appliedCount} 项修改写入世界书「${lb.name}」（已自动备份）`;
+    } else if (patch.targetType === 'embedded_lorebook' && patch.lorebookOps) {
+      const card = storage.getCard(patch.targetId);
+      if (!card) return { content: [{ type: 'text', text: `未找到角色卡 ${patch.targetId}` }], isError: true };
+      forgeStore.saveBackup('sidepane_patches', 'card', card.id, card);
+      const baseBook: Lorebook = card.embeddedLorebook ?? {
+        id: `embedded_${card.id}`,
+        name: `${card.name} 内嵌世界书`,
+        entries: [],
+        scanDepth: 4,
+        tokenBudget: 8000,
+        recursiveScanning: false,
+        maxRecursionSteps: 0,
+        importedAt: new Date().toISOString(),
+      };
+      const { entries, appliedCount } = applyLorebookPatchOps(baseBook.entries, patch.lorebookOps);
+      storage.saveCard({ ...card, embeddedLorebook: { ...baseBook, entries } });
+      summaryMsg = `已将 ${appliedCount} 项修改写入「${card.name}」内嵌世界书（已自动备份）`;
+    } else if (patch.targetType === 'card' && patch.cardPatch) {
+      const card = storage.getCard(patch.targetId);
+      if (!card) return { content: [{ type: 'text', text: `未找到角色卡 ${patch.targetId}` }], isError: true };
+      forgeStore.saveBackup('sidepane_patches', 'card', card.id, card);
+      const updated = applyCardFieldPatch(card, patch.cardPatch);
+      storage.saveCard(updated);
+      summaryMsg = `已将字段修改写入角色卡「${updated.name}」（已自动备份）`;
+    } else {
+      return { content: [{ type: 'text', text: '提案内没有可应用的修改项' }], isError: true };
+    }
+
+    session.pendingForgePatch = null;
+    storage.saveSession(session);
+    return {
+      content: [{ type: 'text', text: summaryMsg }],
+      structuredContent: {
+        ...buildBootstrapPayload({ conversationId: targetConvId }),
+        appliedMessage: summaryMsg,
+      },
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_forge_manage_chat',
+  {
+    title: 'Manage Side-Pane Forge Console Chat & Pending Patch',
+    description: 'Discard pending patch or clear/rollback Forge Console messages.',
+    inputSchema: {
+      action: z.enum(['discard_patch', 'clear_chat']),
+      conversationId: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ action, conversationId }) => {
+    const config = storage.getConfig();
+    const targetConvId = resolvePanelConversationId(conversationId) || DEFAULT_SESSION_ID;
+    const activeCtx = storage.resolveActiveContext(targetConvId, config);
+    const session =
+      activeCtx.isWindowBound && targetConvId !== DEFAULT_SESSION_ID
+        ? storage.getSession(targetConvId)
+        : storage.getSession(DEFAULT_SESSION_ID);
+    if (action === 'discard_patch') {
+      session.pendingForgePatch = null;
+    } else if (action === 'clear_chat') {
+      session.forgeChat = [];
+      session.pendingForgePatch = null;
+    }
+    storage.saveSession(session);
+    return {
+      content: [{ type: 'text', text: 'ok' }],
+      structuredContent: buildBootstrapPayload({ conversationId: targetConvId }),
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_save_card_fields',
+  {
+    title: 'Save Character Card Fields Inline (With Backup)',
+    description: 'Directly save edited character card fields and alternate greetings from the side-pane Character tab.',
+    inputSchema: {
+      cardId: z.string().min(1),
+      name: z.string().optional(),
+      description: z.string().optional(),
+      personality: z.string().optional(),
+      scenario: z.string().optional(),
+      firstMessage: z.string().optional(),
+      alternateGreetings: z.array(z.string()).optional(),
+      systemPrompt: z.string().optional(),
+      postHistoryInstructions: z.string().optional(),
+      conversationId: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ cardId, conversationId, ...fields }) => {
+    const card = storage.getCard(cardId);
+    if (!card) return { content: [{ type: 'text', text: `未找到角色卡 ${cardId}` }], isError: true };
+    forgeStore.saveBackup('sidepane_edits', 'card', card.id, card);
+    const next: CharacterCard = {
+      ...card,
+      ...(fields.name !== undefined ? { name: fields.name } : {}),
+      ...(fields.description !== undefined ? { description: fields.description } : {}),
+      ...(fields.personality !== undefined ? { personality: fields.personality } : {}),
+      ...(fields.scenario !== undefined ? { scenario: fields.scenario } : {}),
+      ...(fields.firstMessage !== undefined ? { firstMessage: fields.firstMessage } : {}),
+      ...(fields.alternateGreetings !== undefined ? { alternateGreetings: fields.alternateGreetings } : {}),
+      ...(fields.systemPrompt !== undefined ? { systemPrompt: fields.systemPrompt } : {}),
+      ...(fields.postHistoryInstructions !== undefined
+        ? { postHistoryInstructions: fields.postHistoryInstructions }
+        : {}),
+    };
+    storage.saveCard(next);
+    return {
+      content: [{ type: 'text', text: `已保存角色卡「${next.name}」` }],
       structuredContent: buildBootstrapPayload({ conversationId }),
     };
   },

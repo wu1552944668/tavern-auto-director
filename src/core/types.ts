@@ -305,11 +305,70 @@ export interface PendingDirectorDispatch {
   dispatchedAt: number;
 }
 
+export type ForgeConsoleMode = 'collaborate' | 'patch' | 'self_check';
+
+export interface ForgeLorebookPatchOp {
+  op: 'add' | 'update' | 'delete' | 'toggle';
+  uid?: string;
+  comment?: string;
+  content?: string;
+  keys?: string[];
+  secondaryKeys?: string[];
+  constant?: boolean;
+  enabled?: boolean;
+  position?: 'before_char' | 'after_char' | 'in_chat';
+  depth?: number;
+  order?: number;
+}
+
+export interface ForgeCardFieldPatch {
+  name?: string;
+  description?: string;
+  personality?: string;
+  scenario?: string;
+  firstMessage?: string;
+  systemPrompt?: string;
+  postHistoryInstructions?: string;
+  greetingOps?: Array<{
+    op: 'add' | 'update' | 'delete';
+    index?: number;
+    content?: string;
+  }>;
+}
+
+export interface ForgeStagedPatch {
+  id: string;
+  targetType: 'card' | 'lorebook' | 'embedded_lorebook';
+  targetId: string;
+  targetName: string;
+  summary: string;
+  lorebookOps?: ForgeLorebookPatchOp[];
+  cardPatch?: ForgeCardFieldPatch;
+  createdAt: string;
+}
+
+export interface ForgeConsoleTask {
+  mode: ForgeConsoleMode;
+  targetType: 'card' | 'lorebook' | 'embedded_lorebook';
+  targetId: string;
+  targetName: string;
+  referencePaths: string[];
+  instruction: string;
+}
+
+export interface ForgeConsoleMessage {
+  id: string;
+  role: 'user' | 'forge';
+  content: string;
+  stagedPatch?: ForgeStagedPatch;
+  createdAt: string;
+}
+
 /** One-time per-turn dispatch ticket stored as `dispatches/<ticket>.json` for lock-free concurrent multi-window RP */
 export interface DispatchTicket {
   ticket: string;
-  /** 'writer' (default) dispatches story-writer; 'director_advisor' dispatches read-only interactive Director Console */
-  ticketKind?: 'writer' | 'director_advisor';
+  /** 'writer' (default) dispatches story-writer; 'director_advisor' dispatches Director Console; 'world_forge' dispatches isolated Forge Console */
+  ticketKind?: 'writer' | 'director_advisor' | 'world_forge';
   conversationId: string;
   cardId: string;
   slotId: string;
@@ -318,6 +377,8 @@ export interface DispatchTicket {
   dispatchedAt: number;
   /** Optional Auto-Director metadata attached when staged via story_stage_auto_turn */
   autoTurnMeta?: AutoTurnMeta;
+  /** Optional Forge Console task payload (kept strictly private from main chat) */
+  forgeTask?: ForgeConsoleTask;
 }
 
 export interface SessionRuntime {
@@ -392,6 +453,12 @@ export interface SessionRuntime {
   customEventPool?: CustomRandomEvent[];
   /** Staged director_advisor ticket ID awaiting Gatekeeper dispatch (keeps ticket ID out of main chat user input) */
   pendingDirectorAdvisorTicket?: string;
+  /** Isolated Side-Pane Forge Console conversation history (zero main-window NSFW leak) */
+  forgeChat?: ForgeConsoleMessage[];
+  /** Currently staged incremental patch from world-forge awaiting side-pane approval */
+  pendingForgePatch?: ForgeStagedPatch | null;
+  /** Staged world_forge ticket ID awaiting Gatekeeper dispatch */
+  pendingForgeTicket?: string;
 }
 
 export interface SessionSnapshot {

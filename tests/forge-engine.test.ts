@@ -3,9 +3,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  applyCardFieldPatch,
+  applyLorebookPatchOps,
   compileForgeLorebookEntries,
   ForgeStore,
   lintForgeLorebookEntries,
+  simulateLorebookTrigger,
 } from '../src/core/forge-engine.js';
 import { TavernStorage } from '../src/core/storage.js';
 import { handlePreInvocation } from '../src/agy/hook-pre-invocation.js';
@@ -196,5 +199,57 @@ describe('World-Forge (/forge) Isolation, 6-Tier Compiler, Linter & Hongloumeng 
       importedAt: new Date().toISOString(),
     });
     expect(fs.existsSync(backupPath)).toBe(true);
+  });
+
+  it('simulates keyword/constant/recursion triggers and applies incremental lorebook & card patches', () => {
+    const entries = compileForgeLorebookEntries([
+      { layer: 'world_canon', comment: '基础世界观', keys: [], constant: true, content: '冬木市圣杯战争总纲。' },
+      { layer: 'character', comment: '远坂凛-人设', keys: ['远坂凛', '凛'], content: '优等生魔术师，常与红A搭档。' },
+      { layer: 'character', comment: '红A-人设', keys: ['红A', 'Archer'], content: '弓兵从者。' },
+    ]);
+
+    const noRec = simulateLorebookTrigger(entries, '远坂凛走出了教室。', { allowRecursion: false });
+    expect(noRec.constantEntries).toHaveLength(1);
+    expect(noRec.triggeredEntries.map((t) => t.comment)).toEqual(['【角色】远坂凛-人设']);
+    expect(noRec.recursionHits).toBe(0);
+
+    const withRec = simulateLorebookTrigger(entries, '远坂凛走出了教室。', { allowRecursion: true });
+    expect(withRec.triggeredEntries.map((t) => t.comment)).toEqual(['【角色】远坂凛-人设', '【角色】红A-人设']);
+    expect(withRec.recursionHits).toBe(1);
+
+    const patched = applyLorebookPatchOps(entries, [
+      { op: 'add', comment: '远坂凛-NSFW档案', keys: ['远坂凛'], content: '绿灯按需触发私密设定' },
+      { op: 'toggle', comment: '【角色】红A-人设', enabled: false },
+    ]);
+    expect(patched.appliedCount).toBe(2);
+    expect(patched.entries.some((e) => e.comment === '远坂凛-NSFW档案')).toBe(true);
+    expect(patched.entries.find((e) => e.comment === '【角色】红A-人设')?.enabled).toBe(false);
+
+    const card = applyCardFieldPatch(
+      {
+        id: 'rin',
+        name: '远坂凛',
+        description: '旧设定',
+        personality: '傲娇',
+        scenario: '冬木市',
+        firstMessage: '开场白一',
+        alternateGreetings: ['开场白二'],
+        mesExample: '',
+        systemPrompt: '',
+        postHistoryInstructions: '',
+        tags: [],
+        importedAt: new Date().toISOString(),
+      },
+      {
+        description: '新设定',
+        greetingOps: [
+          { op: 'update', index: 1, content: '微调后的开场白二' },
+          { op: 'add', content: '新增开场白三' },
+        ],
+      },
+    );
+    expect(card.description).toBe('新设定');
+    expect(card.firstMessage).toBe('开场白一');
+    expect(card.alternateGreetings).toEqual(['微调后的开场白二', '新增开场白三']);
   });
 });

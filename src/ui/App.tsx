@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { App } from '@modelcontextprotocol/ext-apps';
 import { z as zod4 } from 'zod4';
 import * as lodash from 'lodash-es';
-import type { MemoryPluginConfig, RegexScript } from '../core/types';
+import type { ForgeConsoleMessage, ForgeStagedPatch, MemoryPluginConfig, RegexScript } from '../core/types';
 import { resolveMemoryPluginConfig, splitTurnsByRecentFloors } from '../core/memory-engine';
 import { MvuTreeView } from './MvuTreeView';
 import { TavernFrontendHost, type CardFrontendPayload } from './TavernFrontendHost';
@@ -17,6 +17,8 @@ import {
 } from './sandbox-shim';
 import { buildChatRows, type ChatRowTarget } from './chat-rows';
 import { callAppTool } from './app-rpc';
+import { ForgeConsoleTab } from './ForgeConsoleTab';
+import { InlineCardEditor, type ActiveCardDetail } from './InlineCardEditor';
 import { unpackCharacterCardPng } from './png-unpack';
 
 if (typeof window !== 'undefined') {
@@ -280,6 +282,9 @@ interface BootstrapData {
   directorChat?: DirectorChatItem[];
   directorToneTags?: string[];
   customEventPool?: CustomEventItem[];
+  forgeChat?: ForgeConsoleMessage[];
+  pendingForgePatch?: ForgeStagedPatch | null;
+  activeCardDetail?: ActiveCardDetail | null;
   storyTurns: StoryTurnItem[];
   chatSlots?: ChatSlotSummary[];
   activeChatSlot?: string;
@@ -287,7 +292,7 @@ interface BootstrapData {
   dataDir: string;
 }
 
-type TabKey = 'chat' | 'cards' | 'presets' | 'lorebooks' | 'memory' | 'state';
+type TabKey = 'chat' | 'cards' | 'presets' | 'lorebooks' | 'forge' | 'memory' | 'state';
 
 export function AppView() {
   const appRef = useRef<App | null>(null);
@@ -633,7 +638,16 @@ export function AppView() {
     lastTurnId: string | null;
     autoRunUpdatedAt: string | null;
     directorChatCount: number;
-  }>({ turnCount: 0, lastTurnId: null, autoRunUpdatedAt: null, directorChatCount: 0 });
+    forgeChatCount: number;
+    pendingForgePatchId: string | null;
+  }>({
+    turnCount: 0,
+    lastTurnId: null,
+    autoRunUpdatedAt: null,
+    directorChatCount: 0,
+    forgeChatCount: 0,
+    pendingForgePatchId: null,
+  });
 
   useEffect(() => {
     const turns = data?.storyTurns ?? [];
@@ -642,11 +656,13 @@ export function AppView() {
       lastTurnId: turns[turns.length - 1]?.turnId ?? null,
       autoRunUpdatedAt: data?.autoRun ? `${data.autoRun.runId}:${data.autoRun.status}:${data.autoRun.completedTurns}` : null,
       directorChatCount: data?.directorChat?.length ?? 0,
+      forgeChatCount: data?.forgeChat?.length ?? 0,
+      pendingForgePatchId: data?.pendingForgePatch?.id ?? null,
     };
-  }, [data?.storyTurns, data?.autoRun, data?.directorChat]);
+  }, [data?.storyTurns, data?.autoRun, data?.directorChat, data?.forgeChat, data?.pendingForgePatch]);
 
   useEffect(() => {
-    if (tab !== 'chat' || editingTurnId || editingOpening) return;
+    if ((tab !== 'chat' && tab !== 'forge') || editingTurnId || editingOpening) return;
     let cancelled = false;
     let busy = false;
     const timer = window.setInterval(async () => {
@@ -669,6 +685,8 @@ export function AppView() {
               autoRunStatus?: string | null;
               autoRunCompleted?: number;
               directorChatCount?: number;
+              forgeChatCount?: number;
+              pendingForgePatchId?: string | null;
             }
           | undefined;
         if (!probe || cancelled) return;
@@ -683,7 +701,10 @@ export function AppView() {
         const hasDirectorChatChange =
           typeof probe.directorChatCount === 'number' &&
           probe.directorChatCount !== known.directorChatCount;
-        if (hasNewFloor || hasAutoChange || hasDirectorChatChange) {
+        const hasForgeChange =
+          (typeof probe.forgeChatCount === 'number' && probe.forgeChatCount !== known.forgeChatCount) ||
+          (probe.pendingForgePatchId ?? null) !== known.pendingForgePatchId;
+        if (hasNewFloor || hasAutoChange || hasDirectorChatChange || hasForgeChange) {
           const bootRes = await callAppTool(
             app,
             'story_app_bootstrap',
@@ -1512,6 +1533,9 @@ export function AppView() {
         </button>
         <button className={`tab-btn ${tab === 'lorebooks' ? 'active' : ''}`} onClick={() => setTab('lorebooks')}>
           世界书 ({data.lorebooks.length + (activeCard?.hasEmbeddedLorebook ? 1 : 0)})
+        </button>
+        <button className={`tab-btn ${tab === 'forge' ? 'active' : ''}`} onClick={() => setTab('forge')}>
+          🧪 工坊{data.pendingForgePatch ? ' ●' : ''}
         </button>
         <button className={`tab-btn ${tab === 'memory' ? 'active' : ''}`} onClick={() => setTab('memory')}>
           记忆{data.config.memoryPlugin?.enabled ? ' ●' : ''}
@@ -2664,6 +2688,19 @@ export function AppView() {
 
       {tab !== 'chat' && (
         <div className="main-scroll">
+          {tab === 'forge' && (
+            <ForgeConsoleTab
+              app={appRef.current}
+              windowConvId={windowConvIdRef.current}
+              cards={data.cards}
+              lorebooks={data.lorebooks}
+              activeCardId={data.config.activeCardId}
+              forgeChat={data.forgeChat ?? []}
+              pendingForgePatch={data.pendingForgePatch ?? null}
+              onRefreshBootstrap={refreshBootstrap}
+              onStatusMsg={setStatusMsg}
+            />
+          )}
           {tab === 'cards' && (
             <div className="card-box">
               <div className="row">
@@ -2795,6 +2832,14 @@ export function AppView() {
                   </div>
                 );
               })}
+
+              <InlineCardEditor
+                app={appRef.current}
+                windowConvId={windowConvIdRef.current}
+                cardDetail={data.activeCardDetail ?? null}
+                onSaved={refreshBootstrap}
+                onStatusMsg={setStatusMsg}
+              />
 
               {activeCard && activeCard.regexScripts && activeCard.regexScripts.length > 0 && (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>

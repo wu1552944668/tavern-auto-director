@@ -168,6 +168,40 @@ export function handlePreInvocation(
 
   const session = storage.getSession(convId);
 
+  // Direct routing for Isolated World-Forge Console triggered quietly from side-pane「🧪 工坊」Tab
+  // Allowed in BOTH `/rp` and `/forge` windows (and even before a card is bound) with zero prose leak!
+  const forgeTriggerMatch = /^\[Gatekeeper\]\s*派发已就绪的工坊任务(?:\s*\[turn:([a-zA-Z0-9_-]+)\])?/i.exec(
+    lastUserInput.trim(),
+  );
+  if (forgeTriggerMatch) {
+    const sharedForForge = convId === 'default' ? session : storage.getSession('default');
+    const ticketId =
+      forgeTriggerMatch[1] ||
+      session.pendingForgeTicket ||
+      sharedForForge.pendingForgeTicket;
+    if (session.pendingForgeTicket === ticketId) {
+      session.pendingForgeTicket = undefined;
+      storage.saveSession(session);
+    }
+    if (sharedForForge.pendingForgeTicket === ticketId) {
+      sharedForForge.pendingForgeTicket = undefined;
+      storage.saveSession(sharedForForge);
+    }
+    if (!ticketId) {
+      return {};
+    }
+    const modelTier = config.autoDirectorModel ?? 'inherit';
+    return {
+      injectSteps: [
+        {
+          systemMessage: {
+            systemMessage: `[Gatekeeper · World-Forge Router] Delegate this isolated side-pane World-Forge task via invoke_subagent(TypeName="world-forge", Model="${modelTier}", Role="World Forge Architect", Prompt="开始 [turn:${ticketId}]，请按侧边栏工坊任务要求完成分析或增量补丁，并通过 forge_commit_reply 送达侧边栏。"), wait for completion, call manage_subagents(Action="kill"), and reply with ONLY: 🧪 工坊回复已送达侧边栏.`,
+          },
+        },
+      ],
+    };
+  }
+
   // Strict isolation: windows bound to `/forge` NEVER trigger RP injection or story-writer dispatch
   if (session.forgeModeActive) {
     return {};

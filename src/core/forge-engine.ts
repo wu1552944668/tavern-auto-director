@@ -1,7 +1,13 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { CharacterCard, Lorebook, LorebookEntry } from './types.js';
+import type {
+  CharacterCard,
+  ForgeCardFieldPatch,
+  ForgeLorebookPatchOp,
+  Lorebook,
+  LorebookEntry,
+} from './types.js';
 import { renameWithRetry } from './storage.js';
 
 export type ForgeMediaType = 'novel' | 'manga' | 'mixed';
@@ -476,5 +482,367 @@ export class ForgeStore {
     );
     writeJsonAtomic(backupPath, payload);
     return backupPath;
+  }
+}
+
+export interface LorebookSimulationHit {
+  uid: string;
+  comment: string;
+  chars: number;
+  constant: boolean;
+  matchedKey?: string;
+  viaRecursion?: boolean;
+}
+
+export interface LorebookSimulationResult {
+  totalEntries: number;
+  enabledEntries: number;
+  constantEntries: LorebookSimulationHit[];
+  triggeredEntries: LorebookSimulationHit[];
+  constantChars: number;
+  triggeredChars: number;
+  totalInjectedChars: number;
+  recursionHits: number;
+  warnings: string[];
+}
+
+/**
+ * Simulates real SillyTavern keyword + constant + optional recursion triggering on a sample dialogue/opening
+ * so authors can measure exact per-turn injection budget before shipping a worldbook.
+ */
+export function simulateLorebookTrigger(
+  entries: LorebookEntry[],
+  sampleText: string,
+  options?: { allowRecursion?: boolean; maxRecursionDepth?: number },
+): LorebookSimulationResult {
+  const enabled = entries.filter((e) => e.enabled !== false);
+  const constantEntries: LorebookSimulationHit[] = [];
+  const triggeredEntries: LorebookSimulationHit[] = [];
+  const activatedUids = new Set<string>();
+
+  for (const e of enabled) {
+    if (e.constant) {
+      activatedUids.add(String(e.uid));
+      constantEntries.push({
+        uid: String(e.uid),
+        comment: e.comment || '(无备注)',
+        chars: (e.content || '').length,
+        constant: true,
+      });
+    }
+  }
+
+  const findMatch = (entry: LorebookEntry, haystackLower: string): string | null => {
+    const keys = (entry.keys ?? []).map((k) => k.trim()).filter(Boolean);
+    if (keys.length === 0) return null;
+    const primaryHit = keys.find((k) => haystackLower.includes(k.toLowerCase()));
+    if (!primaryHit) return null;
+    const secKeys = (entry.secondaryKeys ?? []).map((k) => k.trim()).filter(Boolean);
+    if (entry.selective && secKeys.length > 0) {
+      const secHit = secKeys.find((k) => haystackLower.includes(k.toLowerCase()));
+      if (!secHit) return null;
+      return `${primaryHit} + ${secHit}`;
+    }
+    return primaryHit;
+  };
+
+  let scanBuffer = sampleText || '';
+  const allowRecursion = options?.allowRecursion === true;
+  const maxSteps = allowRecursion ? Math.min(options?.maxRecursionDepth ?? 2, 4) : 1;
+  let recursionHits = 0;
+
+  for (let step = 0; step < maxSteps; step++) {
+    const lower = scanBuffer.toLowerCase();
+    const newlyAdded: string[] = [];
+    for (const e of enabled) {
+      const uid = String(e.uid);
+      if (activatedUids.has(uid)) continue;
+      const hit = findMatch(e, lower);
+      if (hit) {
+        activatedUids.add(uid);
+        const viaRecursion = step > 0;
+        if (viaRecursion) recursionHits++;
+        triggeredEntries.push({
+          uid,
+          comment: e.comment || '(无备注)',
+          chars: (e.content || '').length,
+          constant: false,
+          matchedKey: hit,
+          viaRecursion,
+        });
+        newlyAdded.push(e.content || '');
+      }
+    }
+    if (!allowRecursion || newlyAdded.length === 0) break;
+    scanBuffer = newlyAdded.join('\n');
+  }
+
+  const constantChars = constantEntries.reduce((s, x) => s + x.chars, 0);
+  const triggeredChars = triggeredEntries.reduce((s, x) => s + x.chars, 0);
+  const totalInjectedChars = constantChars + triggeredChars;
+  const warnings: string[] = [];
+  if (constantChars > 10000) {
+    warnings.push(`常驻蓝灯总字数偏高（${constantChars} 字 > 建议上限 10,000 字），建议将部分角色/设定改为绿灯按需触发。`);
+  }
+  if (totalInjectedChars > 30000) {
+    warnings.push(`本句实测总注入达 ${totalInjectedChars} 字（> 30,000 字），请排查是否存在过宽泛的高频触发词。`);
+  }
+  if (recursionHits > 3) {
+    warnings.push(`检测到 ${recursionHits} 条递归连锁触发，建议默认开启 preventRecursion 防止上下文膨胀。`);
+  }
+
+  return {
+    totalEntries: entries.length,
+    enabledEntries: enabled.length,
+    constantEntries,
+    triggeredEntries,
+    constantChars,
+    triggeredChars,
+    totalInjectedChars,
+    recursionHits,
+    warnings,
+  };
+}
+
+/**
+ * Applies incremental add/update/delete/toggle operations to a lorebook's entries array.
+ */
+export function applyLorebookPatchOps(
+  entries: LorebookEntry[],
+  ops: ForgeLorebookPatchOp[],
+): { entries: LorebookEntry[]; appliedCount: number } {
+  const next = entries.map((e) => ({ ...e, keys: [...(e.keys ?? [])] }));
+  let appliedCount = 0;
+
+  const findIdx = (op: ForgeLorebookPatchOp): number => {
+    if (op.uid !== undefined && op.uid !== '') {
+      const byUid = next.findIndex((e) => String(e.uid) === String(op.uid));
+      if (byUid >= 0) return byUid;
+    }
+    if (op.comment) {
+      return next.findIndex((e) => (e.comment || '').trim() === op.comment!.trim());
+    }
+    return -1;
+  };
+
+  for (const op of ops) {
+    if (op.op === 'add') {
+      const maxUid = next.reduce((m, e) => {
+        const n = Number(e.uid);
+        return Number.isFinite(n) && n > m ? n : m;
+      }, 0);
+      next.push({
+        uid: op.uid || String(maxUid + 1),
+        comment: op.comment || '新词条',
+        content: op.content || '',
+        keys: op.keys ?? [],
+        secondaryKeys: op.secondaryKeys ?? [],
+        selective: Boolean(op.secondaryKeys && op.secondaryKeys.length > 0),
+        selectiveLogic: 0,
+        constant: Boolean(op.constant),
+        enabled: op.enabled !== false,
+        position: op.position || 'after_char',
+        ...(op.position === 'in_chat' ? { depth: op.depth ?? 4 } : {}),
+        order: op.order ?? 100,
+      });
+      appliedCount++;
+    } else if (op.op === 'update') {
+      const idx = findIdx(op);
+      if (idx >= 0) {
+        const cur = next[idx];
+        next[idx] = {
+          ...cur,
+          ...(op.comment !== undefined ? { comment: op.comment } : {}),
+          ...(op.content !== undefined ? { content: op.content } : {}),
+          ...(op.keys !== undefined ? { keys: op.keys } : {}),
+          ...(op.secondaryKeys !== undefined ? { secondaryKeys: op.secondaryKeys } : {}),
+          ...(op.constant !== undefined ? { constant: op.constant } : {}),
+          ...(op.enabled !== undefined ? { enabled: op.enabled } : {}),
+          ...(op.position !== undefined ? { position: op.position } : {}),
+          ...(op.depth !== undefined ? { depth: op.depth } : {}),
+          ...(op.order !== undefined ? { order: op.order } : {}),
+        };
+        appliedCount++;
+      }
+    } else if (op.op === 'toggle') {
+      const idx = findIdx(op);
+      if (idx >= 0) {
+        next[idx] = {
+          ...next[idx],
+          enabled: op.enabled !== undefined ? op.enabled : next[idx].enabled === false,
+        };
+        appliedCount++;
+      }
+    } else if (op.op === 'delete') {
+      const idx = findIdx(op);
+      if (idx >= 0) {
+        next.splice(idx, 1);
+        appliedCount++;
+      }
+    }
+  }
+
+  return { entries: next, appliedCount };
+}
+
+/**
+ * Applies targeted field edits and incremental alternate-greeting patches to a CharacterCard.
+ */
+export function applyCardFieldPatch(
+  card: CharacterCard,
+  patch: ForgeCardFieldPatch,
+): CharacterCard {
+  const next: CharacterCard = {
+    ...card,
+    alternateGreetings: [...(card.alternateGreetings ?? [])],
+  };
+  if (patch.name !== undefined) next.name = patch.name;
+  if (patch.description !== undefined) next.description = patch.description;
+  if (patch.personality !== undefined) next.personality = patch.personality;
+  if (patch.scenario !== undefined) next.scenario = patch.scenario;
+  if (patch.firstMessage !== undefined) next.firstMessage = patch.firstMessage;
+  if (patch.systemPrompt !== undefined) next.systemPrompt = patch.systemPrompt;
+  if (patch.postHistoryInstructions !== undefined) {
+    next.postHistoryInstructions = patch.postHistoryInstructions;
+  }
+  if (patch.greetingOps && patch.greetingOps.length > 0) {
+    const alts = [...(next.alternateGreetings ?? [])];
+    for (const gop of patch.greetingOps) {
+      if (gop.op === 'add' && typeof gop.content === 'string') {
+        alts.push(gop.content);
+      } else if (gop.op === 'update' && typeof gop.index === 'number' && typeof gop.content === 'string') {
+        if (gop.index === 0) {
+          next.firstMessage = gop.content;
+        } else {
+          const altIdx = gop.index - 1;
+          if (altIdx >= 0 && altIdx < alts.length) alts[altIdx] = gop.content;
+        }
+      } else if (gop.op === 'delete' && typeof gop.index === 'number') {
+        const altIdx = gop.index - 1;
+        if (altIdx >= 0 && altIdx < alts.length) alts.splice(altIdx, 1);
+      }
+    }
+    next.alternateGreetings = alts;
+  }
+  return next;
+}
+
+export interface ForgeReferenceFile {
+  path: string;
+  name: string;
+  size: number;
+  source: string;
+  kind: 'lorebook' | 'preset' | 'card' | 'json';
+}
+
+/**
+ * Scans local reference directories (pluginData/forge/references & workspace antigravity-card/)
+ * for SillyTavern reference lorebooks, presets, and card templates (metadata only).
+ */
+export function listForgeReferenceFiles(roots: Array<{ dir: string; source: string }>): ForgeReferenceFile[] {
+  const found: ForgeReferenceFile[] = [];
+  const seen = new Set<string>();
+
+  const walk = (dir: string, source: string, depth: number) => {
+    if (depth > 2 || !fs.existsSync(dir)) return;
+    let items: fs.Dirent[] = [];
+    try {
+      items = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const item of items) {
+      const full = path.join(dir, item.name);
+      if (item.isDirectory()) {
+        walk(full, source, depth + 1);
+      } else if (item.isFile() && /\.json$/i.test(item.name)) {
+        const norm = path.resolve(full);
+        if (seen.has(norm)) continue;
+        seen.add(norm);
+        try {
+          const stat = fs.statSync(norm);
+          const lower = item.name.toLowerCase();
+          const kind: ForgeReferenceFile['kind'] =
+            lower.includes('预设') || lower.includes('preset')
+              ? 'preset'
+              : lower.includes('世界书') || lower.includes('worldbook')
+                ? 'lorebook'
+                : lower.includes('助手') || lower.includes('card')
+                  ? 'card'
+                  : 'json';
+          found.push({ path: norm, name: item.name, size: stat.size, source, kind });
+        } catch {
+          // ignore unreadable
+        }
+      }
+    }
+  };
+
+  for (const r of roots) {
+    walk(r.dir, r.source, 0);
+  }
+  return found.sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'));
+}
+
+/**
+ * Builds a structured text digest of a local reference JSON file for the isolated world-forge subagent.
+ * Keeps total length bounded so mounted reference files never overflow context.
+ */
+export function buildForgeReferenceDigest(filePath: string, maxChars = 14000): string {
+  try {
+    if (!fs.existsSync(filePath)) return '';
+    const raw = JSON.parse(fs.readFileSync(filePath, 'utf-8')) as Record<string, unknown>;
+    const name = path.basename(filePath);
+    const lines: string[] = [`### 参考资料：${name}`];
+    // Lorebook format
+    if (raw.entries && typeof raw.entries === 'object') {
+      const list = Array.isArray(raw.entries)
+        ? (raw.entries as Array<Record<string, unknown>>)
+        : (Object.values(raw.entries as Record<string, Record<string, unknown>>) ?? []);
+      lines.push(`（世界书，共 ${list.length} 条；以下为结构与代表条目节选）`);
+      for (const e of list.slice(0, 24)) {
+        const comment = String(e.comment ?? e.name ?? '(无备注)');
+        const keys = Array.isArray(e.key) ? e.key : Array.isArray(e.keys) ? e.keys : [];
+        const content = String(e.content ?? '');
+        const tag = e.constant ? '常驻' : `绿灯 keys=${JSON.stringify(keys.slice(0, 4))}`;
+        lines.push(`- [${comment}] (${tag}, ${content.length}字): ${content.slice(0, 360)}`);
+        if (lines.join('\n').length >= maxChars) break;
+      }
+      return lines.join('\n').slice(0, maxChars);
+    }
+    // Preset format
+    if (Array.isArray(raw.prompts)) {
+      const prompts = (raw.prompts as Array<Record<string, unknown>>).filter(
+        (p) => typeof p.content === 'string' && p.content.trim().length > 30,
+      );
+      lines.push(`（写卡预设，共 ${prompts.length} 条模块；以下为核心模块节选）`);
+      for (const p of prompts.slice(0, 20)) {
+        lines.push(`- [${String(p.name ?? p.identifier)}]: ${String(p.content).slice(0, 480)}`);
+        if (lines.join('\n').length >= maxChars) break;
+      }
+      return lines.join('\n').slice(0, maxChars);
+    }
+    // Character Card V2/V3 format
+    const cardData = (raw.data && typeof raw.data === 'object' ? raw.data : raw) as Record<string, unknown>;
+    if (typeof cardData.name === 'string') {
+      lines.push(`（角色卡/助手卡：${cardData.name}）`);
+      if (typeof cardData.description === 'string') {
+        lines.push(`Description: ${cardData.description.slice(0, 1200)}`);
+      }
+      const book = cardData.character_book as { entries?: Array<Record<string, unknown>> } | undefined;
+      if (book && Array.isArray(book.entries)) {
+        lines.push(`内嵌世界书共 ${book.entries.length} 条：`);
+        for (const e of book.entries.slice(0, 14)) {
+          const content = String(e.content ?? '');
+          if (content.length > 25000) continue; // skip huge HTML metadata templates
+          lines.push(`- [${String(e.comment ?? e.name ?? '')}]: ${content.slice(0, 480)}`);
+          if (lines.join('\n').length >= maxChars) break;
+        }
+      }
+      return lines.join('\n').slice(0, maxChars);
+    }
+    return JSON.stringify(raw).slice(0, maxChars);
+  } catch {
+    return '';
   }
 }
