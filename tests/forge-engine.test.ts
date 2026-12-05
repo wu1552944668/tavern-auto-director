@@ -204,12 +204,16 @@ describe('World-Forge (/forge) Isolation, 6-Tier Compiler, Linter & Hongloumeng 
   it('simulates keyword/constant/recursion triggers and applies incremental lorebook & card patches', () => {
     const entries = compileForgeLorebookEntries([
       { layer: 'world_canon', comment: '基础世界观', keys: [], constant: true, content: '冬木市圣杯战争总纲。' },
+      { layer: 'world_canon', comment: 'EJS预处理脚本', keys: [], constant: true, content: '@@preprocessing\n<% const big = "' + 'x'.repeat(12000) + '"; %>' },
       { layer: 'character', comment: '远坂凛-人设', keys: ['远坂凛', '凛'], content: '优等生魔术师，常与红A搭档。' },
       { layer: 'character', comment: '红A-人设', keys: ['红A', 'Archer'], content: '弓兵从者。' },
     ]);
 
     const noRec = simulateLorebookTrigger(entries, '远坂凛走出了教室。', { allowRecursion: false });
-    expect(noRec.constantEntries).toHaveLength(1);
+    expect(noRec.constantEntries).toHaveLength(2);
+    expect(noRec.dynamicScriptEntries).toHaveLength(1);
+    expect(noRec.staticConstantChars).toBe('冬木市圣杯战争总纲。'.length);
+    expect(noRec.warnings).toHaveLength(0);
     expect(noRec.triggeredEntries.map((t) => t.comment)).toEqual(['【角色】远坂凛-人设']);
     expect(noRec.recursionHits).toBe(0);
 

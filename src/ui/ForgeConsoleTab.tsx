@@ -29,8 +29,11 @@ interface SimResult {
   totalEntries: number;
   enabledEntries: number;
   constantEntries: SimHit[];
+  dynamicScriptEntries?: SimHit[];
   triggeredEntries: SimHit[];
   constantChars: number;
+  staticConstantChars?: number;
+  dynamicScriptSourceChars?: number;
   triggeredChars: number;
   totalInjectedChars: number;
   recursionHits: number;
@@ -501,9 +504,15 @@ export function ForgeConsoleTab({
               <strong>{simResult.targetName}</strong> · 共 {simResult.totalEntries} 条（启用 {simResult.enabledEntries}）
             </div>
             <div>
-              常驻蓝灯：<strong>{simResult.constantEntries.length}</strong> 条（{simResult.constantChars} 字）｜
-              本句命中绿灯：<strong>{simResult.triggeredEntries.length}</strong> 条（{simResult.triggeredChars} 字）｜
-              <strong>合计注入：{simResult.totalInjectedChars} 字</strong>
+              纯文本常驻：<strong>{simResult.constantEntries.length - (simResult.dynamicScriptEntries?.length ?? 0)}</strong> 条（{simResult.staticConstantChars ?? simResult.constantChars} 字）
+              {(simResult.dynamicScriptEntries?.length ?? 0) > 0 && (
+                <span className="muted">
+                  {' '}
+                  + EJS脚本 {simResult.dynamicScriptEntries!.length} 条（源码 {simResult.dynamicScriptSourceChars ?? 0} 字，不计入静态预算）
+                </span>
+              )}
+              ｜本句命中绿灯：<strong>{simResult.triggeredEntries.length}</strong> 条（{simResult.triggeredChars} 字）｜
+              <strong>纯文本合计注入：{simResult.totalInjectedChars} 字</strong>
               {simResult.recursionHits > 0 ? `（含递归 ${simResult.recursionHits} 条）` : ''}
             </div>
             {simResult.triggeredEntries.length > 0 && (

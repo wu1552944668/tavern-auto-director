@@ -490,6 +490,7 @@ export interface LorebookSimulationHit {
   comment: string;
   chars: number;
   constant: boolean;
+  isDynamicScript?: boolean;
   matchedKey?: string;
   viaRecursion?: boolean;
 }
@@ -498,17 +499,25 @@ export interface LorebookSimulationResult {
   totalEntries: number;
   enabledEntries: number;
   constantEntries: LorebookSimulationHit[];
+  dynamicScriptEntries: LorebookSimulationHit[];
   triggeredEntries: LorebookSimulationHit[];
   constantChars: number;
+  staticConstantChars: number;
+  dynamicScriptSourceChars: number;
   triggeredChars: number;
   totalInjectedChars: number;
   recursionHits: number;
   warnings: string[];
 }
 
+function isDynamicEjsEntry(content: string): boolean {
+  return content.includes('@@preprocessing') || /<%[\s\S]*?%>/.test(content);
+}
+
 /**
  * Simulates real SillyTavern keyword + constant + optional recursion triggering on a sample dialogue/opening
  * so authors can measure exact per-turn injection budget before shipping a worldbook.
+ * Separates EJS/preprocessing dynamic scripts from plain-text constant entries so raw script source never causes false budget alarms.
  */
 export function simulateLorebookTrigger(
   entries: LorebookEntry[],
@@ -517,18 +526,24 @@ export function simulateLorebookTrigger(
 ): LorebookSimulationResult {
   const enabled = entries.filter((e) => e.enabled !== false);
   const constantEntries: LorebookSimulationHit[] = [];
+  const dynamicScriptEntries: LorebookSimulationHit[] = [];
   const triggeredEntries: LorebookSimulationHit[] = [];
   const activatedUids = new Set<string>();
 
   for (const e of enabled) {
     if (e.constant) {
       activatedUids.add(String(e.uid));
-      constantEntries.push({
+      const content = e.content || '';
+      const isDyn = isDynamicEjsEntry(content);
+      const hit: LorebookSimulationHit = {
         uid: String(e.uid),
         comment: e.comment || '(无备注)',
-        chars: (e.content || '').length,
+        chars: content.length,
         constant: true,
-      });
+        ...(isDyn ? { isDynamicScript: true } : {}),
+      };
+      constantEntries.push(hit);
+      if (isDyn) dynamicScriptEntries.push(hit);
     }
   }
 
@@ -578,14 +593,18 @@ export function simulateLorebookTrigger(
   }
 
   const constantChars = constantEntries.reduce((s, x) => s + x.chars, 0);
+  const dynamicScriptSourceChars = dynamicScriptEntries.reduce((s, x) => s + x.chars, 0);
+  const staticConstantChars = constantChars - dynamicScriptSourceChars;
   const triggeredChars = triggeredEntries.reduce((s, x) => s + x.chars, 0);
-  const totalInjectedChars = constantChars + triggeredChars;
+  const totalInjectedChars = staticConstantChars + triggeredChars;
   const warnings: string[] = [];
-  if (constantChars > 10000) {
-    warnings.push(`常驻蓝灯总字数偏高（${constantChars} 字 > 建议上限 10,000 字），建议将部分角色/设定改为绿灯按需触发。`);
+  if (staticConstantChars > 10000) {
+    warnings.push(
+      `纯文本常驻蓝灯字数偏高（${staticConstantChars} 字 > 建议上限 10,000 字），建议将部分角色/设定改为绿灯按需触发。`,
+    );
   }
   if (totalInjectedChars > 30000) {
-    warnings.push(`本句实测总注入达 ${totalInjectedChars} 字（> 30,000 字），请排查是否存在过宽泛的高频触发词。`);
+    warnings.push(`本句实测纯文本总注入达 ${totalInjectedChars} 字（> 30,000 字），请排查是否存在过宽泛的高频触发词。`);
   }
   if (recursionHits > 3) {
     warnings.push(`检测到 ${recursionHits} 条递归连锁触发，建议默认开启 preventRecursion 防止上下文膨胀。`);
@@ -595,8 +614,11 @@ export function simulateLorebookTrigger(
     totalEntries: entries.length,
     enabledEntries: enabled.length,
     constantEntries,
+    dynamicScriptEntries,
     triggeredEntries,
     constantChars,
+    staticConstantChars,
+    dynamicScriptSourceChars,
     triggeredChars,
     totalInjectedChars,
     recursionHits,
@@ -785,28 +807,47 @@ export function listForgeReferenceFiles(roots: Array<{ dir: string; source: stri
 }
 
 /**
- * Builds a structured text digest of a local reference JSON file for the isolated world-forge subagent.
- * Keeps total length bounded so mounted reference files never overflow context.
+ * Builds a complete directory index + representative preview of a local reference JSON file
+ * for the isolated world-forge subagent. Always lists ALL entry titles/uids/keys/lengths so no
+ * trailing entries are ever hidden; the subagent can call `forge_read_entries` to deep-read any uid.
  */
 export function buildForgeReferenceDigest(filePath: string, maxChars = 14000): string {
   try {
     if (!fs.existsSync(filePath)) return '';
     const raw = JSON.parse(fs.readFileSync(filePath, 'utf-8')) as Record<string, unknown>;
     const name = path.basename(filePath);
-    const lines: string[] = [`### 参考资料：${name}`];
+    const lines: string[] = [
+      `### 参考资料：${name}`,
+      `（完整路径 referencePath="${filePath}"；如需精读任意条目原文请调用 \`forge_read_entries(source="reference", referencePath="${filePath}", uids=[...])\`）`,
+    ];
     // Lorebook format
     if (raw.entries && typeof raw.entries === 'object') {
       const list = Array.isArray(raw.entries)
         ? (raw.entries as Array<Record<string, unknown>>)
         : (Object.values(raw.entries as Record<string, Record<string, unknown>>) ?? []);
-      lines.push(`（世界书，共 ${list.length} 条；以下为结构与代表条目节选）`);
-      for (const e of list.slice(0, 24)) {
+      lines.push(`#### 完整目录索引（共 ${list.length} 条，全部列出）`);
+      for (let i = 0; i < list.length; i++) {
+        const e = list[i];
+        const uid = String(e.uid ?? i);
         const comment = String(e.comment ?? e.name ?? '(无备注)');
         const keys = Array.isArray(e.key) ? e.key : Array.isArray(e.keys) ? e.keys : [];
         const content = String(e.content ?? '');
         const tag = e.constant ? '常驻' : `绿灯 keys=${JSON.stringify(keys.slice(0, 4))}`;
-        lines.push(`- [${comment}] (${tag}, ${content.length}字): ${content.slice(0, 360)}`);
-        if (lines.join('\n').length >= maxChars) break;
+        const dynTag = isDynamicEjsEntry(content) ? ' [EJS脚本]' : '';
+        lines.push(`- [uid=${uid}] ${comment} | ${tag}${dynTag} | ${content.length}字`);
+      }
+      // Append brief previews if space remains
+      const previewBudget = Math.max(0, maxChars - lines.join('\n').length - 200);
+      if (previewBudget > 500) {
+        lines.push(`#### 代表条目节选（完整原文请按 uid 调用 forge_read_entries）`);
+        let used = 0;
+        for (let i = 0; i < Math.min(list.length, 8); i++) {
+          const e = list[i];
+          const snippet = `- [uid=${String(e.uid ?? i)}] ${String(e.comment ?? e.name ?? '')}: ${String(e.content ?? '').slice(0, 260)}`;
+          if (used + snippet.length > previewBudget) break;
+          lines.push(snippet);
+          used += snippet.length;
+        }
       }
       return lines.join('\n').slice(0, maxChars);
     }
@@ -815,10 +856,11 @@ export function buildForgeReferenceDigest(filePath: string, maxChars = 14000): s
       const prompts = (raw.prompts as Array<Record<string, unknown>>).filter(
         (p) => typeof p.content === 'string' && p.content.trim().length > 30,
       );
-      lines.push(`（写卡预设，共 ${prompts.length} 条模块；以下为核心模块节选）`);
-      for (const p of prompts.slice(0, 20)) {
-        lines.push(`- [${String(p.name ?? p.identifier)}]: ${String(p.content).slice(0, 480)}`);
-        if (lines.join('\n').length >= maxChars) break;
+      lines.push(`（写卡预设，共 ${prompts.length} 条模块，全部目录如下）`);
+      for (const p of prompts) {
+        const id = String(p.identifier ?? '');
+        const title = String(p.name ?? id);
+        lines.push(`- [uid=${id}] ${title} (${String(p.content).length}字)`);
       }
       return lines.join('\n').slice(0, maxChars);
     }
@@ -831,12 +873,11 @@ export function buildForgeReferenceDigest(filePath: string, maxChars = 14000): s
       }
       const book = cardData.character_book as { entries?: Array<Record<string, unknown>> } | undefined;
       if (book && Array.isArray(book.entries)) {
-        lines.push(`内嵌世界书共 ${book.entries.length} 条：`);
-        for (const e of book.entries.slice(0, 14)) {
+        lines.push(`内嵌世界书完整目录（共 ${book.entries.length} 条）：`);
+        for (let i = 0; i < book.entries.length; i++) {
+          const e = book.entries[i];
           const content = String(e.content ?? '');
-          if (content.length > 25000) continue; // skip huge HTML metadata templates
-          lines.push(`- [${String(e.comment ?? e.name ?? '')}]: ${content.slice(0, 480)}`);
-          if (lines.join('\n').length >= maxChars) break;
+          lines.push(`- [uid=${String(e.id ?? e.uid ?? i)}] ${String(e.comment ?? e.name ?? '')} (${content.length}字)`);
         }
       }
       return lines.join('\n').slice(0, maxChars);
@@ -845,4 +886,83 @@ export function buildForgeReferenceDigest(filePath: string, maxChars = 14000): s
   } catch {
     return '';
   }
+}
+
+export interface ForgeReadableEntry {
+  uid: string;
+  comment: string;
+  keys: string[];
+  constant: boolean;
+  enabled: boolean;
+  isDynamicScript: boolean;
+  content: string;
+}
+
+/**
+ * Loads normalized entries from a local reference JSON file (lorebook, preset, or card embedded book)
+ * for on-demand deep reading via `forge_read_entries`.
+ */
+export function loadReferenceEntries(filePath: string): ForgeReadableEntry[] {
+  if (!fs.existsSync(filePath)) return [];
+  const raw = JSON.parse(fs.readFileSync(filePath, 'utf-8')) as Record<string, unknown>;
+  if (raw.entries && typeof raw.entries === 'object') {
+    const list = Array.isArray(raw.entries)
+      ? (raw.entries as Array<Record<string, unknown>>)
+      : (Object.values(raw.entries as Record<string, Record<string, unknown>>) ?? []);
+    return list.map((e, i) => {
+      const content = String(e.content ?? '');
+      const keys = Array.isArray(e.key)
+        ? e.key.map(String)
+        : Array.isArray(e.keys)
+          ? e.keys.map(String)
+          : [];
+      return {
+        uid: String(e.uid ?? i),
+        comment: String(e.comment ?? e.name ?? '(无备注)'),
+        keys,
+        constant: Boolean(e.constant),
+        enabled: e.disable !== true && e.enabled !== false,
+        isDynamicScript: isDynamicEjsEntry(content),
+        content,
+      };
+    });
+  }
+  if (Array.isArray(raw.prompts)) {
+    return (raw.prompts as Array<Record<string, unknown>>)
+      .filter((p) => typeof p.content === 'string' && p.content.trim().length > 0)
+      .map((p, i) => {
+        const content = String(p.content ?? '');
+        return {
+          uid: String(p.identifier ?? i),
+          comment: String(p.name ?? p.identifier ?? `prompt_${i}`),
+          keys: [],
+          constant: Boolean(p.enabled),
+          enabled: p.enabled !== false,
+          isDynamicScript: isDynamicEjsEntry(content),
+          content,
+        };
+      });
+  }
+  const cardData = (raw.data && typeof raw.data === 'object' ? raw.data : raw) as Record<string, unknown>;
+  const book = cardData.character_book as { entries?: Array<Record<string, unknown>> } | undefined;
+  if (book && Array.isArray(book.entries)) {
+    return book.entries.map((e, i) => {
+      const content = String(e.content ?? '');
+      const keys = Array.isArray(e.keys)
+        ? e.keys.map(String)
+        : Array.isArray(e.key)
+          ? e.key.map(String)
+          : [];
+      return {
+        uid: String(e.id ?? e.uid ?? i),
+        comment: String(e.comment ?? e.name ?? '(无备注)'),
+        keys,
+        constant: Boolean(e.constant),
+        enabled: e.enabled !== false,
+        isDynamicScript: isDynamicEjsEntry(content),
+        content,
+      };
+    });
+  }
+  return [];
 }

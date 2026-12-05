@@ -118,7 +118,7 @@ export function buildWriterTicketInjection(
         `### ${title}（共 ${entries.length} 条 · 总计 ${totalChars} 字 · 已自动切换为「目录索引 + 按需精读」防截断模式）`,
         `#### 目录索引`,
         indexLines.join('\n'),
-        `#### 与本次需求最相关的条目原文（共 ${detailed.length} 条；如需查阅其他条目可调用 \`story_search_lorebook\`）`,
+        `#### 与本次需求最相关的条目原文（共 ${detailed.length} 条；如需精读任意其他条目，请调用 \`forge_read_entries\` 按 uid 列表或关键词拉取）`,
         detailed
           .map(
             (e) =>
@@ -129,26 +129,15 @@ export function buildWriterTicketInjection(
     };
 
     // STEP 1 (HIGHEST PRIORITY — ALWAYS FIRST, COMPACT, NEVER TRUNCATED):
-    // Framing + Task Header + User Instruction + Recent Forge Chat + Delivery Protocol
+    // Clean Forge System Frame (skip RP preset framing so structured rules/YAML stay crisp & token-efficient)
     const headerParts: string[] = [];
-    const presetId = ticket.presetId !== undefined ? ticket.presetId : config.activePresetId;
-    const preset = presetId ? storage.getPreset(presetId) : null;
-    if (preset && preset.prompts.length > 0) {
-      const framing = preset.prompts
-        .filter((p) => p.enabled && p.content.trim().length > 0 && p.content.length <= 1500)
-        .slice(0, 4)
-        .map((p) => p.content.trim())
-        .join('\n\n');
-      if (framing) {
-        headerParts.push(`<!-- Active Preset Framing -->\n${framing.slice(0, 4000)}`);
-      }
-    }
 
     headerParts.push(
-      `[Forge Console Task · 隔离写卡工坊任务]\n` +
+      `[Forge Console Task · 纯净隔离写卡工坊任务]\n` +
         `- 工作模式：${modeDesc}\n` +
         `- 目标类型：${task.targetType} | 目标ID：${task.targetId} | 名称：${task.targetName}\n` +
-        `- 归属会话 conversationId：${targetConvId}`,
+        `- 归属会话 conversationId：${targetConvId}\n` +
+        `- 精读工具：如需按 uid 或关键词拉取目标内嵌书/外部世界书/参考书的完整原文，请直接调用 \`forge_read_entries(source="card_embedded" | "lorebook" | "reference", targetId="${task.targetId}" 或 referencePath="...", uids=[...], query="...")\`。`,
       `## 本次用户需求（最高优先级，请严格据此执行）\n${task.instruction}`,
     );
 
@@ -207,11 +196,11 @@ export function buildWriterTicketInjection(
     if (task.referencePaths && task.referencePaths.length > 0) {
       const refDigests = task.referencePaths
         .slice(0, 4)
-        .map((p) => buildForgeReferenceDigest(p, 8000))
+        .map((p) => buildForgeReferenceDigest(p, 14000))
         .filter(Boolean);
       if (refDigests.length > 0) {
         contextBlocks.push(
-          `## 用户挂载的本地参考资料（仅供学习结构、拆条与风格，严禁抄袭无关原著剧情）\n${refDigests.join('\n\n')}`,
+          `## 用户挂载的本地参考资料（完整目录索引；如需查看任意条目全文请调用 \`forge_read_entries\`）\n${refDigests.join('\n\n')}`,
         );
       }
     }

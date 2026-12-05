@@ -32,7 +32,9 @@ import {
   applyCardFieldPatch,
   applyLorebookPatchOps,
   listForgeReferenceFiles,
+  loadReferenceEntries,
   simulateLorebookTrigger,
+  type ForgeReadableEntry,
 } from '../core/forge-engine.js';
 import {
   applyCustomEventPoolToDice,
@@ -1924,18 +1926,133 @@ server.registerTool(
       targetName = `${card.name}（内嵌世界书）`;
     }
     const sim = simulateLorebookTrigger(entries, sampleText, { allowRecursion: Boolean(allowRecursion) });
+    const dynNote =
+      sim.dynamicScriptEntries.length > 0
+        ? `（另含 EJS 动态预处理脚本 ${sim.dynamicScriptEntries.length} 条 / 源码 ${sim.dynamicScriptSourceChars} 字，不计入静态正文预算）`
+        : '';
     const text = [
       `📊 触发负载实测｜${targetName}`,
-      `- 总条目：${sim.totalEntries}（启用 ${sim.enabledEntries}）｜常驻蓝灯：${sim.constantEntries.length} 条（${sim.constantChars} 字）｜本句触发绿灯：${sim.triggeredEntries.length} 条（${sim.triggeredChars} 字）`,
-      `- 本轮合计注入：${sim.totalInjectedChars} 字${sim.recursionHits > 0 ? `（含递归触发 ${sim.recursionHits} 条）` : ''}`,
+      `- 总条目：${sim.totalEntries}（启用 ${sim.enabledEntries}）｜纯文本常驻：${sim.constantEntries.length - sim.dynamicScriptEntries.length} 条（${sim.staticConstantChars} 字）${dynNote}`,
+      `- 本句命中绿灯：${sim.triggeredEntries.length} 条（${sim.triggeredChars} 字）｜纯文本合计注入：${sim.totalInjectedChars} 字${sim.recursionHits > 0 ? `（含递归 ${sim.recursionHits} 条）` : ''}`,
       ...(sim.triggeredEntries.length > 0
         ? [`- 命中条目：${sim.triggeredEntries.map((t) => `${t.comment}[${t.matchedKey},${t.chars}字]`).join('、')}`]
         : []),
-      ...(sim.warnings.length > 0 ? sim.warnings.map((w) => `⚠️ ${w}`) : ['✅ 触发负载健康']),
+      ...(sim.warnings.length > 0 ? sim.warnings.map((w) => `⚠️ ${w}`) : ['✅ 纯文本触发负载健康']),
     ].join('\n');
     return {
       content: [{ type: 'text', text }],
       structuredContent: { targetName, ...sim },
+    };
+  },
+);
+
+server.registerTool(
+  'forge_read_entries',
+  {
+    title: 'Read Specific Forge Target or Reference Entries',
+    description:
+      'Used by isolated `world-forge` subagent to fetch full content of specific entries by uid list or keyword query from a card embedded lorebook, external lorebook, or mounted local reference JSON file.',
+    inputSchema: {
+      source: z.enum(['card_embedded', 'lorebook', 'reference']),
+      targetId: z.string().optional(),
+      referencePath: z.string().optional(),
+      uids: z.array(z.string()).optional(),
+      query: z.string().optional(),
+      limit: z.number().int().min(1).max(20).optional(),
+      maxCharsPerEntry: z.number().int().min(200).max(12000).optional(),
+    },
+  },
+  async ({ source, targetId, referencePath, uids, query, limit, maxCharsPerEntry }) => {
+    let entries: ForgeReadableEntry[] = [];
+    let label = '';
+    if (source === 'card_embedded') {
+      if (!targetId) return { content: [{ type: 'text', text: '缺少 targetId (cardId)' }], isError: true };
+      const card = storage.getCard(targetId);
+      if (!card) return { content: [{ type: 'text', text: `未找到角色卡 ${targetId}` }], isError: true };
+      label = `${card.name}（内嵌世界书）`;
+      entries = (card.embeddedLorebook?.entries ?? []).map((e) => ({
+        uid: String(e.uid),
+        comment: e.comment || '(无备注)',
+        keys: e.keys ?? [],
+        constant: Boolean(e.constant),
+        enabled: e.enabled !== false,
+        isDynamicScript: (e.content || '').includes('@@preprocessing') || /<%[\s\S]*?%>/.test(e.content || ''),
+        content: e.content || '',
+      }));
+    } else if (source === 'lorebook') {
+      if (!targetId) return { content: [{ type: 'text', text: '缺少 targetId (lorebookId)' }], isError: true };
+      const lb = storage.getLorebook(targetId);
+      if (!lb) return { content: [{ type: 'text', text: `未找到世界书 ${targetId}` }], isError: true };
+      label = lb.name;
+      entries = lb.entries.map((e) => ({
+        uid: String(e.uid),
+        comment: e.comment || '(无备注)',
+        keys: e.keys ?? [],
+        constant: Boolean(e.constant),
+        enabled: e.enabled !== false,
+        isDynamicScript: (e.content || '').includes('@@preprocessing') || /<%[\s\S]*?%>/.test(e.content || ''),
+        content: e.content || '',
+      }));
+    } else {
+      if (!referencePath) return { content: [{ type: 'text', text: '缺少 referencePath' }], isError: true };
+      const resolved = path.resolve(referencePath);
+      const allowedRoots = [
+        path.resolve(storage.rootDir, 'forge', 'references'),
+        path.resolve(process.cwd(), 'antigravity-card'),
+        path.resolve(process.cwd(), '写卡助手'),
+      ];
+      const inAllowed = allowedRoots.some(
+        (root) => resolved.toLowerCase().startsWith(root.toLowerCase() + path.sep) || resolved.toLowerCase() === root.toLowerCase(),
+      );
+      if (!inAllowed) {
+        return { content: [{ type: 'text', text: 'referencePath 不在允许的本地参考目录内' }], isError: true };
+      }
+      label = path.basename(resolved);
+      entries = loadReferenceEntries(resolved);
+    }
+
+    const uidSet = new Set((uids ?? []).map((u) => u.trim()).filter(Boolean));
+    const q = (query ?? '').trim().toLowerCase();
+    let matched = entries;
+    if (uidSet.size > 0) {
+      matched = entries.filter((e) => uidSet.has(e.uid));
+    } else if (q) {
+      matched = entries.filter(
+        (e) =>
+          e.uid.toLowerCase() === q ||
+          e.comment.toLowerCase().includes(q) ||
+          e.keys.some((k) => k.toLowerCase().includes(q)) ||
+          e.content.toLowerCase().includes(q),
+      );
+    }
+
+    const cap = limit ?? 8;
+    const charCap = maxCharsPerEntry ?? 4000;
+    const sliced = matched.slice(0, cap).map((e) => ({
+      ...e,
+      content: e.content.slice(0, charCap),
+      truncated: e.content.length > charCap,
+      fullLength: e.content.length,
+    }));
+
+    if (sliced.length === 0) {
+      return {
+        content: [{ type: 'text', text: `在「${label}」中未找到匹配条目（总计 ${entries.length} 条）。` }],
+        structuredContent: { label, totalEntries: entries.length, matchedCount: 0, entries: [] },
+      };
+    }
+
+    const text = [
+      `📖 精读结果｜${label}（命中 ${matched.length} 条，展示前 ${sliced.length} 条）`,
+      ...sliced.map(
+        (e) =>
+          `\n--- [uid=${e.uid}] ${e.comment} (${e.constant ? '常驻' : `绿灯 keys=${JSON.stringify(e.keys)}`}${e.isDynamicScript ? ' · EJS脚本' : ''}, ${e.fullLength}字) ---\n${e.content}${e.truncated ? '\n...(已按 maxCharsPerEntry 截断)...' : ''}`,
+      ),
+    ].join('\n');
+
+    return {
+      content: [{ type: 'text', text }],
+      structuredContent: { label, totalEntries: entries.length, matchedCount: matched.length, entries: sliced },
     };
   },
 );
