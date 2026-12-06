@@ -216,6 +216,46 @@ export class StoryLogStore {
     return turns;
   }
 
+  /**
+   * Replaces a chapter/floor narrative in-place while backing up the prior narrative
+   * into `previousNarrative` so the user can 1-click undo if dissatisfied.
+   */
+  rewriteTurnWithBackup(
+    storyKey: string,
+    turnId: string,
+    newNarrative: string,
+    rewriteNote?: string,
+  ): StoryTurn | null {
+    const turns = this.readTurns(storyKey);
+    const target = turns.find((t) => t.turnId === turnId);
+    if (!target) return null;
+    target.previousNarrative = target.narrative;
+    if (rewriteNote?.trim()) {
+      target.lastRewriteNote = rewriteNote.trim();
+    }
+    const extracted = extractMemorySummary(newNarrative);
+    target.narrative = extracted.matchedTag === 'memory_summary' ? extracted.strippedText : newNarrative;
+    if (extracted.summary) {
+      target.memorySummary = extracted.summary;
+    }
+    this.rewrite(storyKey, turns);
+    return target;
+  }
+
+  /**
+   * Restores `previousNarrative` on a turn after an annotated rewrite.
+   */
+  undoTurnRewrite(storyKey: string, turnId: string): StoryTurn | null {
+    const turns = this.readTurns(storyKey);
+    const target = turns.find((t) => t.turnId === turnId);
+    if (!target || !target.previousNarrative) return null;
+    target.narrative = target.previousNarrative;
+    delete target.previousNarrative;
+    delete target.lastRewriteNote;
+    this.rewrite(storyKey, turns);
+    return target;
+  }
+
   editTurnUserMessage(storyKey: string, turnId: string, userMessage: string): StoryTurn[] {
     const turns = this.readTurns(storyKey);
     const target = turns.find((t) => t.turnId === turnId);

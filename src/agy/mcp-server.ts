@@ -27,6 +27,7 @@ import {
 import { extractMemorySummary, resolveMemoryPluginConfig } from '../core/memory-engine.js';
 import { closeDanglingCotTags } from '../core/regex-engine.js';
 import { rollAutoTurnEvent, rollDice } from '../core/dice-engine.js';
+import { CanonShelfStore, formatWorkStyleProfileBlock } from '../core/canon-shelf.js';
 import {
   ForgeStore,
   applyCardFieldPatch,
@@ -61,6 +62,7 @@ const DEFAULT_SESSION_ID = 'default';
 const storage = new TavernStorage();
 const storyLog = new StoryLogStore(storage.rootDir);
 const forgeStore = new ForgeStore(storage.rootDir);
+const canonShelf = new CanonShelfStore(storage.rootDir);
 
 function loadAppHtml(): string {
   const envPath = process.env.TAVERN_APP_HTML;
@@ -464,6 +466,29 @@ function buildBootstrapPayload(opts?: {
     forgeChat: (session.forgeChat ?? []).slice(-40),
     pendingForgePatch: session.pendingForgePatch ?? null,
     forgeSelectedRefs: session.forgeSelectedRefs ?? [],
+    canonSeries: opts?.slimForPanelOpen
+      ? []
+      : canonShelf.listSeries().map((cs) => ({
+          seriesId: cs.seriesId,
+          title: cs.title,
+          styleProfile: cs.styleProfile ?? null,
+          notesCount: cs.notes.length,
+          volumes: cs.volumes.map((v) => ({
+            volumeId: v.volumeId,
+            volumeIndex: v.volumeIndex,
+            title: v.title,
+            totalChars: v.totalChars,
+            chapterCount: v.chapterCount,
+            volumeSummary: v.volumeSummary ?? '',
+            chapters: v.chapters.map((c) => ({
+              index: c.index,
+              title: c.title,
+              charCount: c.charCount,
+              detectedCharacters: c.detectedCharacters,
+              hasSummary: Boolean(c.summary),
+            })),
+          })),
+        })),
     activeCardDetail:
       !opts?.slimForPanelOpen && activeCardObj
         ? {
@@ -635,6 +660,8 @@ server.registerTool(
       brakeSignal: z
         .enum(['none', 'goal_reached', 'major_choice', 'critical_dice', 'redline'])
         .nullish(),
+      rewriteTurnId: z.string().nullish(),
+      rewriteNote: z.string().nullish(),
     },
     _meta: {
       ui: { resourceUri: APP_URI },
@@ -738,6 +765,43 @@ server.registerTool(
       (computedBrake === 'none' || !computedBrake)
     ) {
       computedBrake = 'critical_dice';
+    }
+
+    if (args.rewriteTurnId && args.rewriteTurnId.trim()) {
+      const rewritten = storyLog.rewriteTurnWithBackup(
+        storyKey,
+        args.rewriteTurnId.trim(),
+        persistedNarrative,
+        args.rewriteNote ?? undefined,
+      );
+      if (!rewritten) {
+        return {
+          content: [{ type: 'text', text: `未找到待重写的楼层 ${args.rewriteTurnId}` }],
+          isError: true,
+        };
+      }
+      return {
+        content: [
+          {
+            type: 'text',
+            text: `✦ 第 #${rewritten.index} 章/楼已按批注原地重写并保存旧版备份（字数：${persistedNarrative.length}）。`,
+          },
+        ],
+        structuredContent: {
+          delta: true,
+          conversationId: targetConvId !== DEFAULT_SESSION_ID ? targetConvId : undefined,
+          cardId: activeCtx.cardId ?? undefined,
+          storyKey,
+          committedTurn: (() => {
+            const { statData: _omit, ...slim } = rewritten;
+            return slim;
+          })(),
+          sessionState: session.state,
+          statData: session.statData ?? {},
+          latestOptions: session.latestOptions,
+          autoRun: session.autoRun ?? null,
+        },
+      };
     }
 
     const turn = storyLog.appendTurn(storyKey, {
@@ -1245,6 +1309,21 @@ server.registerTool(
       forceNarratorTurn,
       diceEvent,
     });
+    let sandwichContext: string | undefined;
+    if (run.canonSeriesId) {
+      const cs = canonShelf.getSeries(run.canonSeriesId);
+      if (cs && typeof run.forkVolumeIndex === 'number' && typeof run.forkChapterIndex === 'number') {
+        sandwichContext = canonShelf.buildSandwichWindow({
+          seriesId: run.canonSeriesId,
+          forkVolumeIndex: run.forkVolumeIndex,
+          forkChapterIndex: run.forkChapterIndex,
+          novelChapterNumber: nextTurnIndex,
+          includeForwardRadar: run.includeForwardRadar,
+        });
+      } else if (cs?.styleProfile && !run.styleGuidance) {
+        run.styleGuidance = formatWorkStyleProfileBlock(cs.styleProfile, cs.title);
+      }
+    }
     const autoTurnMeta = buildAutoTurnMeta({
       run,
       turnIndex: nextTurnIndex,
@@ -1252,6 +1331,7 @@ server.registerTool(
       isNarratorTurn: focus.isNarratorTurn,
       beatInstruction,
       diceEvent,
+      sandwichContext,
     });
 
     const stagedNow = Date.now();
@@ -2218,6 +2298,149 @@ server.registerTool(
   },
 );
 
+
+server.registerTool(
+  'canon_read',
+  {
+    title: 'Read or Search Multi-Volume Canon Shelf',
+    description:
+      'Shared multi-volume original-work reader for both World-Forge (`world-forge`) and Novel Simulation (`director-advisor` / `story-writer`). Supports listing series, inspecting full multi-volume chapter TOC with character appearance tags, reading a specific chapter, or searching keywords/quotes across all volumes.',
+    inputSchema: {
+      mode: z.enum(['list_series', 'toc', 'chapter', 'search']),
+      seriesId: z.string().optional(),
+      volumeIndex: z.number().int().min(0).optional(),
+      chapterIndex: z.number().int().min(0).optional(),
+      query: z.string().optional(),
+      offset: z.number().int().min(0).optional(),
+      maxChars: z.number().int().min(500).max(16000).optional(),
+    },
+  },
+  async ({ mode, seriesId, volumeIndex, chapterIndex, query, offset, maxChars }) => {
+    const all = canonShelf.listSeries();
+    if (mode === 'list_series' || !seriesId) {
+      const text =
+        all.length === 0
+          ? '📚 当前原著书架为空（可在侧边栏「🧪 工坊」上传原著 TXT/MD 多卷底本）。'
+          : `📚 原著多本书架（共 ${all.length} 部）：\n` +
+            all
+              .map(
+                (cs) =>
+                  `- 《${cs.title}》 | seriesId="${cs.seriesId}" | ${cs.volumes.length} 卷 / ${cs.volumes.reduce((n, v) => n + v.chapterCount, 0)} 章${cs.styleProfile ? ' | 已配文风卡' : ''}`,
+              )
+              .join('\n');
+      return { content: [{ type: 'text', text }], structuredContent: { series: all } };
+    }
+
+    const cs = canonShelf.getSeries(seriesId);
+    if (!cs) {
+      return { content: [{ type: 'text', text: `未找到书架 ${seriesId}` }], isError: true };
+    }
+
+    if (mode === 'toc') {
+      const lines: string[] = [`📑 《${cs.title}》多卷目录树（seriesId="${cs.seriesId}"）`];
+      if (cs.styleProfile) {
+        lines.push(formatWorkStyleProfileBlock(cs.styleProfile, cs.title));
+      }
+      for (const v of cs.volumes) {
+        lines.push(`\n### 第 ${v.volumeIndex} 卷（volumeIndex=${v.volumeIndex}）：${v.title}（共 ${v.chapterCount} 章，${v.totalChars} 字）`);
+        if (v.volumeSummary) lines.push(`> 卷提要：${v.volumeSummary}`);
+        for (const c of v.chapters) {
+          const charsTag = c.detectedCharacters.length > 0 ? ` [人物: ${c.detectedCharacters.slice(0, 6).join('/')}]` : '';
+          const sumTag = c.summary ? ` — ${c.summary.slice(0, 80)}` : '';
+          lines.push(`  - [chapterIndex=${c.index}] ${c.title} (${c.charCount}字)${charsTag}${sumTag}`);
+        }
+      }
+      if (cs.notes.length > 0) {
+        lines.push(`\n### 已沉淀考据笔记（${cs.notes.length} 条）`);
+        for (const n of cs.notes) {
+          lines.push(`- 【${n.topic}】：${n.content.slice(0, 300)}`);
+        }
+      }
+      return { content: [{ type: 'text', text: lines.join('\n') }], structuredContent: { series: cs } };
+    }
+
+    if (mode === 'chapter') {
+      const vIdx = volumeIndex ?? 0;
+      const cIdx = chapterIndex ?? 0;
+      const rd = canonShelf.readChapterText(seriesId, vIdx, cIdx);
+      if (!rd) {
+        return { content: [{ type: 'text', text: `未找到 volumeIndex=${vIdx}, chapterIndex=${cIdx}` }], isError: true };
+      }
+      const start = offset ?? 0;
+      const cap = maxChars ?? 10000;
+      const slice = rd.text.slice(start, start + cap);
+      const more = start + cap < rd.text.length ? `\n...(剩余 ${rd.text.length - (start + cap)} 字，可传 offset=${start + cap} 继续读取)...` : '';
+      const header = `📖 《${cs.title}》 · ${rd.volume.title} · ${rd.chapter.title}（全章 ${rd.text.length} 字，offset=${start}）`;
+      return {
+        content: [{ type: 'text', text: `${header}\n\n${slice}${more}` }],
+        structuredContent: {
+          volumeIndex: vIdx,
+          chapterIndex: cIdx,
+          chapterTitle: rd.chapter.title,
+          totalLength: rd.text.length,
+          offset: start,
+          text: slice,
+        },
+      };
+    }
+
+    // mode === 'search'
+    const hits = canonShelf.searchAcrossSeries(seriesId, query ?? '', 8);
+    const text =
+      hits.length === 0
+        ? `在《${cs.title}》全书架中未搜到「${query ?? ''}」。`
+        : `🔍 《${cs.title}》跨卷搜索「${query}」（命中前 ${hits.length} 处）：\n` +
+          hits
+            .map(
+              (h, i) =>
+                `\n[${i + 1}] ${h.volumeTitle} (volumeIndex=${h.volumeIndex}) · ${h.chapterTitle} (chapterIndex=${h.chapterIndex}):\n${h.snippet}`,
+            )
+            .join('\n');
+    return { content: [{ type: 'text', text }], structuredContent: { hits } };
+  },
+);
+
+server.registerTool(
+  'canon_save_summary',
+  {
+    title: 'Save Distilled Summary, Research Note, or Style Profile to Canon Shelf',
+    description:
+      'Allows `world-forge`, `director-advisor`, or `story-writer` to persist chapter/volume summaries, cross-volume research notes, or a 5-dimension Work Style & Essence Profile back into the Canon Shelf so future turns reuse it without re-reading raw chapters.',
+    inputSchema: {
+      seriesId: z.string().min(1),
+      volumeIndex: z.number().int().min(0).optional(),
+      chapterIndex: z.number().int().min(0).optional(),
+      summary: z.string().optional(),
+      note: z
+        .object({
+          topic: z.string().min(1),
+          content: z.string().min(1),
+          sourceRefs: z.array(z.string()).optional(),
+        })
+        .optional(),
+      styleProfile: z
+        .object({
+          essenceAndAppeal: z.string().optional(),
+          povAndRhythm: z.string().optional(),
+          motifsAndBlacklist: z.string().optional(),
+          dialogueAndChemistry: z.string().optional(),
+          canonicalExcerpts: z.string().optional(),
+        })
+        .optional(),
+    },
+  },
+  async (args) => {
+    const updated = canonShelf.saveSummaryOrStyle(args);
+    if (!updated) {
+      return { content: [{ type: 'text', text: `未找到原著书架 ${args.seriesId}` }], isError: true };
+    }
+    return {
+      content: [{ type: 'text', text: `✅ 已将归纳内容沉淀至原著书架《${updated.title}》` }],
+      structuredContent: { ok: true, seriesId: updated.seriesId },
+    };
+  },
+);
+
 // --- App-Only Tools (hidden from model, called by Side-Pane MCP App) ---
 
 const APP_ONLY_META = { ui: { visibility: ['app'] as const } };
@@ -2320,6 +2543,7 @@ registerAppAction(
         storyKey,
         turnCount: turns.length,
         lastTurnId: latest?.turnId ?? null,
+        totalNarrativeChars: turns.reduce((s, t) => s + (t.narrative?.length ?? 0), 0),
         lastTurnIndex: latest?.index ?? 0,
         autoRunId: session.autoRun?.runId ?? null,
         autoRunStatus: session.autoRun?.status ?? null,
@@ -4052,18 +4276,27 @@ registerAppAction(
     inputSchema: {
       conversationId: z.string().optional(),
       direction: z.string().min(1),
+      runMode: z.enum(['rp', 'novel']).optional(),
+      beats: z.array(z.string()).optional(),
       guidelines: z.array(z.string()).optional(),
       redlines: z.array(z.string()).optional(),
       toneTags: z.array(z.string()).optional(),
       activeRoles: z.array(z.string()).optional(),
       turnMode: z.enum(['auto', 'fixed']).optional(),
-      requestedTurns: z.number().int().min(1).max(12).optional(),
-      maxTurns: z.number().int().min(1).max(12).optional(),
+      requestedTurns: z.number().int().min(1).max(15).optional(),
+      maxTurns: z.number().int().min(1).max(15).optional(),
       pacingMode: z.enum(['focus', 'round']).optional(),
       randomIntensity: z.enum(['off', 'low', 'medium', 'high']).optional(),
       writerModel: z.enum(['inherit', 'flash_lite', 'flash', 'pro']).optional(),
       stopOnGoal: z.boolean().optional(),
       stopOnCriticalDice: z.boolean().optional(),
+      canonSeriesId: z.string().optional(),
+      forkVolumeIndex: z.number().int().min(0).optional(),
+      forkChapterIndex: z.number().int().min(0).optional(),
+      includeForwardRadar: z.boolean().optional(),
+      targetMinChars: z.number().int().min(500).max(15000).optional(),
+      targetMaxChars: z.number().int().min(800).max(20000).optional(),
+      styleGuidance: z.string().optional(),
     },
     _meta: APP_ONLY_META,
   },
@@ -4100,6 +4333,8 @@ registerAppAction(
 
     const defaults = config.autoDirectorDefaults;
     const run = createAutoRunState({
+      runMode: args.runMode ?? 'rp',
+      beats: args.beats,
       direction: args.direction,
       guidelines: args.guidelines,
       redlines: args.redlines,
@@ -4108,12 +4343,19 @@ registerAppAction(
       defaultCharName: card.name,
       turnMode: args.turnMode ?? defaults?.turnMode ?? 'auto',
       requestedTurns: args.requestedTurns,
-      maxTurns: args.maxTurns ?? defaults?.maxTurns ?? 5,
+      maxTurns: args.maxTurns ?? (args.runMode === 'novel' ? 8 : defaults?.maxTurns ?? 5),
       pacingMode: args.pacingMode ?? defaults?.pacingMode ?? 'focus',
       randomIntensity: args.randomIntensity ?? defaults?.randomIntensity ?? 'low',
       writerModel: args.writerModel ?? config.autoDirectorModel ?? 'inherit',
-      stopOnGoal: args.stopOnGoal ?? defaults?.stopOnGoal ?? true,
+      stopOnGoal: args.stopOnGoal ?? (args.runMode === 'novel' ? false : defaults?.stopOnGoal ?? true),
       stopOnCriticalDice: args.stopOnCriticalDice ?? defaults?.stopOnCriticalDice ?? true,
+      canonSeriesId: args.canonSeriesId,
+      forkVolumeIndex: args.forkVolumeIndex,
+      forkChapterIndex: args.forkChapterIndex,
+      includeForwardRadar: args.includeForwardRadar,
+      targetMinChars: args.targetMinChars,
+      targetMaxChars: args.targetMaxChars,
+      styleGuidance: args.styleGuidance,
       startFloorIndex: existingTurns.length,
       preRunSnapshotId: snapId,
     });
@@ -4632,6 +4874,229 @@ registerAppAction(
     return {
       content: [{ type: 'text', text: `已保存角色卡「${next.name}」` }],
       structuredContent: buildBootstrapPayload({ conversationId }),
+    };
+  },
+);
+
+
+registerAppAction(
+  'story_app_canon_import_volume',
+  {
+    title: 'Import Novel TXT/MD Volume into Canon Shelf',
+    description: 'Imports a novel volume (.txt/.md) into a multi-volume Canon Shelf series, auto-splitting chapters and tagging character appearances.',
+    inputSchema: {
+      seriesTitle: z.string().min(1),
+      seriesId: z.string().optional(),
+      volumeTitle: z.string().optional(),
+      fileName: z.string().min(1),
+      uploadId: z.string().optional(),
+      rawText: z.string().optional(),
+      conversationId: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ seriesTitle, seriesId, volumeTitle, fileName, uploadId, rawText, conversationId }) => {
+    const content = uploadId ? consumeUploadPayload(uploadId) : rawText ?? '';
+    if (!content.trim()) {
+      return { content: [{ type: 'text', text: '原著文件内容为空' }], isError: true };
+    }
+    // Collect known character names from active card + lorebooks for automatic per-chapter appearance tagging!
+    const knownNames = new Set<string>();
+    for (const c of storage.listCards()) {
+      if (c.name) knownNames.add(c.name);
+      for (const e of c.embeddedLorebook?.entries ?? []) {
+        for (const k of e.keys ?? []) {
+          if (k.trim().length >= 2 && k.trim().length <= 12) knownNames.add(k.trim());
+        }
+      }
+    }
+    for (const lb of storage.listLorebooks()) {
+      for (const e of lb.entries) {
+        for (const k of e.keys ?? []) {
+          if (k.trim().length >= 2 && k.trim().length <= 12) knownNames.add(k.trim());
+        }
+      }
+    }
+    const { series, volume } = canonShelf.addVolume({
+      seriesId,
+      seriesTitle,
+      volumeTitle: volumeTitle || fileName.replace(/\.(txt|md)$/i, ''),
+      fileName,
+      rawText: content,
+      knownCharacterNames: Array.from(knownNames),
+    });
+    return {
+      content: [{ type: 'text', text: `已导入《${series.title}》· ${volume.title}（切分 ${volume.chapterCount} 章）` }],
+      structuredContent: {
+        ...buildBootstrapPayload({ conversationId }),
+        importedSeriesId: series.seriesId,
+        importedChapterCount: volume.chapterCount,
+      },
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_canon_delete',
+  {
+    title: 'Delete Canon Series or Volume',
+    description: 'Deletes an entire Canon Shelf series or a single volume within it.',
+    inputSchema: {
+      seriesId: z.string().min(1),
+      volumeId: z.string().optional(),
+      conversationId: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ seriesId, volumeId, conversationId }) => {
+    if (volumeId) {
+      canonShelf.deleteVolume(seriesId, volumeId);
+    } else {
+      canonShelf.deleteSeries(seriesId);
+    }
+    return {
+      content: [{ type: 'text', text: 'deleted' }],
+      structuredContent: buildBootstrapPayload({ conversationId }),
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_canon_save_style',
+  {
+    title: 'Save Work Style & Essence Profile (Optionally Sync to Embedded Lorebook)',
+    description: 'Saves the 5-dimension Work Style & Essence Profile on a Canon Shelf series and optionally writes it as a constant depth=2 entry into the active card embedded lorebook.',
+    inputSchema: {
+      seriesId: z.string().min(1),
+      essenceAndAppeal: z.string(),
+      povAndRhythm: z.string(),
+      motifsAndBlacklist: z.string(),
+      dialogueAndChemistry: z.string(),
+      canonicalExcerpts: z.string(),
+      syncToCardId: z.string().optional(),
+      conversationId: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ seriesId, syncToCardId, conversationId, ...style }) => {
+    const updated = canonShelf.saveSummaryOrStyle({ seriesId, styleProfile: style });
+    if (!updated) {
+      return { content: [{ type: 'text', text: '书架不存在' }], isError: true };
+    }
+    if (syncToCardId) {
+      const card = storage.getCard(syncToCardId);
+      if (card) {
+        forgeStore.saveBackup('style_sync', 'card', card.id, card);
+        const formatted = formatWorkStyleProfileBlock(updated.styleProfile, updated.title);
+        const baseBook: Lorebook = card.embeddedLorebook ?? {
+          id: `embedded_${card.id}`,
+          name: `${card.name} 内嵌世界书`,
+          entries: [],
+          scanDepth: 4,
+          tokenBudget: 8000,
+          recursiveScanning: false,
+          maxRecursionSteps: 0,
+          importedAt: new Date().toISOString(),
+        };
+        const entryTitle = `【文风与作品神髓】${updated.title}`;
+        const existing = baseBook.entries.find((e) => e.comment === entryTitle);
+        const { entries } = applyLorebookPatchOps(baseBook.entries, [
+          existing
+            ? { op: 'update', uid: String(existing.uid), content: formatted, constant: true, enabled: true, position: 'in_chat', depth: 2, order: 525 }
+            : { op: 'add', comment: entryTitle, content: formatted, keys: [], constant: true, enabled: true, position: 'in_chat', depth: 2, order: 525 },
+        ]);
+        storage.saveCard({ ...card, embeddedLorebook: { ...baseBook, entries } });
+      }
+    }
+    return {
+      content: [{ type: 'text', text: 'style saved' }],
+      structuredContent: buildBootstrapPayload({ conversationId }),
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_stage_chapter_rewrite',
+  {
+    title: 'Stage In-Place Annotated Chapter Rewrite Ticket',
+    description: 'Stages an isolated chapter_rewrite DispatchTicket with the user keep/fix annotations so the main chat never touches raw prose.',
+    inputSchema: {
+      turnId: z.string().min(1),
+      floorIndex: z.number().int().min(1),
+      keepAndFixNote: z.string().min(1),
+      canonSeriesId: z.string().optional(),
+      styleGuidance: z.string().optional(),
+      conversationId: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ turnId, floorIndex, keepAndFixNote, canonSeriesId, styleGuidance, conversationId }) => {
+    const config = storage.getConfig();
+    const targetConvId = resolvePanelConversationId(conversationId) || DEFAULT_SESSION_ID;
+    const activeCtx = storage.resolveActiveContext(targetConvId, config);
+    if (!activeCtx.cardId) {
+      return { content: [{ type: 'text', text: '当前未激活角色卡' }], isError: true };
+    }
+    const session =
+      activeCtx.isWindowBound && targetConvId !== DEFAULT_SESSION_ID
+        ? storage.getSession(targetConvId)
+        : storage.getSession(DEFAULT_SESSION_ID);
+
+    const ticket = storage.createDispatchTicket({
+      ticketKind: 'chapter_rewrite',
+      conversationId: targetConvId,
+      cardId: activeCtx.cardId,
+      slotId: activeCtx.slotId || 'default',
+      presetId: activeCtx.presetId ?? null,
+      input: `[第 #${floorIndex} 章批注重写] ${keepAndFixNote.trim()}`,
+      dispatchedAt: Date.now(),
+      chapterRewriteTask: {
+        turnId,
+        floorIndex,
+        keepAndFixNote: keepAndFixNote.trim(),
+        canonSeriesId,
+        styleGuidance,
+      },
+    });
+    session.pendingChapterRewriteTicket = ticket.ticket;
+    storage.saveSession(session);
+    if (targetConvId !== DEFAULT_SESSION_ID) {
+      const shared = storage.getSession(DEFAULT_SESSION_ID);
+      shared.pendingChapterRewriteTicket = ticket.ticket;
+      storage.saveSession(shared);
+    }
+    return {
+      content: [{ type: 'text', text: `staged rewrite ticket ${ticket.ticket}` }],
+      structuredContent: {
+        ...buildBootstrapPayload({ conversationId: targetConvId }),
+        stagedRewriteTicket: ticket.ticket,
+      },
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_undo_chapter_rewrite',
+  {
+    title: 'Undo In-Place Chapter Rewrite',
+    description: 'Restores the backed-up previousNarrative on a rewritten floor/chapter.',
+    inputSchema: {
+      turnId: z.string().min(1),
+      conversationId: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ turnId, conversationId }) => {
+    const config = storage.getConfig();
+    const targetConvId = resolvePanelConversationId(conversationId) || DEFAULT_SESSION_ID;
+    const storyKey = getActiveStoryKey(config, targetConvId);
+    const restored = storyLog.undoTurnRewrite(storyKey, turnId);
+    if (!restored) {
+      return { content: [{ type: 'text', text: '没有可撤回的旧版本' }], isError: true };
+    }
+    return {
+      content: [{ type: 'text', text: 'restored' }],
+      structuredContent: buildBootstrapPayload({ conversationId: targetConvId }),
     };
   },
 );

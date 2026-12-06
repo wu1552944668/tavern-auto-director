@@ -202,6 +202,40 @@ export function handlePreInvocation(
     };
   }
 
+  // Direct routing for In-Place Annotated Chapter Rewrite triggered from side-pane floor card
+  const rewriteTriggerMatch = /^\[Gatekeeper\]\s*派发已就绪的章节批注重写(?:\s*\[turn:([a-zA-Z0-9_-]+)\])?/i.exec(
+    lastUserInput.trim(),
+  );
+  if (rewriteTriggerMatch) {
+    const sharedForRewrite = convId === 'default' ? session : storage.getSession('default');
+    const ticketId =
+      rewriteTriggerMatch[1] ||
+      session.pendingChapterRewriteTicket ||
+      sharedForRewrite.pendingChapterRewriteTicket;
+    if (session.pendingChapterRewriteTicket === ticketId) {
+      session.pendingChapterRewriteTicket = undefined;
+      storage.saveSession(session);
+    }
+    if (sharedForRewrite.pendingChapterRewriteTicket === ticketId) {
+      sharedForRewrite.pendingChapterRewriteTicket = undefined;
+      storage.saveSession(sharedForRewrite);
+    }
+    if (!ticketId) {
+      return {};
+    }
+    const writerType = 'story-writer';
+    const modelTier = config.autoDirectorModel ?? 'inherit';
+    return {
+      injectSteps: [
+        {
+          systemMessage: {
+            systemMessage: `[Gatekeeper · Chapter Rewrite Router] Delegate this isolated chapter annotated rewrite via invoke_subagent(TypeName="${writerType}", Model="${modelTier}", Role="Chapter Rewriter", Prompt="开始 [turn:${ticketId}]，请严格按照批注保留指定内容并重写问题段落，调用 story_commit_turn(rewriteTurnId=...) 原地覆盖保存。"), wait for completion, call manage_subagents(Action="kill"), and reply with ONLY a 1-line neutral floor rewrite confirmation.`,
+          },
+        },
+      ],
+    };
+  }
+
   // Strict isolation: windows bound to `/forge` NEVER trigger RP injection or story-writer dispatch
   if (session.forgeModeActive) {
     return {};

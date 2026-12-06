@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import type { App } from '@modelcontextprotocol/ext-apps';
 import { callAppTool } from './app-rpc';
+import { CanonShelfPanel, type CanonSeriesSummaryItem } from './CanonShelfPanel';
 import type {
   ForgeConsoleMessage,
   ForgeConsoleMode,
@@ -49,6 +50,7 @@ interface ForgeConsoleTabProps {
   forgeChat: ForgeConsoleMessage[];
   pendingForgePatch: ForgeStagedPatch | null;
   initialSelectedRefPaths?: string[];
+  canonSeries?: CanonSeriesSummaryItem[];
   onRefreshBootstrap: () => Promise<void>;
   onStatusMsg: (msg: string) => void;
 }
@@ -62,6 +64,7 @@ export function ForgeConsoleTab({
   forgeChat,
   pendingForgePatch,
   initialSelectedRefPaths,
+  canonSeries,
   onRefreshBootstrap,
   onStatusMsg,
 }: ForgeConsoleTabProps) {
@@ -226,6 +229,17 @@ export function ForgeConsoleTab({
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+      {/* 0. Multi-Volume Canon Shelf & 5-Dim Style Profile (shared with Novel Simulation Mode!) */}
+      <CanonShelfPanel
+        app={app}
+        windowConvId={windowConvId}
+        canonSeries={canonSeries ?? []}
+        activeCardId={activeCardId}
+        onRefreshBootstrap={onRefreshBootstrap}
+        onStatusMsg={onStatusMsg}
+        onQuickPrompt={(txt) => setInstruction(txt)}
+      />
+
       {/* 1. Reference Library (NSFW-safe side-pane mounting) */}
       <div className="card-box">
         <div className="row" style={{ marginBottom: 4 }}>

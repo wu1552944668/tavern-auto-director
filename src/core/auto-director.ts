@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import type {
   AutoBrakeReason,
   AutoPacingMode,
+  AutoRunMode,
   AutoRunState,
   AutoTurnMeta,
   AutoTurnMode,
@@ -14,6 +15,7 @@ import type {
 export const NARRATOR_ROLE_LABEL = '旁白/环境';
 
 export interface PrepareAutoRunParams {
+  runMode?: AutoRunMode;
   direction: string;
   guidelines?: string[];
   redlines?: string[];
@@ -29,6 +31,13 @@ export interface PrepareAutoRunParams {
   writerModel?: AutoWriterModel;
   stopOnGoal?: boolean;
   stopOnCriticalDice?: boolean;
+  canonSeriesId?: string;
+  forkVolumeIndex?: number;
+  forkChapterIndex?: number;
+  includeForwardRadar?: boolean;
+  targetMinChars?: number;
+  targetMaxChars?: number;
+  styleGuidance?: string;
   startFloorIndex: number;
   preRunSnapshotId?: string;
 }
@@ -42,6 +51,7 @@ function cleanList(items?: string[]): string[] {
  * Estimates a sensible turn count and hard cap when `turnMode === 'auto'`.
  */
 export function estimateAutoTurns(params: {
+  runMode?: AutoRunMode;
   direction: string;
   beats: string[];
   activeRoles: string[];
@@ -50,11 +60,15 @@ export function estimateAutoTurns(params: {
   requestedTurns?: number;
   maxTurns?: number;
 }): { plannedTurns: number; maxTurns: number } {
-  const hardCeiling = 12;
+  const isNovel = params.runMode === 'novel';
+  const hardCeiling = isNovel ? 15 : 12;
   const roleCount = Math.max(1, params.activeRoles.length);
 
   if (params.turnMode === 'fixed') {
-    const fixed = Math.max(1, Math.min(hardCeiling, Math.floor(params.requestedTurns ?? params.maxTurns ?? 4)));
+    const fixed = Math.max(
+      1,
+      Math.min(hardCeiling, Math.floor(params.requestedTurns ?? params.maxTurns ?? (isNovel ? 6 : 4))),
+    );
     return { plannedTurns: fixed, maxTurns: fixed };
   }
 
@@ -62,6 +76,8 @@ export function estimateAutoTurns(params: {
   let planned: number;
   if (params.beats.length > 0) {
     planned = params.beats.length;
+  } else if (isNovel) {
+    planned = 6;
   } else if (params.pacingMode === 'round') {
     planned = Math.max(3, Math.min(6, roleCount * (roleCount <= 2 ? 2 : 1)));
   } else {
@@ -94,7 +110,9 @@ export function createAutoRunState(params: PrepareAutoRunParams): AutoRunState {
   const randomIntensity: RandomIntensity = params.randomIntensity ?? 'low';
   const writerModel: AutoWriterModel = params.writerModel ?? 'inherit';
 
+  const runMode: AutoRunMode = params.runMode ?? 'rp';
   const { plannedTurns, maxTurns } = estimateAutoTurns({
+    runMode,
     direction: params.direction,
     beats,
     activeRoles,
@@ -106,6 +124,7 @@ export function createAutoRunState(params: PrepareAutoRunParams): AutoRunState {
 
   return {
     runId: `autorun_${crypto.randomBytes(4).toString('hex')}`,
+    runMode,
     status: 'running',
     direction: params.direction.trim(),
     guidelines,
@@ -124,6 +143,13 @@ export function createAutoRunState(params: PrepareAutoRunParams): AutoRunState {
     preRunSnapshotId: params.preRunSnapshotId,
     stopOnGoal: params.stopOnGoal !== false,
     stopOnCriticalDice: params.stopOnCriticalDice !== false,
+    ...(params.canonSeriesId ? { canonSeriesId: params.canonSeriesId } : {}),
+    ...(typeof params.forkVolumeIndex === 'number' ? { forkVolumeIndex: params.forkVolumeIndex } : {}),
+    ...(typeof params.forkChapterIndex === 'number' ? { forkChapterIndex: params.forkChapterIndex } : {}),
+    ...(params.includeForwardRadar !== undefined ? { includeForwardRadar: params.includeForwardRadar } : {}),
+    ...(typeof params.targetMinChars === 'number' ? { targetMinChars: params.targetMinChars } : {}),
+    ...(typeof params.targetMaxChars === 'number' ? { targetMaxChars: params.targetMaxChars } : {}),
+    ...(params.styleGuidance?.trim() ? { styleGuidance: params.styleGuidance.trim() } : {}),
     brakeReason: 'none',
     turnSummaries: [],
     createdAt: now,
@@ -171,16 +197,21 @@ export function buildAutoTurnMeta(params: {
   isNarratorTurn: boolean;
   beatInstruction?: string;
   diceEvent?: DiceEventRecord;
+  sandwichContext?: string;
 }): AutoTurnMeta {
-  const { run, turnIndex, focusRole, isNarratorTurn, diceEvent } = params;
+  const { run, turnIndex, focusRole, isNarratorTurn, diceEvent, sandwichContext } = params;
+  const isNovel = run.runMode === 'novel';
   const fallbackBeat =
     run.beats[turnIndex - 1] ||
-    (turnIndex === run.plannedTurns
-      ? `收束本幕方向「${run.direction}」，让剧中人物依自身性格直接做出独立行动或推动局势自然演化，定格在富有悬念与动态张力的瞬间（禁止角色口头列菜单询问 User 安排）`
-      : `围绕「${run.direction}」自然推进第 ${turnIndex}/${run.plannedTurns} 拍，由剧中人物主动推动互动、多角度展开或引入合理客观变数，避免原地踏步`);
+    (isNovel
+      ? `围绕总大纲「${run.direction}」撰写第 ${turnIndex}/${run.plannedTurns} 章完整小说正文，把人物行动、暗线因果与情绪/感官张力扎实写透，章末自然留钩子承接下一章`
+      : turnIndex === run.plannedTurns
+        ? `收束本幕方向「${run.direction}」，让剧中人物依自身性格直接做出独立行动或推动局势自然演化，定格在富有悬念与动态张力的瞬间（禁止角色口头列菜单询问 User 安排）`
+        : `围绕「${run.direction}」自然推进第 ${turnIndex}/${run.plannedTurns} 拍，由剧中人物主动推动互动、多角度展开或引入合理客观变数，避免原地踏步`);
 
   return {
     runId: run.runId,
+    runMode: run.runMode ?? 'rp',
     turnIndex,
     plannedTurns: run.plannedTurns,
     maxTurns: run.maxTurns,
@@ -193,6 +224,10 @@ export function buildAutoTurnMeta(params: {
     redlines: run.redlines,
     toneTags: run.toneTags,
     diceEvent,
+    targetMinChars: run.targetMinChars,
+    targetMaxChars: run.targetMaxChars,
+    styleGuidance: run.styleGuidance,
+    sandwichContext,
   };
 }
 
@@ -228,6 +263,46 @@ export function applyCustomEventPoolToDice(
 }
 
 export function formatAutoTurnPromptBlock(meta: AutoTurnMeta): string {
+  if (meta.runMode === 'novel') {
+    const minC = meta.targetMinChars ?? 2000;
+    const maxC = meta.targetMaxChars ?? 3500;
+    const novelLines: string[] = [
+      `[📖 Novel Chapter Simulation Brief · 小说推演模式 · 第 ${meta.turnIndex}/${meta.plannedTurns} 章]`,
+      `- 本卷总大纲 / 核心走向：${meta.direction}`,
+      `- 本章细纲任务：${meta.beatInstruction}`,
+      `- 本章主视角锚点：${meta.focusRole}（鼓励按剧情自然切换多视角、穿插幕后阵营/平行暗线）`,
+      `- 单章目标字数：**${minC} ~ ${maxC} 字**（正文字数须扎实饱满，严禁大纲式流水账缩写）`,
+    ];
+    if (meta.diceEvent) {
+      novelLines.push(
+        `- 真随机命运变数（密码学真随机）：1d${meta.diceEvent.sides} = ${meta.diceEvent.roll}【${meta.diceEvent.label}】 → ${meta.diceEvent.directive}`,
+      );
+    }
+    if (meta.toneTags && meta.toneTags.length > 0) {
+      novelLines.push(`- 作品基调：${meta.toneTags.join('、')}`);
+    }
+    if (meta.guidelines.length > 0) {
+      novelLines.push(`- 推演要求：${meta.guidelines.join('；')}`);
+    }
+    if (meta.redlines.length > 0) {
+      novelLines.push(`- 绝对红线：${meta.redlines.join('；')}`);
+    }
+    if (meta.styleGuidance) {
+      novelLines.push(`\n${meta.styleGuidance}`);
+    }
+    if (meta.sandwichContext) {
+      novelLines.push(`\n${meta.sandwichContext}`);
+    }
+    novelLines.push(
+      '\n- **小说成章核心准则（区别于互动 RP）**：',
+      '  1. **纯正长篇小说成章格式**：正文开头请写明章节标题（如 `## 第X章 · 标题`），采用第三人称或多视角文学叙事；**绝对禁止出现 RP 选项列表、第二人称呼叫“玩家”、或在章末让角色停下来请示安排**！所有登场人物（含主角/User 对应角色）均按自身性格、欲望与逻辑完整推进本章冲突，章末定格在文学悬念或余韵钩子处。',
+      '  2. **作品神髓与反铁路因果**：严格贴合上方作品文风特色与原著人物知情边界；若挂有原著底本暗线，未被蝴蝶效应波及的外部事件照常演化，已被改变的剧情顺应新因果自然分叉，严禁前后文与设定打架。',
+      '  3. **色色/亲密张力与主线双轨平衡**：贴合预设基调，善用视角、环境氛围、身体细节或合理意外自然推进暧昧/亲密张力（兼顾恋人态温存或非恋人态界限拉扯与余震），绝不只写干瘪正剧，也绝不脱离主线与人设硬塞无脑色色。',
+      '  4. **提交流程（主窗口零正文隔离）**：调用 `story_commit_turn` 提交完整章节（除非已达红线否则 `brakeSignal` 填 `"none"` 以继续下一章，全部规划章完成时系统会自动收束），并填写 15~30 字纯中性 `neutralBrief`（如 `"完成第3章：雨夜茶寮交锋与密信异动"`）。完成后向主窗口仅回复 1 行中性章节索引！',
+    );
+    return novelLines.join('\n');
+  }
+
   const perspectiveHint = meta.isNarratorTurn
     ? '（跨场景/多方动向或全局事件转场轮：可展示不同地点、阵营、NPC 或暗线人物的连锁反应与平行事件）'
     : '（作为本轮主锚点展开，绝不死锁单一视角：鼓励自然切镜展现关联人物、NPC、环境变化、幕后局势或平行暗线，带动多角度互动与戏剧推进，避免原地水对话）';

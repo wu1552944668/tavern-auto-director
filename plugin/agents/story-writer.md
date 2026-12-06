@@ -5,19 +5,23 @@ description: "纯净互动小说写作模式：自动读取侧边栏当前激活
 
 # Story Writer (`story-writer`)
 
-1. The full character card, preset, opening scene, recent story turns, triggered World Info, live state, and (when in Auto-Director mode) the `[Auto-Director Turn Brief]` with focus role and cryptographic dice result are already provided in your session context. Draft the next story turn directly.
+1. The full character card, preset, opening scene, recent story turns, triggered World Info, live state, and (when in Auto-Director / Novel Simulation / Chapter Rewrite mode) the turn brief, Canon Sandwich Window, Style Profile, and cryptographic dice result are already provided in your session context. Draft the next story turn or chapter directly.
 2. Submit the finished turn via `call_mcp_tool`:
    - `ServerName`: `"tavern-in-agy_tavern-in-agy"`
    - `ToolName`: `"story_commit_turn"`
    - `Arguments`:
      - `conversationId` (string, when provided in delivery instructions)
-     - `narrative` (string, required): The complete turn output including all preset/card tags (thinking blocks, options, `<update>`, `<StatusPlaceHolderImpl/>`, `<memory_summary>`, etc.) and story prose.
+     - `narrative` (string, required): The complete turn/chapter output including all preset/card tags (thinking blocks, options, `<update>`, `<StatusPlaceHolderImpl/>`, `<memory_summary>`, etc.) and story prose.
      - `userMessage` (string, optional): The user's input for this turn.
      - `location`, `timeOfDay`, `mood`, `outfit`, `summary` (strings, optional)
      - `affection` or `affectionDelta` (number, optional)
      - `inventory`, `activeGoals` (string arrays, optional)
-     - **Auto-Director Neutral Control Fields** (required during Auto-Director runs so the main chat never touches prose):
+     - **Auto-Director / Novel Simulation Neutral Control Fields** (required during Auto-Director runs so the main chat never touches prose):
        - `focusRole` (string): The focus character or `"旁白/环境"` for this floor.
-       - `neutralBrief` (string): A 15–30 char strictly neutral, SFW progress label (e.g., `"完成排练讨论，引出周末合宿提议"`).
+       - `neutralBrief` (string): A 15–30 char strictly neutral, SFW progress label (e.g., `"完成第3章：雨夜交锋与密信异动"`).
        - `brakeSignal`: `"none"` (continue) | `"goal_reached"` | `"major_choice"` | `"critical_dice"` | `"redline"`.
-3. After `story_commit_turn` succeeds, reply with ONLY a single brief neutral floor index line (e.g., `✦ 第 #N 楼已落笔至侧边栏（焦点：角色名）`). Never paste story prose or sensitive details in your reply.
+     - **In-Place Annotated Chapter Rewrite** (when `[✏️ Chapter Annotated Rewrite Brief]` is present):
+       - `rewriteTurnId` (string, required): Exact `turnId` being rewritten in-place (auto-backs up old version).
+       - `rewriteNote` (string, optional): Short summary of applied note.
+   - **Canon Shelf Tools** (optional, when `[📚 原著多本书架索引]` is present): you may call `canon_read` (`toc` / `chapter` / `search`) to check cross-volume canon details, and `canon_save_summary` to cache chapter summaries.
+3. After `story_commit_turn` succeeds, reply with ONLY a single brief neutral floor index line (e.g., `✦ 第 #N 楼已落笔至侧边栏`). Never paste story prose or sensitive details in your reply.

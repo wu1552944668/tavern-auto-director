@@ -19,6 +19,8 @@ import { buildChatRows, type ChatRowTarget } from './chat-rows';
 import { callAppTool } from './app-rpc';
 import { ForgeConsoleTab } from './ForgeConsoleTab';
 import { InlineCardEditor, type ActiveCardDetail } from './InlineCardEditor';
+import type { CanonSeriesSummaryItem } from './CanonShelfPanel';
+import { NovelSimSetupPanel } from './NovelSimSetupPanel';
 import { unpackCharacterCardPng } from './png-unpack';
 
 if (typeof window !== 'undefined') {
@@ -175,6 +177,8 @@ interface StoryTurnItem {
   diceEvent?: DiceEventItem;
   neutralBrief?: string;
   brakeReason?: string;
+  previousNarrative?: string;
+  lastRewriteNote?: string;
   createdAt: string;
 }
 
@@ -285,6 +289,7 @@ interface BootstrapData {
   forgeChat?: ForgeConsoleMessage[];
   pendingForgePatch?: ForgeStagedPatch | null;
   forgeSelectedRefs?: string[];
+  canonSeries?: CanonSeriesSummaryItem[];
   activeCardDetail?: ActiveCardDetail | null;
   storyTurns: StoryTurnItem[];
   chatSlots?: ChatSlotSummary[];
@@ -387,7 +392,10 @@ export function AppView() {
   const [editingSummaryTurnId, setEditingSummaryTurnId] = useState<string | null>(null);
   const [editingSummaryDraft, setEditingSummaryDraft] = useState<string>('');
   const [showAutoDirector, setShowAutoDirector] = useState<boolean>(false);
-  const [directorTab, setDirectorTab] = useState<'cruise' | 'chat'>('cruise');
+  const [directorTab, setDirectorTab] = useState<'cruise' | 'novel' | 'chat'>('cruise');
+  const [rewritingTurnId, setRewritingTurnId] = useState<string | null>(null);
+  const [rewriteNoteDraft, setRewriteNoteDraft] = useState<string>('');
+  const [rewriteSending, setRewriteSending] = useState<boolean>(false);
   const [directorInput, setDirectorInput] = useState<string>('');
   const [directorSending, setDirectorSending] = useState<boolean>(false);
   const [editingDirectorMsgId, setEditingDirectorMsgId] = useState<string | null>(null);
@@ -638,6 +646,7 @@ export function AppView() {
   const latestKnownRef = useRef<{
     turnCount: number;
     lastTurnId: string | null;
+    totalNarrativeChars: number;
     autoRunUpdatedAt: string | null;
     directorChatCount: number;
     forgeChatCount: number;
@@ -645,6 +654,7 @@ export function AppView() {
   }>({
     turnCount: 0,
     lastTurnId: null,
+    totalNarrativeChars: 0,
     autoRunUpdatedAt: null,
     directorChatCount: 0,
     forgeChatCount: 0,
@@ -656,6 +666,7 @@ export function AppView() {
     latestKnownRef.current = {
       turnCount: turns.length,
       lastTurnId: turns[turns.length - 1]?.turnId ?? null,
+      totalNarrativeChars: turns.reduce((s, x) => s + (x.narrative?.length ?? 0), 0),
       autoRunUpdatedAt: data?.autoRun ? `${data.autoRun.runId}:${data.autoRun.status}:${data.autoRun.completedTurns}` : null,
       directorChatCount: data?.directorChat?.length ?? 0,
       forgeChatCount: data?.forgeChat?.length ?? 0,
@@ -682,6 +693,7 @@ export function AppView() {
           | {
               turnCount?: number;
               lastTurnId?: string | null;
+              totalNarrativeChars?: number;
               lastTurnIndex?: number;
               autoRunId?: string | null;
               autoRunStatus?: string | null;
@@ -698,7 +710,8 @@ export function AppView() {
           : null;
         const hasNewFloor =
           (typeof probe.turnCount === 'number' && probe.turnCount !== known.turnCount) ||
-          (probe.lastTurnId && probe.lastTurnId !== known.lastTurnId);
+          (probe.lastTurnId && probe.lastTurnId !== known.lastTurnId) ||
+          (typeof probe.totalNarrativeChars === 'number' && probe.totalNarrativeChars !== known.totalNarrativeChars);
         const hasAutoChange = probeAutoSig !== known.autoRunUpdatedAt;
         const hasDirectorChatChange =
           typeof probe.directorChatCount === 'number' &&
@@ -1871,13 +1884,39 @@ export function AppView() {
                           </>
                         )}
                         <button
+                          className={`btn btn-xs ${rewritingTurnId === t.turnId ? 'btn-primary' : ''}`}
+                          onClick={() => {
+                            if (rewritingTurnId === t.turnId) {
+                              setRewritingTurnId(null);
+                            } else {
+                              setRewritingTurnId(t.turnId);
+                              setRewriteNoteDraft(t.lastRewriteNote || '');
+                            }
+                          }}
+                          title="指明本章哪里保留、哪里有问题怎么改，由隔离写手原地重写（保留旧版可撤回）"
+                        >
+                          ✏️ 批注重写
+                        </button>
+                        {t.previousNarrative && (
+                          <button
+                            className="btn btn-xs"
+                            onClick={async () => {
+                              await callTool('story_app_undo_chapter_rewrite', { turnId: t.turnId });
+                              setStatusMsg(`已撤回第 #${t.index} 楼/章重写，恢复至上一版正文`);
+                            }}
+                            title="撤回最近一次批注重写，恢复上一版原文"
+                          >
+                            ↩ 撤回重写
+                          </button>
+                        )}
+                        <button
                           className="btn btn-xs"
                           onClick={async () => {
                             await callTool('story_app_rollback_turn', {
                               turnId: t.turnId,
                               inclusive: true,
                             });
-                            setStatusMsg(`已保留至第 #${t.index} 楼（可点分支续写）`);
+                            setStatusMsg(`已保留至第 #${t.index} 楼（可点分支续写或从下一章重新推演）`);
                           }}
                         >
                           保留至此
@@ -1896,6 +1935,65 @@ export function AppView() {
                         </button>
                       </div>
                     </div>
+                    {rewritingTurnId === t.turnId && (
+                      <div
+                        style={{
+                          padding: 8,
+                          marginBottom: 8,
+                          borderRadius: 6,
+                          border: '1px solid #d4a359',
+                          background: 'rgba(212, 163, 89, 0.1)',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: 6,
+                        }}
+                      >
+                        <div className="muted" style={{ fontSize: 11 }}>
+                          🎯 <strong>第 #{t.index} 章/楼 定向批注重写</strong>（写明【保留哪些段落/对话】+【修改哪些问题点】，原稿自动备份可随时撤回）：
+                        </div>
+                        <textarea
+                          className="textarea"
+                          style={{ minHeight: 68, fontSize: 12 }}
+                          placeholder="例：保留前半段茶寮试探对话与环境描写；中段她答应得太草率，请增加内心权衡与划界条件；结尾改成听见窗外巡逻脚步声…"
+                          value={rewriteNoteDraft}
+                          onChange={(e) => setRewriteNoteDraft(e.target.value)}
+                        />
+                        <div className="row" style={{ justifyContent: 'flex-end', gap: 6 }}>
+                          <button className="btn btn-xs" onClick={() => setRewritingTurnId(null)}>
+                            取消
+                          </button>
+                          <button
+                            className="btn btn-xs btn-primary"
+                            disabled={rewriteSending || !rewriteNoteDraft.trim()}
+                            onClick={async () => {
+                              const app = appRef.current;
+                              if (!app || !rewriteNoteDraft.trim()) return;
+                              setRewriteSending(true);
+                              try {
+                                const res = (await callTool('story_app_stage_chapter_rewrite', {
+                                  turnId: t.turnId,
+                                  floorIndex: t.index,
+                                  keepAndFixNote: rewriteNoteDraft.trim(),
+                                  ...(data.canonSeries?.[0]?.seriesId ? { canonSeriesId: data.canonSeries[0].seriesId } : {}),
+                                })) as (BootstrapData & { stagedRewriteTicket?: string }) | undefined;
+                                if (res?.stagedRewriteTicket) {
+                                  setRewritingTurnId(null);
+                                  await app.sendMessage({
+                                    role: 'user',
+                                    content: [{ type: 'text', text: '[Gatekeeper] 派发已就绪的章节批注重写' }],
+                                  } as Parameters<App['sendMessage']>[0]);
+                                  setStatusMsg(`✏️ 已派发第 #${t.index} 章隔离批注重写，完成后将自动原地更新（可随时撤回）…`);
+                                }
+                              } finally {
+                                setRewriteSending(false);
+                              }
+                            }}
+                          >
+                            {rewriteSending ? '派发中…' : '🚀 提交批注重写'}
+                          </button>
+                        </div>
+                      </div>
+                    )}
                     {isEditing ? (
                       <textarea
                         className="textarea"
@@ -1992,6 +2090,12 @@ export function AppView() {
                       ▶ 自动推进
                     </button>
                     <button
+                      className={`btn btn-xs ${directorTab === 'novel' ? 'btn-primary' : ''}`}
+                      onClick={() => setDirectorTab('novel')}
+                    >
+                      📖 小说推演
+                    </button>
+                    <button
                       className={`btn btn-xs ${directorTab === 'chat' ? 'btn-primary' : ''}`}
                       onClick={() => setDirectorTab('chat')}
                     >
@@ -2016,6 +2120,11 @@ export function AppView() {
                           label: '🧭 讨论下一步走向',
                           prompt:
                             '请严格从前一幕末尾（或第 #0 楼开场白）的现场出发按五步法分析：① 讲明白当前定格现状与处境；② 在场主要人物此刻的心理、知识边界与她们接下来最可能主动采取的行动；③ 提出 2~3 个从当前现场自然生长出来的有趣剧情点子（同步填入 suggestedBranches 供我任选）；④ 询问我对哪个方向感兴趣或想怎么微调。',
+                        },
+                        {
+                          label: '📖 共创5~8章小说细纲',
+                          prompt:
+                            '我想开启【小说推演模式】。请结合当前角色卡、世界书与原著书架（如有可调用 canon_read 核对前后文），帮我规划一个 6 章左右的逐章细纲草案（每行格式：第1章：章节标题 — 核心事件、暗线推进与情感/色色张力点），并在最后询问我想从哪个节点切入或怎么调整。',
                         },
                         {
                           label: '🔍 伏笔与 MVU 体检',
@@ -2299,6 +2408,28 @@ export function AppView() {
                       </button>
                     </div>
                   </div>
+                ) : directorTab === 'novel' ? (
+                  <NovelSimSetupPanel
+                    app={appRef.current}
+                    windowConvId={windowConvIdRef.current}
+                    canonSeries={data.canonSeries ?? []}
+                    direction={autoDirection}
+                    setDirection={setAutoDirection}
+                    guidelinesText={autoGuidelines}
+                    setGuidelinesText={setAutoGuidelines}
+                    redlinesText={autoRedlines}
+                    setRedlinesText={setAutoRedlines}
+                    toneTags={data.directorToneTags ?? []}
+                    randomIntensity={autoRandomIntensity}
+                    setRandomIntensity={setAutoRandomIntensity}
+                    writerModel={autoWriterModel}
+                    setWriterModel={setAutoWriterModel}
+                    onStarted={async () => {
+                      setShowAutoDirector(false);
+                      await refreshBootstrap();
+                    }}
+                    onStatusMsg={setStatusMsg}
+                  />
                 ) : (
                   <>
                 <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, alignItems: 'center' }}>
@@ -2704,6 +2835,7 @@ export function AppView() {
               forgeChat={data.forgeChat ?? []}
               pendingForgePatch={data.pendingForgePatch ?? null}
               initialSelectedRefPaths={data.forgeSelectedRefs ?? []}
+              canonSeries={data.canonSeries ?? []}
               onRefreshBootstrap={refreshBootstrap}
               onStatusMsg={setStatusMsg}
             />

@@ -152,6 +152,7 @@ export interface DiceEventRecord {
 export type AutoTurnMode = 'auto' | 'fixed';
 export type AutoPacingMode = 'focus' | 'round';
 export type AutoWriterModel = 'inherit' | 'flash_lite' | 'flash' | 'pro';
+export type AutoRunMode = 'rp' | 'novel';
 export type AutoBrakeReason =
   | 'none'
   | 'goal_reached'
@@ -163,6 +164,7 @@ export type AutoBrakeReason =
 
 export interface AutoTurnMeta {
   runId: string;
+  runMode?: AutoRunMode;
   turnIndex: number;
   plannedTurns: number;
   maxTurns: number;
@@ -175,6 +177,10 @@ export interface AutoTurnMeta {
   redlines: string[];
   toneTags?: string[];
   diceEvent?: DiceEventRecord;
+  targetMinChars?: number;
+  targetMaxChars?: number;
+  styleGuidance?: string;
+  sandwichContext?: string;
 }
 
 export interface AutoRunTurnSummary {
@@ -220,6 +226,7 @@ export interface DirectorChatMessage {
 
 export interface AutoRunState {
   runId: string;
+  runMode?: AutoRunMode;
   status: 'running' | 'paused' | 'completed' | 'rolled_back';
   direction: string;
   guidelines: string[];
@@ -238,6 +245,14 @@ export interface AutoRunState {
   preRunSnapshotId?: string;
   stopOnGoal: boolean;
   stopOnCriticalDice: boolean;
+  /** Optional Novel Mode settings */
+  canonSeriesId?: string;
+  forkVolumeIndex?: number;
+  forkChapterIndex?: number;
+  includeForwardRadar?: boolean;
+  targetMinChars?: number;
+  targetMaxChars?: number;
+  styleGuidance?: string;
   brakeReason: AutoBrakeReason;
   brakeNote?: string;
   lastStagedAt?: number;
@@ -275,6 +290,9 @@ export interface StoryTurn {
   diceEvent?: DiceEventRecord;
   neutralBrief?: string;
   brakeReason?: AutoBrakeReason;
+  /** Saved pre-rewrite chapter/floor text so the user can 1-click undo an annotated rewrite */
+  previousNarrative?: string;
+  lastRewriteNote?: string;
   createdAt: string;
 }
 
@@ -364,11 +382,19 @@ export interface ForgeConsoleMessage {
   createdAt: string;
 }
 
+export interface ChapterRewriteTask {
+  turnId: string;
+  floorIndex: number;
+  keepAndFixNote: string;
+  canonSeriesId?: string;
+  styleGuidance?: string;
+}
+
 /** One-time per-turn dispatch ticket stored as `dispatches/<ticket>.json` for lock-free concurrent multi-window RP */
 export interface DispatchTicket {
   ticket: string;
-  /** 'writer' (default) dispatches story-writer; 'director_advisor' dispatches Director Console; 'world_forge' dispatches isolated Forge Console */
-  ticketKind?: 'writer' | 'director_advisor' | 'world_forge';
+  /** 'writer' (default) | 'director_advisor' | 'world_forge' | 'chapter_rewrite' */
+  ticketKind?: 'writer' | 'director_advisor' | 'world_forge' | 'chapter_rewrite';
   conversationId: string;
   cardId: string;
   slotId: string;
@@ -379,6 +405,8 @@ export interface DispatchTicket {
   autoTurnMeta?: AutoTurnMeta;
   /** Optional Forge Console task payload (kept strictly private from main chat) */
   forgeTask?: ForgeConsoleTask;
+  /** Optional in-place Chapter Annotated Rewrite payload */
+  chapterRewriteTask?: ChapterRewriteTask;
 }
 
 export interface SessionRuntime {
@@ -461,6 +489,8 @@ export interface SessionRuntime {
   pendingForgeTicket?: string;
   /** Persisted mounted reference file paths for the side-pane Forge Console */
   forgeSelectedRefs?: string[];
+  /** Staged chapter_rewrite ticket ID awaiting Gatekeeper dispatch */
+  pendingChapterRewriteTicket?: string;
 }
 
 export interface SessionSnapshot {

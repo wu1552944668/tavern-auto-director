@@ -7,6 +7,7 @@ import {
 } from '../core/prompt-assembler.js';
 import { StoryLogStore, resolveStoryKey } from '../core/story-log.js';
 import { buildForgeReferenceDigest, listForgeReferenceFiles } from '../core/forge-engine.js';
+import { CanonShelfStore, formatWorkStyleProfileBlock } from '../core/canon-shelf.js';
 import type { DispatchTicket, Lorebook } from '../core/types.js';
 
 export interface SessionStartInput {
@@ -199,6 +200,21 @@ export function buildWriterTicketInjection(
       headerParts.push(`## 酒馆已导入资产库（支持跨卡/跨世界书精读）\n${assetInventoryLines.join('\n\n')}`);
     }
 
+    const canonShelf = new CanonShelfStore(storage.rootDir);
+    const canonSeriesList = canonShelf.listSeries();
+    if (canonSeriesList.length > 0) {
+      headerParts.push(
+        `## 📚 原著多本书架（支持跨卷搜索、精读章节与自主沉淀提要/文风）\n` +
+          `可调用 \`canon_read(seriesId="...", mode="toc"|"chapter"|"search", ...)\` 查阅原著，并调用 \`canon_save_summary(seriesId="...", ...)\` 将章节提要、考据笔记或五维【作品神髓与文风特色】持久化回书架：\n` +
+          canonSeriesList
+            .map(
+              (s) =>
+                `- 《${s.title}》 | seriesId="${s.seriesId}" | 共 ${s.volumes.length} 卷（${s.volumes.reduce((n, v) => n + v.chapterCount, 0)} 章）${s.styleProfile ? ' | 已配文风卡' : ''}`,
+            )
+            .join('\n'),
+      );
+    }
+
     // Always list available local reference files + mounted paths so world-forge can call forge_read_entries reliably
     const allLocalRefs = listForgeReferenceFiles([
       { dir: path.join(storage.rootDir, 'forge', 'references'), source: 'forge/references' },
@@ -341,6 +357,7 @@ export function buildWriterTicketInjection(
     ...(card.regexScripts ?? []),
   ];
   const isAdvisor = ticket.ticketKind === 'director_advisor';
+  const isChapterRewrite = ticket.ticketKind === 'chapter_rewrite' && Boolean(ticket.chapterRewriteTask);
   const activeSlot = ticket.slotId || config.activeChatSlots?.[card.id] || 'default';
   const storyKey = resolveStoryKey(card.id, activeSlot);
   const allGreetings = [card.firstMessage, ...(card.alternateGreetings ?? [])];
@@ -349,7 +366,8 @@ export function buildWriterTicketInjection(
   const selectedGreetingRaw = allGreetings[clampedGreetingIdx] ?? '';
 
   let latestSceneAnchor = '';
-  const pendingForkNow = !isAdvisor ? storage.peekPendingFork() : null;
+  let rewriteTargetOriginalText = '';
+  const pendingForkNow = !isAdvisor && !isChapterRewrite ? storage.peekPendingFork() : null;
   const pendingFork =
     pendingForkNow && pendingForkNow.cardId === card.id ? storage.consumePendingFork() : null;
   if (pendingFork) {
@@ -372,15 +390,23 @@ export function buildWriterTicketInjection(
     );
   } else {
     const existingTurns = storyLog.readTurns(storyKey);
-    if (existingTurns.length > 0) {
-      for (const t of existingTurns.slice(-6)) {
+    let turnsForContext = existingTurns;
+    if (isChapterRewrite && ticket.chapterRewriteTask) {
+      const rwIdx = existingTurns.findIndex((t) => t.turnId === ticket.chapterRewriteTask!.turnId);
+      if (rwIdx >= 0) {
+        rewriteTargetOriginalText = existingTurns[rwIdx].narrative;
+        turnsForContext = existingTurns.slice(0, rwIdx);
+      }
+    }
+    if (turnsForContext.length > 0) {
+      for (const t of turnsForContext.slice(-6)) {
         if (t.userMessage) recentTurnTexts.push(t.userMessage);
         if (t.narrative) recentTurnTexts.push(t.narrative);
       }
-      const lastExistingTurn = existingTurns[existingTurns.length - 1];
+      const lastExistingTurn = turnsForContext[turnsForContext.length - 1];
       latestSceneAnchor = lastExistingTurn?.narrative || selectedGreetingRaw;
       resumedStoryBlock = storyLog.formatForForkResume(
-        existingTurns,
+        turnsForContext,
         card.name,
         config.userName || 'User',
         { maxContextTokens: 150_000, memoryPlugin: config.memoryPlugin },
@@ -451,7 +477,49 @@ export function buildWriterTicketInjection(
     }
   }
 
-  const chunks = splitIntoInjectChunks(bundle.systemMessage, 20480);
+  const extraTailBlocks: string[] = [];
+  const shelfStore = new CanonShelfStore(storage.rootDir);
+  const shelfSeries = shelfStore.listSeries();
+  if (shelfSeries.length > 0) {
+    extraTailBlocks.push(
+      `[📚 原著多本书架索引（可按需调用 \`canon_read\` 跨卷检索/精读，或 \`canon_save_summary\` 沉淀章节提要）]\n` +
+        shelfSeries
+          .map(
+            (s) =>
+              `- 《${s.title}》 | seriesId="${s.seriesId}" | 共 ${s.volumes.length} 卷（${s.volumes.reduce((n, v) => n + v.chapterCount, 0)} 章）${s.styleProfile ? ' | 已配五维文风卡' : ''}`,
+          )
+          .join('\n'),
+    );
+  }
+
+  if (isChapterRewrite && ticket.chapterRewriteTask) {
+    const rw = ticket.chapterRewriteTask;
+    const styleSeries = rw.canonSeriesId ? shelfStore.getSeries(rw.canonSeriesId) : null;
+    const styleText =
+      rw.styleGuidance?.trim() ||
+      (styleSeries?.styleProfile ? formatWorkStyleProfileBlock(styleSeries.styleProfile, styleSeries.title) : '');
+    extraTailBlocks.push(
+      [
+        `[✏️ Chapter Annotated Rewrite Brief · 第 #${rw.floorIndex} 楼/章 定向批注重写任务]`,
+        styleText ? `\n${styleText}\n` : '',
+        `### 原章节完整原稿（turnId="${rw.turnId}"）\n${rewriteTargetOriginalText.slice(0, 14000)}`,
+        `### 🎯 用户批注（指明保留项与修改点 · 最高优先级）\n${rw.keepAndFixNote}`,
+        `### 执行与提交铁律\n` +
+          `1. **严格保真保留项**：凡是用户在批注中要求保留的段落、对话、氛围或细节，必须原汁原味保留并平滑衔接；\n` +
+          `2. **精准修复问题项**：针对用户指出生硬、突兀、OOC 或需扩写的部分重写打磨，严禁前后文或设定打架；\n` +
+          `3. **原地覆盖提交**：完成后必须调用 \`call_mcp_tool(ServerName="tavern-in-agy_tavern-in-agy", ToolName="story_commit_turn", Arguments={ conversationId: "${targetConvId}", rewriteTurnId: "${rw.turnId}", rewriteNote: ${JSON.stringify(rw.keepAndFixNote.slice(0, 120))}, narrative: "..." })\` 原地替换本章（系统会自动备份旧版）；随后向主窗口仅回复 1 行中性回执（如 \`✦ 第 #${rw.floorIndex} 章已按批注重写完成\`）！`,
+      ]
+        .filter(Boolean)
+        .join('\n\n'),
+    );
+  }
+
+  const fullSystemText =
+    extraTailBlocks.length > 0
+      ? `${bundle.systemMessage}\n\n${extraTailBlocks.join('\n\n')}`
+      : bundle.systemMessage;
+
+  const chunks = splitIntoInjectChunks(fullSystemText, 20480);
   if (chunks.length === 0) {
     return {};
   }
