@@ -1119,6 +1119,59 @@ export function AppView() {
     }
   }
 
+  async function handleExportNovel(format: 'epub' | 'html' = 'epub') {
+    const app = appRef.current;
+    if (!app) return;
+    setStatusMsg(`正在打包导出 ${format.toUpperCase()}（自动清洗思维链与提取章节目录）...`);
+    try {
+      const res = await callAppTool(app, 'story_app_export_novel', {
+        format,
+        ...(windowConvIdRef.current ? { conversationId: windowConvIdRef.current } : {}),
+      });
+      if (res?.isError) {
+        const msg =
+          (res.content ?? [])
+            .map((c) => ('text' in c && typeof c.text === 'string' ? c.text : ''))
+            .join(' ') || '导出失败';
+        setStatusMsg(msg);
+        return;
+      }
+      const sc = res?.structuredContent as
+        | {
+            fileName?: string;
+            mimeType?: string;
+            base64Data?: string;
+            chapterCount?: number;
+            totalChars?: number;
+            savedPath?: string;
+          }
+        | undefined;
+      if (sc?.base64Data) {
+        try {
+          const binStr = window.atob(sc.base64Data);
+          const bytes = new Uint8Array(binStr.length);
+          for (let i = 0; i < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
+          const blob = new Blob([bytes], { type: sc.mimeType || 'application/epub+zip' });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = sc.fileName || `novel.${format}`;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+        } catch {
+          // Sandboxed desktop iframe may suppress <a download>; local disk copy is already saved!
+        }
+      }
+      setStatusMsg(
+        `📕 已保存《${sc?.fileName ?? ''}》（共 ${sc?.chapterCount ?? 0} 章 · ${sc?.totalChars ?? 0} 字）→ ${sc?.savedPath ?? 'exports/'}`,
+      );
+    } catch (err) {
+      setStatusMsg(`导出小说失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
   async function handleSlotImport(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -2428,6 +2481,7 @@ export function AppView() {
                       setShowAutoDirector(false);
                       await refreshBootstrap();
                     }}
+                    onExportNovel={handleExportNovel}
                     onStatusMsg={setStatusMsg}
                   />
                 ) : (
@@ -2749,6 +2803,16 @@ export function AppView() {
                       {confirmDeleteSlotId === (data.activeChatSlot || 'default') ? '确认删档？' : '🗑 删档'}
                     </button>
                   )}
+                {activeCard && (data.storyTurns?.length ?? 0) > 0 && (
+                  <button
+                    className="btn btn-xs"
+                    style={{ whiteSpace: 'nowrap' }}
+                    onClick={() => handleExportNovel('epub')}
+                    title="一键导出带章节目录树的标准 .epub 电子书（自动保存到 D:\文档\antigravity-anka\小说导出\ 并触发下载）"
+                  >
+                    📕 EPUB
+                  </button>
+                )}
                 {activeCard && (
                   <button
                     className="btn btn-xs"

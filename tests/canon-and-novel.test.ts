@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { CanonShelfStore } from '../src/core/canon-shelf.js';
+import { exportNovelAsEpub, exportNovelAsReaderHtml } from '../src/core/epub-exporter.js';
 import {
   buildAutoTurnMeta,
   createAutoRunState,
@@ -215,5 +216,47 @@ describe('CanonShelf Multi-Volume Engine, Style Profile & Novel Simulation Mode'
     const undone = storyLog.undoTurnRewrite(storyKey, ch1.turnId);
     expect(undone?.narrative).toContain('众人草草散去');
     expect(undone?.previousNarrative).toBeUndefined();
+  });
+
+  it('exports clean EPUB 3 (uncompressed mimetype + TOC) and standalone sidebar-TOC HTML reader', () => {
+    const turns = [
+      {
+        turnId: 't1',
+        index: 1,
+        narrative:
+          '<think_nya>先构思气氛</think_nya><game>## 第一章 · 雨夜截信\n\n茶寮外的雨下得极密。\n\n少女轻轻按住桌上的火漆密信。</game><summary>截获密信</summary><comment>手感不错</comment>',
+        createdAt: new Date().toISOString(),
+      },
+      {
+        turnId: 't2',
+        index: 2,
+        neutralBrief: '完成第2章：矿道暗影与同行约定',
+        narrative: '矿道深处传来低沉的风声。\n\n两人并肩走入火把照不到的暗影。',
+        createdAt: new Date().toISOString(),
+      },
+    ];
+
+    const epub = exportNovelAsEpub({
+      bookTitle: '测试推演录',
+      author: '测试作者',
+      turns,
+    });
+    expect(epub.chapters).toHaveLength(2);
+    expect(epub.chapters[0].title).toBe('第一章 · 雨夜截信');
+    expect(epub.chapters[1].title).toBe('第2章 · 矿道暗影与同行约定');
+    // Verify ZIP magic bytes PK\x03\x04 and uncompressed first entry `mimetype` + `application/epub+zip`
+    expect(epub.buffer.subarray(0, 4).toString('binary')).toBe('PK\x03\x04');
+    const headerAscii = epub.buffer.subarray(30, 80).toString('ascii');
+    expect(headerAscii.startsWith('mimetypeapplication/epub+zip')).toBe(true);
+    // Ensure CoT/comment tags were stripped from chapter paragraphs
+    expect(epub.chapters[0].paragraphs.join('\n')).not.toContain('先构思气氛');
+    expect(epub.chapters[0].paragraphs.join('\n')).not.toContain('手感不错');
+
+    const htmlRes = exportNovelAsReaderHtml({
+      bookTitle: '测试推演录',
+      turns,
+    });
+    expect(htmlRes.html).toContain('第一章 · 雨夜截信');
+    expect(htmlRes.html).toContain('href="#ch-2"');
   });
 });

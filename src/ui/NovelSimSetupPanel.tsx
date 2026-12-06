@@ -19,6 +19,7 @@ interface NovelSimSetupPanelProps {
   writerModel: 'inherit' | 'flash_lite' | 'flash' | 'pro';
   setWriterModel: (v: 'inherit' | 'flash_lite' | 'flash' | 'pro') => void;
   onStarted: () => Promise<void>;
+  onExportNovel?: (format: 'epub' | 'html') => void;
   onStatusMsg: (msg: string) => void;
 }
 
@@ -38,6 +39,7 @@ export function NovelSimSetupPanel({
   writerModel,
   setWriterModel,
   onStarted,
+  onExportNovel,
   onStatusMsg,
 }: NovelSimSetupPanelProps) {
   const [originMode, setOriginMode] = useState<'from_scratch' | 'canon_fork'>(
@@ -356,7 +358,19 @@ export function NovelSimSetupPanel({
         />
       </div>
 
-      <div className="row" style={{ justifyContent: 'flex-end' }}>
+      <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 }}>
+        <div style={{ display: 'flex', gap: 6 }}>
+          {onExportNovel && (
+            <>
+              <button type="button" className="btn btn-xs" onClick={() => onExportNovel('epub')} title="一键导出标准 EPUB 电子书（带完整章节目录树，同时落盘本地 小说导出/ 目录）">
+                📕 导出 EPUB（含目录）
+              </button>
+              <button type="button" className="btn btn-xs" onClick={() => onExportNovel('html')} title="导出带左侧悬浮目录树的单文件网页阅读器，双击即看">
+                🌐 导出带目录 HTML
+              </button>
+            </>
+          )}
+        </div>
         <button
           type="button"
           className="btn btn-primary"

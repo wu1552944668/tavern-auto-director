@@ -28,6 +28,7 @@ import { extractMemorySummary, resolveMemoryPluginConfig } from '../core/memory-
 import { closeDanglingCotTags } from '../core/regex-engine.js';
 import { rollAutoTurnEvent, rollDice } from '../core/dice-engine.js';
 import { CanonShelfStore, formatWorkStyleProfileBlock } from '../core/canon-shelf.js';
+import { exportNovelAsEpub, exportNovelAsReaderHtml } from '../core/epub-exporter.js';
 import {
   ForgeStore,
   applyCardFieldPatch,
@@ -5097,6 +5098,121 @@ registerAppAction(
     return {
       content: [{ type: 'text', text: 'restored' }],
       structuredContent: buildBootstrapPayload({ conversationId: targetConvId }),
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_export_novel',
+  {
+    title: 'Export Novel Playthrough as EPUB 3 or TOC HTML (With Local Disk Save)',
+    description: 'Exports the active slot chapters into a standard .epub e-book (with full TOC) or standalone sidebar-TOC .html reader, saving directly to local disk and returning base64 for browser download.',
+    inputSchema: {
+      format: z.enum(['epub', 'html']).optional(),
+      bookTitle: z.string().optional(),
+      includeOpening: z.boolean().optional(),
+      includeSummary: z.boolean().optional(),
+      conversationId: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ format, bookTitle, includeOpening, includeSummary, conversationId }) => {
+    const config = storage.getConfig();
+    const targetConvId = resolvePanelConversationId(conversationId) || DEFAULT_SESSION_ID;
+    const activeCtx = storage.resolveActiveContext(targetConvId, config);
+    const card = activeCtx.cardId ? storage.getCard(activeCtx.cardId) : null;
+    if (!card) {
+      return { content: [{ type: 'text', text: '当前未选择角色卡' }], isError: true };
+    }
+    const slotId = activeCtx.slotId || 'default';
+    const storyKey = resolveStoryKey(card.id, slotId);
+    const turns = storyLog.readTurns(storyKey);
+    if (turns.length === 0) {
+      return { content: [{ type: 'text', text: '当前存档还没有已生成的章节/楼层可导出' }], isError: true };
+    }
+
+    const allGreetings = [card.firstMessage, ...(card.alternateGreetings ?? [])];
+    const gIdx = Math.max(0, Math.min(Math.max(0, allGreetings.length - 1), config.activeGreetingIndices?.[storyKey] ?? 0));
+    const openingRaw = allGreetings[gIdx] ?? '';
+    const slotLabel = config.slotLabels?.[storyKey]?.trim();
+    const resolvedTitle =
+      bookTitle?.trim() ||
+      (slotLabel ? `${card.name} · ${slotLabel}` : card.name);
+    const safeName = resolvedTitle.replace(/[\\/:*?"<>|]/g, '_').slice(0, 80) || 'novel';
+    const fmt = format ?? 'epub';
+
+    let fileBuf: Buffer;
+    let ext: string;
+    let mimeType: string;
+    let chapterCount = 0;
+    let totalChars = 0;
+
+    if (fmt === 'html') {
+      const res = exportNovelAsReaderHtml({
+        bookTitle: resolvedTitle,
+        author: config.userName || 'Tavern Auto-Director',
+        opening: openingRaw,
+        includeOpeningAsPrologue: includeOpening ?? false,
+        includeChapterSummary: includeSummary ?? false,
+        turns,
+      });
+      fileBuf = Buffer.from(res.html, 'utf-8');
+      ext = 'html';
+      mimeType = 'text/html;charset=utf-8';
+      chapterCount = res.chapters.length;
+      totalChars = res.totalChars;
+    } else {
+      const res = exportNovelAsEpub({
+        bookTitle: resolvedTitle,
+        author: config.userName || 'Tavern Auto-Director',
+        opening: openingRaw,
+        includeOpeningAsPrologue: includeOpening ?? false,
+        includeChapterSummary: includeSummary ?? false,
+        turns,
+      });
+      fileBuf = res.buffer;
+      ext = 'epub';
+      mimeType = 'application/epub+zip';
+      chapterCount = res.chapters.length;
+      totalChars = res.totalChars;
+    }
+
+    const stamp = new Date().toISOString().slice(0, 10);
+    const fileName = `${safeName}_${chapterCount}章_${stamp}.${ext}`;
+    const savedPaths: string[] = [];
+
+    const primaryOutDir = path.join(storage.rootDir, 'exports');
+    fs.mkdirSync(primaryOutDir, { recursive: true });
+    const primaryPath = path.join(primaryOutDir, fileName);
+    fs.writeFileSync(primaryPath, fileBuf);
+    savedPaths.push(primaryPath);
+
+    // Also save to workspace `小说导出/` when available on this machine for 1-second access
+    const workspaceHint = 'D:/文档/antigravity-anka';
+    if (fs.existsSync(workspaceHint)) {
+      try {
+        const wsExportDir = path.join(workspaceHint, '小说导出');
+        fs.mkdirSync(wsExportDir, { recursive: true });
+        const wsPath = path.join(wsExportDir, fileName);
+        fs.writeFileSync(wsPath, fileBuf);
+        savedPaths.unshift(wsPath);
+      } catch {
+        // ignore if non-writable
+      }
+    }
+
+    return {
+      content: [{ type: 'text', text: `已导出《${resolvedTitle}》（${chapterCount} 章，${totalChars} 字）至 ${savedPaths[0]}` }],
+      structuredContent: {
+        ok: true,
+        fileName,
+        mimeType,
+        base64Data: fileBuf.toString('base64'),
+        chapterCount,
+        totalChars,
+        savedPath: savedPaths[0],
+        savedPaths,
+      },
     };
   },
 );
