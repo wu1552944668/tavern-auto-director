@@ -381,6 +381,13 @@ export function AppView() {
   const [draftUiScale, setDraftUiScale] = useState<number | null>(null);
   const [draftFontSize, setDraftFontSize] = useState<number | null>(null);
   const [confirmDeleteSlotId, setConfirmDeleteSlotId] = useState<string | null>(null);
+  const [hideImages, setHideImages] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('tavern_hide_images') === '1';
+    } catch {
+      return false;
+    }
+  });
   const [draftLineHeight, setDraftLineHeight] = useState<number | null>(null);
   const [authorsNoteDraft, setAuthorsNoteDraft] = useState<string>('');
   const [userNameDraft, setUserNameDraft] = useState<string>('');
@@ -1535,7 +1542,7 @@ export function AppView() {
   } as React.CSSProperties;
 
   return (
-    <div className="app-shell" style={shellStyle}>
+    <div className={`app-shell ${hideImages ? 'hide-images' : ''}`} style={shellStyle}>
       <MvuZodRuntimeHost
         runtimeRevision={runtimeRevision}
         onReadyChange={setRuntimeReady}
@@ -1744,6 +1751,7 @@ export function AppView() {
                       depth={allStoryTurns.length}
                       regexScripts={data.activeDisplayRegexScripts ?? []}
                       enableRegex={enableRegexBeautify}
+                      hideImages={hideImages}
                       proseBeautifierScripts={activeProseBeautifierScripts}
                       unknownTagMode={unknownTagMode}
                       charName={activeCard.name}
@@ -2061,6 +2069,7 @@ export function AppView() {
                         depth={depth}
                         regexScripts={data.activeDisplayRegexScripts ?? []}
                         enableRegex={enableRegexBeautify}
+                        hideImages={hideImages}
                         proseBeautifierScripts={activeProseBeautifierScripts}
                         allowSandboxIframe={depth < 10}
                         unknownTagMode={unknownTagMode}
@@ -2865,6 +2874,23 @@ export function AppView() {
               </div>
 
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5, alignItems: 'center' }}>
+                <button
+                  className={`btn btn-xs ${hideImages ? '' : 'btn-primary'}`}
+                  style={{ whiteSpace: 'nowrap' }}
+                  onClick={() => {
+                    const next = !hideImages;
+                    setHideImages(next);
+                    try {
+                      window.localStorage.setItem('tavern_hide_images', next ? '1' : '0');
+                    } catch {
+                      // ignore storage restriction
+                    }
+                    setStatusMsg(next ? '已开启无图纯净模式（隐藏侧边栏及楼层内所有图片）' : '已恢复显示图片');
+                  }}
+                  title="一键隐藏/显示侧边栏头像、正文插图与沙箱卡片图片（已持久化）"
+                >
+                  {hideImages ? '🙈 图：关' : '🖼️ 图：开'}
+                </button>
                 <button
                   className="btn btn-xs"
                   style={{ whiteSpace: 'nowrap' }}

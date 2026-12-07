@@ -785,3 +785,9 @@ body {
   color: #d4a373;
   border-color: rgba(212, 163, 115, 0.45);
 }
+
+.app-shell.hide-images img,
+.app-shell.hide-images picture,
+.app-shell.hide-images video {
+  display: none !important;
+}
