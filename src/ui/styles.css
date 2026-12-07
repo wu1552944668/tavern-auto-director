@@ -283,23 +283,23 @@ body {
 
 .tabs {
   display: grid;
-  grid-template-columns: repeat(6, minmax(0, 1fr));
-  gap: 4px;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 3px;
   background: var(--ink-header);
-  padding: 4px;
+  padding: 3px;
   border: 1px solid var(--ink-border);
   border-radius: 3px;
 }
 
 .tab-btn {
-  padding: 6px 2px;
+  padding: 5px 2px;
   border-radius: 2px;
   border: 1px solid transparent;
   background: transparent;
   color: var(--ink-text-muted);
   cursor: pointer;
   font-family: var(--font-serif);
-  font-size: 12px;
+  font-size: 11px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
