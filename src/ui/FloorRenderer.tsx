@@ -33,6 +33,7 @@ interface FloorRendererProps {
   depth: number;
   regexScripts: RegexScript[];
   enableRegex: boolean;
+  hideImages?: boolean;
   proseBeautifierScripts?: Array<{ name: string; content: string }>;
   /** Limits active sandbox iframes to recent floors (default true) so expanding 50+ floors stays lightweight */
   allowSandboxIframe?: boolean;
@@ -98,6 +99,7 @@ function InlineRegexWidget({
   onApiProxy,
   onExportFile,
   html,
+  hideImages,
   title,
   messageId,
   rawNarrative,
@@ -124,6 +126,7 @@ function InlineRegexWidget({
   onApiProxy?: SandboxApiProxy;
   onExportFile?: SandboxExportHandler;
   html: string;
+  hideImages?: boolean;
   title?: string;
   messageId: number;
   rawNarrative: string;
@@ -260,8 +263,8 @@ function InlineRegexWidget({
   }, [worldbooks]);
 
   const srcDoc = useMemo(
-    () =>
-      buildSandboxedSrcDoc(html, {
+    () => {
+      const doc = buildSandboxedSrcDoc(html, {
         ...cardContext,
         widgetId,
         charName,
@@ -277,10 +280,14 @@ function InlineRegexWidget({
         worldbookNames,
         charWorldbookName,
         regexScripts,
-      }),
+      });
+      if (!hideImages) return doc;
+      const hideCss = '<style>img,picture,video{display:none!important;}[style*="background-image"]{background-image:none!important;}</style>';
+      return doc.includes('</head>') ? doc.replace('</head>', `${hideCss}</head>`) : `${hideCss}${doc}`;
+    },
     // Intentionally keep statData out of srcDoc deps so live updates flow via postMessage without flickering
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [html, widgetId, charName, userName, messageId, rawNarrative, greetings?.length, activeGreetingIndex, cardContext],
+    [html, hideImages, widgetId, charName, userName, messageId, rawNarrative, greetings?.length, activeGreetingIndex, cardContext],
   );
 
   return (
@@ -443,6 +450,7 @@ export function FloorRenderer({
   depth,
   regexScripts,
   enableRegex,
+  hideImages,
   proseBeautifierScripts,
   allowSandboxIframe = true,
   onActivateWidgets,
@@ -585,6 +593,7 @@ export function FloorRenderer({
             onExportFile={onExportFile}
             key={`wid-${idx}`}
             html={seg.html}
+            hideImages={hideImages}
             title={seg.title}
             messageId={messageId}
             rawNarrative={cleanNarrative}
