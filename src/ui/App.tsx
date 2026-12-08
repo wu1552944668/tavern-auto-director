@@ -401,6 +401,9 @@ export function AppView() {
   const [editingSummaryTurnId, setEditingSummaryTurnId] = useState<string | null>(null);
   const [editingSummaryDraft, setEditingSummaryDraft] = useState<string>('');
   const [showAutoDirector, setShowAutoDirector] = useState<boolean>(false);
+  const [toolbarMenu, setToolbarMenu] = useState<'none' | 'slots' | 'jump'>('none');
+  const [jumpFloorInput, setJumpFloorInput] = useState<string>('');
+  const [highlightedFloor, setHighlightedFloor] = useState<number | null>(null);
   const [directorTab, setDirectorTab] = useState<'cruise' | 'novel' | 'chat'>('cruise');
   const [rewritingTurnId, setRewritingTurnId] = useState<string | null>(null);
   const [rewriteNoteDraft, setRewriteNoteDraft] = useState<string>('');
@@ -1799,7 +1802,15 @@ export function AppView() {
                 setStatusMsg(`已切换至第 ${wrapped + 1}/${allGreetings.length} 个开场白`);
               };
               return (
-                <div className="story-paper">
+                <div
+                  id="story-floor-0"
+                  className="story-paper"
+                  style={
+                    highlightedFloor === 0
+                      ? { boxShadow: '0 0 0 2px rgba(99,102,241,0.75)', transition: 'box-shadow 0.3s ease' }
+                      : undefined
+                  }
+                >
                   <div className="row">
                     <span className="muted">#0 · 开场白 · {activeCard.name}</span>
                     <div className="floor-actions floor-actions-visible">
@@ -1968,7 +1979,15 @@ export function AppView() {
                       {t.userMessage}
                     </div>
                   )}
-                  <div className="story-paper">
+                  <div
+                    id={`story-floor-${t.index}`}
+                    className="story-paper"
+                    style={
+                      highlightedFloor === t.index
+                        ? { boxShadow: '0 0 0 2px rgba(99,102,241,0.75)', transition: 'box-shadow 0.3s ease' }
+                        : undefined
+                    }
+                  >
                     <div className="row">
                       <span className="muted" style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
                         <span>
@@ -2901,111 +2920,288 @@ export function AppView() {
               </button>
             </div>
 
-            <div className="row" style={{ flexWrap: 'wrap', gap: 6 }}>
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5, alignItems: 'center' }}>
+            {toolbarMenu !== 'none' && (
+              <div
+                style={{
+                  border: '1px solid rgba(148,163,184,0.28)',
+                  borderRadius: 8,
+                  padding: '8px 10px',
+                  marginBottom: 6,
+                  background: 'rgba(15,23,42,0.88)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 8,
+                  fontSize: 12,
+                }}
+              >
+                {toolbarMenu === 'slots' && activeCard && (
+                  <>
+                    <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+                      <span style={{ fontWeight: 600 }}>💾 存档与导出</span>
+                      <button className="btn btn-xs" onClick={() => setToolbarMenu('none')}>
+                        收起
+                      </button>
+                    </div>
+                    {(data.chatSlots?.length ?? 0) > 0 && (
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5 }}>
+                        {(data.chatSlots ?? []).map((slot) => {
+                          const isCur = (data.activeChatSlot || 'default') === slot.slotId;
+                          return (
+                            <button
+                              key={slot.slotId}
+                              className={`btn btn-xs ${isCur ? 'btn-primary' : ''}`}
+                              onClick={() => {
+                                setConfirmDeleteSlotId(null);
+                                if (!isCur) {
+                                  callTool('story_app_switch_chat_slot', { slotId: slot.slotId }).then(() =>
+                                    setStatusMsg(`已切换至 ${slot.label}`),
+                                  );
+                                }
+                                setToolbarMenu('none');
+                              }}
+                            >
+                              {isCur ? '● ' : ''}
+                              {slot.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
+                      <button
+                        className="btn btn-xs"
+                        onClick={async () => {
+                          setConfirmDeleteSlotId(null);
+                          await callTool('story_app_new_chat_slot', {});
+                          setToolbarMenu('none');
+                          setStatusMsg('已开启新存档（旧记录完好保留，随时可切回）');
+                        }}
+                      >
+                        + 新存档
+                      </button>
+                      {(data.chatSlots?.length ?? 0) > 1 && (data.activeChatSlot || 'default') !== 'default' && (
+                        <button
+                          className={`btn btn-xs ${confirmDeleteSlotId === (data.activeChatSlot || 'default') ? 'btn-danger' : ''}`}
+                          onClick={async () => {
+                            const curSlot = data.activeChatSlot || 'default';
+                            if (confirmDeleteSlotId !== curSlot) {
+                              setConfirmDeleteSlotId(curSlot);
+                              window.setTimeout(() => {
+                                setConfirmDeleteSlotId((prev) => (prev === curSlot ? null : prev));
+                              }, 4000);
+                              return;
+                            }
+                            setConfirmDeleteSlotId(null);
+                            await callTool('story_app_delete_chat_slot', { slotId: curSlot });
+                            setToolbarMenu('none');
+                            setStatusMsg('已删除当前存档并切回默认存档');
+                          }}
+                        >
+                          {confirmDeleteSlotId === (data.activeChatSlot || 'default') ? '确认删档？' : '🗑 删当前存档'}
+                        </button>
+                      )}
+                      {(data.storyTurns?.length ?? 0) > 0 && (
+                        <button
+                          className="btn btn-xs"
+                          onClick={() => {
+                            setToolbarMenu('none');
+                            handleExportNovel('epub');
+                          }}
+                          title="一键导出带章节目录树的标准 .epub 电子书"
+                        >
+                          📕 导出 EPUB
+                        </button>
+                      )}
+                      <button
+                        className="btn btn-xs"
+                        onClick={() => {
+                          setToolbarMenu('none');
+                          handleExportSlot(data.activeChatSlot || 'default', 'bundle');
+                        }}
+                        title="导出当前存档完整备份（含 MVU 变量状态与全部楼层）"
+                      >
+                        ⬇ 导出存档
+                      </button>
+                      <label
+                        className="btn btn-xs"
+                        style={{ cursor: 'pointer', display: 'inline-flex', alignItems: 'center' }}
+                        title="导入 TavernInAGY 备份 .json 或 SillyTavern .jsonl 聊天记录为新存档"
+                      >
+                        ⬆ 导入存档
+                        <input
+                          type="file"
+                          accept=".json,.jsonl,application/json,text/plain"
+                          style={{ display: 'none' }}
+                          onChange={(e) => {
+                            setToolbarMenu('none');
+                            handleSlotImport(e);
+                          }}
+                        />
+                      </label>
+                    </div>
+                  </>
+                )}
+
+                {toolbarMenu === 'jump' && (() => {
+                  const maxFloor = allStoryTurns.length;
+                  const jumpToFloor = (targetIdx: number) => {
+                    const clamped = Math.max(0, Math.min(maxFloor, Math.floor(targetIdx)));
+                    if (clamped > 0 && allStoryTurns.length - shownTurnsCount >= clamped) {
+                      setShownTurnsCount(allStoryTurns.length);
+                    }
+                    setToolbarMenu('none');
+                    setHighlightedFloor(clamped);
+                    window.setTimeout(() => {
+                      const el = document.getElementById(`story-floor-${clamped}`);
+                      if (el) {
+                        el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                        setStatusMsg(`已跳转至第 #${clamped} 楼`);
+                      } else if (clamped === maxFloor) {
+                        chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+                      }
+                    }, 50);
+                    window.setTimeout(() => {
+                      setHighlightedFloor((prev) => (prev === clamped ? null : prev));
+                    }, 1800);
+                  };
+                  return (
+                    <>
+                      <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+                        <span style={{ fontWeight: 600 }}>📍 跳转楼层（#0 ~ #{maxFloor}）</span>
+                        <button className="btn btn-xs" onClick={() => setToolbarMenu('none')}>
+                          收起
+                        </button>
+                      </div>
+                      <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                        <input
+                          type="number"
+                          className="input"
+                          min={0}
+                          max={maxFloor}
+                          placeholder={`输入 0~${maxFloor}`}
+                          value={jumpFloorInput}
+                          onChange={(e) => setJumpFloorInput(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              const n = Number(jumpFloorInput);
+                              if (Number.isFinite(n) && jumpFloorInput.trim() !== '') {
+                                jumpToFloor(n);
+                                setJumpFloorInput('');
+                              }
+                            }
+                          }}
+                          style={{ width: 100, padding: '3px 7px', fontSize: 12, height: 26 }}
+                        />
+                        <button
+                          className="btn btn-xs btn-primary"
+                          onClick={() => {
+                            const n = Number(jumpFloorInput);
+                            if (Number.isFinite(n) && jumpFloorInput.trim() !== '') {
+                              jumpToFloor(n);
+                              setJumpFloorInput('');
+                            }
+                          }}
+                        >
+                          跳转
+                        </button>
+                        <button className="btn btn-xs" onClick={() => jumpToFloor(0)}>
+                          ⬆ 顶楼 (#0)
+                        </button>
+                        <button className="btn btn-xs" onClick={() => jumpToFloor(maxFloor)}>
+                          ⬇ 最新 (#{maxFloor})
+                        </button>
+                      </div>
+                      <div
+                        style={{
+                          maxHeight: 150,
+                          overflowY: 'auto',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: 3,
+                          borderTop: '1px solid rgba(148,163,184,0.16)',
+                          paddingTop: 6,
+                        }}
+                      >
+                        <button
+                          className="btn btn-xs"
+                          style={{ textAlign: 'left', justifyContent: 'flex-start', opacity: 0.9 }}
+                          onClick={() => jumpToFloor(0)}
+                        >
+                          #0 · 开场白 · {activeCard?.name ?? '角色'}
+                        </button>
+                        {allStoryTurns.map((t) => {
+                          const rawPreview = (t.neutralBrief || t.narrative || '')
+                            .replace(/<[^>]+>/g, ' ')
+                            .replace(/\s+/g, ' ')
+                            .trim();
+                          const snippet = rawPreview.length > 28 ? `${rawPreview.slice(0, 28)}…` : rawPreview || '（无正文预览）';
+                          return (
+                            <button
+                              key={t.turnId}
+                              className="btn btn-xs"
+                              style={{
+                                textAlign: 'left',
+                                justifyContent: 'flex-start',
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                                whiteSpace: 'nowrap',
+                              }}
+                              onClick={() => jumpToFloor(t.index)}
+                            >
+                              #{t.index} · {snippet}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </>
+                  );
+                })()}
+              </div>
+            )}
+
+            <div
+              className="row"
+              style={{ flexWrap: 'nowrap', gap: 4, alignItems: 'center', justifyContent: 'space-between', overflowX: 'auto' }}
+            >
+              <div style={{ display: 'flex', flexWrap: 'nowrap', gap: 4, alignItems: 'center' }}>
                 <button
                   className={`btn btn-xs ${showAutoDirector ? 'btn-primary' : ''}`}
-                  onClick={() => setShowAutoDirector((v) => !v)}
-                  title="展开/收起导演控制台（对话导演参谋、故事基调、专属事件池、自动推进与一键回滚）"
+                  style={{ whiteSpace: 'nowrap', padding: '3px 7px' }}
+                  onClick={() => {
+                    setToolbarMenu('none');
+                    setShowAutoDirector((v) => !v);
+                  }}
+                  title="展开/收起导演控制台（对话导演参谋、小说推演、自动推进与回滚）"
                 >
-                  🎬 导演控制台
+                  🎬 导演
                 </button>
-                {activeCard && (data.chatSlots?.length ?? 0) > 0 && (
-                  <select
-                    className="input"
-                    style={{ padding: '2px 6px', fontSize: 11, height: 24, width: 'auto', minWidth: 96 }}
-                    value={data.activeChatSlot || 'default'}
-                    onChange={(e) => {
-                      setConfirmDeleteSlotId(null);
-                      callTool('story_app_switch_chat_slot', { slotId: e.target.value }).then(() =>
-                        setStatusMsg('已切换至选定存档'),
-                      );
+                {activeCard && (
+                  <button
+                    className={`btn btn-xs ${toolbarMenu === 'slots' ? 'btn-primary' : ''}`}
+                    style={{ whiteSpace: 'nowrap', padding: '3px 7px' }}
+                    onClick={() => {
+                      setShowAutoDirector(false);
+                      setToolbarMenu((m) => (m === 'slots' ? 'none' : 'slots'));
                     }}
-                    title="切换该角色卡的历史聊天存档（旧记录全部保留）"
+                    title="存档切换、新建/删档、导出 EPUB 与备份导入导出"
                   >
-                    {(data.chatSlots ?? []).map((slot) => (
-                      <option key={slot.slotId} value={slot.slotId}>
-                        {slot.label}
-                      </option>
-                    ))}
-                  </select>
-                )}
-                {activeCard && (
-                  <button
-                    className="btn btn-xs"
-                    style={{ whiteSpace: 'nowrap' }}
-                    onClick={async () => {
-                      setConfirmDeleteSlotId(null);
-                      await callTool('story_app_new_chat_slot', {});
-                      setStatusMsg('已开启新存档（旧记录完好保留，随时可在下拉栏切回）');
-                    }}
-                    title="保留旧聊天记录，新建一个干净存档并重置初始状态"
-                  >
-                    + 新存档
+                    💾 {(data.chatSlots ?? []).find((s) => s.slotId === (data.activeChatSlot || 'default'))?.label ?? '存档'} ▾
                   </button>
-                )}
-                {activeCard &&
-                  (data.chatSlots?.length ?? 0) > 1 &&
-                  (data.activeChatSlot || 'default') !== 'default' && (
-                    <button
-                      className={`btn btn-xs ${confirmDeleteSlotId === (data.activeChatSlot || 'default') ? 'btn-danger' : ''}`}
-                      style={{ whiteSpace: 'nowrap' }}
-                      onClick={async () => {
-                        const curSlot = data.activeChatSlot || 'default';
-                        if (confirmDeleteSlotId !== curSlot) {
-                          setConfirmDeleteSlotId(curSlot);
-                          window.setTimeout(() => {
-                            setConfirmDeleteSlotId((prev) => (prev === curSlot ? null : prev));
-                          }, 4000);
-                          return;
-                        }
-                        setConfirmDeleteSlotId(null);
-                        await callTool('story_app_delete_chat_slot', { slotId: curSlot });
-                        setStatusMsg('已删除当前存档并切回默认存档');
-                      }}
-                      title="删除当前选中的非默认存档（点击两次确认，防误删）"
-                    >
-                      {confirmDeleteSlotId === (data.activeChatSlot || 'default') ? '确认删档？' : '🗑 删档'}
-                    </button>
-                  )}
-                {activeCard && (data.storyTurns?.length ?? 0) > 0 && (
-                  <button
-                    className="btn btn-xs"
-                    style={{ whiteSpace: 'nowrap' }}
-                    onClick={() => handleExportNovel('epub')}
-                    title="一键导出带章节目录树的标准 .epub 电子书（自动保存到 D:\文档\antigravity-anka\小说导出\ 并触发下载）"
-                  >
-                    📕 EPUB
-                  </button>
-                )}
-                {activeCard && (
-                  <button
-                    className="btn btn-xs"
-                    style={{ whiteSpace: 'nowrap' }}
-                    onClick={() => handleExportSlot(data.activeChatSlot || 'default', 'bundle')}
-                    title="导出当前存档完整备份（含 MVU 变量状态与全部楼层）"
-                  >
-                    ⬇ 导出
-                  </button>
-                )}
-                {activeCard && (
-                  <label
-                    className="btn btn-xs"
-                    style={{ whiteSpace: 'nowrap', cursor: 'pointer', display: 'inline-flex', alignItems: 'center' }}
-                    title="导入 TavernInAGY 备份 .json 或 SillyTavern .jsonl 聊天记录为新存档"
-                  >
-                    ⬆ 导入
-                    <input
-                      type="file"
-                      accept=".json,.jsonl,application/json,text/plain"
-                      style={{ display: 'none' }}
-                      onChange={handleSlotImport}
-                    />
-                  </label>
                 )}
                 <button
+                  className={`btn btn-xs ${toolbarMenu === 'jump' ? 'btn-primary' : ''}`}
+                  style={{ whiteSpace: 'nowrap', padding: '3px 7px' }}
+                  onClick={() => {
+                    setShowAutoDirector(false);
+                    setToolbarMenu((m) => (m === 'jump' ? 'none' : 'jump'));
+                  }}
+                  title="输入楼层号或从目录快速跳转到任意楼层（#0 ~ 最新楼层）"
+                >
+                  📍 跳楼
+                </button>
+                <button
                   className="btn btn-xs"
-                  style={{ whiteSpace: 'nowrap' }}
+                  style={{ whiteSpace: 'nowrap', padding: '3px 7px' }}
                   disabled={Boolean(pendingSend) || (data.storyTurns?.length ?? 0) === 0}
                   onClick={async () => {
                     const turns = data.storyTurns ?? [];
@@ -3025,14 +3221,14 @@ export function AppView() {
                   }}
                   title="撤回最新一楼并将原指令填回输入框，方便微调后按 Enter 手动重发"
                 >
-                  ↻ 重Roll本楼
+                  ↻ 重Roll
                 </button>
               </div>
 
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5, alignItems: 'center' }}>
+              <div style={{ display: 'flex', flexWrap: 'nowrap', gap: 4, alignItems: 'center' }}>
                 <button
                   className={`btn btn-xs ${hideImages ? '' : 'btn-primary'}`}
-                  style={{ whiteSpace: 'nowrap' }}
+                  style={{ whiteSpace: 'nowrap', padding: '3px 7px' }}
                   onClick={() => {
                     const next = !hideImages;
                     setHideImages(next);
@@ -3045,11 +3241,11 @@ export function AppView() {
                   }}
                   title="一键隐藏/显示侧边栏头像、正文插图与沙箱卡片图片（已持久化）"
                 >
-                  {hideImages ? '🙈 图：关' : '🖼️ 图：开'}
+                  {hideImages ? '🙈 图关' : '🖼️ 图开'}
                 </button>
                 <button
                   className="btn btn-xs"
-                  style={{ whiteSpace: 'nowrap' }}
+                  style={{ whiteSpace: 'nowrap', padding: '3px 7px' }}
                   onClick={() =>
                     callTool('story_app_update_config', {
                       enableRegexBeautify: !enableRegexBeautify,
@@ -3057,7 +3253,7 @@ export function AppView() {
                   }
                   title="切换预设/角色卡正则美化与原始正文（已持久化）"
                 >
-                  {enableRegexBeautify ? '正则：开' : '正则：关'}
+                  {enableRegexBeautify ? '正则开' : '正则关'}
                 </button>
               </div>
             </div>
