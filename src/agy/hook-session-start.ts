@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { isDirectMain } from './is-direct-main.js';
 import { TavernStorage, resolveDataDir } from '../core/storage.js';
 import {
   assembleSessionStart,
@@ -685,11 +685,7 @@ async function main(): Promise<void> {
   process.stdout.write(JSON.stringify(result));
 }
 
-const isDirectMain =
-  typeof process.argv[1] === 'string' &&
-  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
-
-if (isDirectMain) {
+if (isDirectMain(import.meta.url)) {
   main().catch(() => {
     // Never crash the agent loop on hook error; fail open cleanly
     process.stdout.write(JSON.stringify({}));

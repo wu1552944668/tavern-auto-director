@@ -2,6 +2,7 @@ import React, { useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef
 import { normalizeScriptButtons } from '../core/helper-scripts';
 import type { ScriptInjectedPrompt, TavernHelperScriptButton } from '../core/types';
 import { replyToApiProxy, type SandboxApiProxy } from './sandbox-api-proxy';
+import { stableStringify } from './stable-json';
 import type { SandboxExportHandler } from './export-bridge';
 import {
   buildHelperScriptsStageHtml,
@@ -173,7 +174,7 @@ export function MvuZodRuntimeHost({
       } else if (msg.type === 'tavern:settlementPreview' && msg.statData && typeof msg.statData === 'object') {
         onSettlementPreview?.(msg.statData, msg.scope);
       } else if (msg.type === 'tavern:updateStat' && msg.statData && typeof msg.statData === 'object') {
-        const nextJson = JSON.stringify(msg.statData);
+        const nextJson = stableStringify(msg.statData);
         if (msg.scope?.messageVariables || nextJson !== lastPushedJsonRef.current) {
           lastPushedJsonRef.current = nextJson;
           onUpdateStatData(msg.statData as Record<string, unknown>, msg.scope);
@@ -250,7 +251,7 @@ export function MvuZodRuntimeHost({
 
   useEffect(() => {
     if (!scriptsSignature || !iframeLoadedRef.current) return;
-    const curJson = JSON.stringify(statData ?? {});
+    const curJson = stableStringify(statData ?? {});
     const turnCountChanged = lastTurnIndex !== prevTurnIndexRef.current;
     const scopeChanged = scopeKey !== prevScopeRef.current;
     prevTurnIndexRef.current = lastTurnIndex;
@@ -288,7 +289,7 @@ export function MvuZodRuntimeHost({
 
   const srcDoc = useMemo(() => {
     if (!frontend || enabledScripts.length === 0) return '';
-    bakedStatJsonRef.current = JSON.stringify(statData ?? {});
+    bakedStatJsonRef.current = stableStringify(statData ?? {});
     const html = buildHelperScriptsStageHtml(enabledScripts);
     return buildSandboxedSrcDoc(html, {
       helperRuntime: true,
@@ -329,7 +330,7 @@ export function MvuZodRuntimeHost({
         prevTurnIndexRef.current = lastTurnIndex;
         prevScopeRef.current = scopeKey;
         const latest = latestStatDataRef.current;
-        const curJson = JSON.stringify(latest ?? {});
+        const curJson = stableStringify(latest ?? {});
         // Only push statSync if state changed since srcDoc was baked; otherwise record baked baseline
         // so stale onLoad snapshots never rebound over newer state.
         if (turnCountChanged || scopeChanged || (curJson !== bakedStatJsonRef.current && curJson !== lastPushedJsonRef.current)) {

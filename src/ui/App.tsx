@@ -17,6 +17,8 @@ import {
 } from './sandbox-shim';
 import { buildChatRows, type ChatRowTarget } from './chat-rows';
 import { callAppTool } from './app-rpc';
+import { createWorldbookWriteQueue } from './worldbook-write-queue';
+import { stableStringify } from './stable-json';
 import { ForgeConsoleTab } from './ForgeConsoleTab';
 import { InlineCardEditor, type ActiveCardDetail } from './InlineCardEditor';
 import type { CanonSeriesSummaryItem } from './CanonShelfPanel';
@@ -1302,7 +1304,11 @@ export function AppView() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [enabledHelperSig]);
 
+  const lastStatSaveJsonRef = useRef<string>('');
   const handleSilentStatUpdate = useCallback((nextStat: Record<string, unknown>) => {
+    const serialized = stableStringify(nextStat ?? {});
+    if (serialized === lastStatSaveJsonRef.current) return;
+    lastStatSaveJsonRef.current = serialized;
     callTool('story_app_set_stat_data', { statData: nextStat });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -1334,12 +1340,119 @@ export function AppView() {
     [],
   );
 
+  const activeCardKey = data?.config.activeCardId ?? '';
+  const persistWorldbookBatchRef = useRef<
+    (batch: { bookName: string; entries: SandboxWorldbookEntry[]; allowEmpty: boolean; cardId: string }) => Promise<void>
+  >(async () => {});
+
+  persistWorldbookBatchRef.current = async ({ bookName, entries, allowEmpty, cardId }) => {
+    const app = appRef.current;
+    if (!app) return;
+    try {
+      const payload: Record<string, unknown> = {
+        bookName,
+        entries,
+        allowEmpty,
+        cardId,
+        receiptOnly: true,
+      };
+      if (windowConvIdRef.current) payload.conversationId = windowConvIdRef.current;
+      const res = await callAppTool(app, 'story_app_replace_worldbook_entries', payload);
+      if (res?.isError) {
+        const errText =
+          (res.content ?? [])
+            .map((c) => ('text' in c && typeof c.text === 'string' ? c.text : ''))
+            .filter(Boolean)
+            .join(' ') || '未知工具错误';
+        setStatusMsg(`操作失败: ${errText}`);
+        return;
+      }
+      const receipt = res?.structuredContent as
+        | {
+            saved?: boolean;
+            changed?: boolean;
+            bookName?: string;
+            bookId?: string;
+            embeddedCardId?: string;
+            entryCount?: number;
+            constantCount?: number;
+            embeddedEntries?: EmbeddedLoreEntrySummary[];
+          }
+        | undefined;
+      if (receipt?.changed === false) return;
+      if (receipt?.saved) {
+        setData((current) => {
+          if (!current) return current;
+          if (receipt.embeddedCardId) {
+            return {
+              ...current,
+              cards: current.cards.map((card) =>
+                card.id === receipt.embeddedCardId
+                  ? {
+                      ...card,
+                      embeddedLorebookCount: receipt.entryCount ?? card.embeddedLorebookCount,
+                      embeddedLorebookEntries: receipt.embeddedEntries ?? card.embeddedLorebookEntries,
+                    }
+                  : card,
+              ),
+            };
+          }
+          if (receipt.bookId) {
+            return {
+              ...current,
+              lorebooks: current.lorebooks.map((book) =>
+                book.id === receipt.bookId
+                  ? {
+                      ...book,
+                      entryCount: receipt.entryCount ?? book.entryCount,
+                      constantCount: receipt.constantCount ?? book.constantCount,
+                    }
+                  : book,
+              ),
+            };
+          }
+          return current;
+        });
+      }
+    } catch (err) {
+      setStatusMsg(`操作失败: ${String(err)}`);
+    }
+  };
+
+  const worldbookWriteQueue = useMemo(
+    () =>
+      createWorldbookWriteQueue<SandboxWorldbookEntry>(
+        (batch) => persistWorldbookBatchRef.current(batch),
+        64,
+      ),
+    [],
+  );
+
+  useEffect(() => {
+    const onPageHide = () => worldbookWriteQueue.flush();
+    window.addEventListener('pagehide', onPageHide);
+    return () => {
+      window.removeEventListener('pagehide', onPageHide);
+      worldbookWriteQueue.dispose();
+    };
+  }, [worldbookWriteQueue]);
+
+  useEffect(() => {
+    return () => {
+      worldbookWriteQueue.flush();
+    };
+  }, [activeCardKey, worldbookWriteQueue]);
+
   const handleReplaceWorldbook = useCallback(
     (bookName: string, entries: SandboxWorldbookEntry[], allowEmpty?: boolean) => {
-      callTool('story_app_replace_worldbook_entries', { bookName, entries, allowEmpty });
-      // eslint-disable-next-line react-hooks/exhaustive-deps
+      worldbookWriteQueue.enqueue({
+        bookName,
+        entries,
+        allowEmpty: Boolean(allowEmpty),
+        cardId: activeCardKey,
+      });
     },
-    [],
+    [activeCardKey, worldbookWriteQueue],
   );
 
   const emptySnapshotsRef = useRef<Map<string, Record<string, unknown> | null>>(new Map());

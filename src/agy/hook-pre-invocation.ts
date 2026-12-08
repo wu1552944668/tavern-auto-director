@@ -1,5 +1,4 @@
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { isDirectMain } from './is-direct-main.js';
 import { TavernStorage, resolveDataDir } from '../core/storage.js';
 import {
   assemblePreInvocation,
@@ -695,11 +694,7 @@ async function main(): Promise<void> {
   process.stdout.write(JSON.stringify(result));
 }
 
-const isDirectMain =
-  typeof process.argv[1] === 'string' &&
-  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
-
-if (isDirectMain) {
+if (isDirectMain(import.meta.url)) {
   main().catch(() => {
     process.stdout.write(JSON.stringify({}));
   });

@@ -2,9 +2,11 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
+import { isDirectMain } from './is-direct-main.js';
 import { TavernStorage } from '../core/storage.js';
 import { parseCharacterCardJson, parseCharacterCardPng } from '../core/card-parser.js';
 import { parsePresetJson } from '../core/preset-parser.js';
@@ -511,7 +513,7 @@ function buildBootstrapPayload(opts?: {
   };
 }
 
-const server = new McpServer({
+export const server = new McpServer({
   name: 'tavern-in-agy',
   version: '0.8.3',
 });
@@ -2853,35 +2855,78 @@ registerAppAction(
       bookName: z.string(),
       entries: z.array(z.record(z.string(), z.unknown())),
       allowEmpty: z.boolean().optional(),
+      cardId: z.string().optional(),
+      receiptOnly: z.boolean().optional(),
       conversationId: z.string().optional(),
     },
     _meta: APP_ONLY_META,
   },
-  async ({ bookName, entries, allowEmpty, conversationId }) => {
+  async ({ bookName, entries, allowEmpty, cardId, receiptOnly, conversationId }) => {
     const config = storage.getConfig();
     const activeCtx = storage.resolveActiveContext(conversationId, config);
-    const normalizedEntries = entries.map((e, idx) => normalizeSandboxEntryToLorebookEntry(e, idx));
+    if (cardId !== undefined && (activeCtx.cardId ?? '') !== cardId) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: '角色已切换，已取消过期的世界书写入' }],
+      };
+    }
     const card = activeCtx.cardId ? storage.getCard(activeCtx.cardId) : null;
-    if (
+    const isEmbeddedMatch = Boolean(
       bookName &&
-      card?.embeddedLorebook &&
-      (card.embeddedLorebook.name === bookName || card.embeddedLorebook.id === bookName)
-    ) {
+        card?.embeddedLorebook &&
+        (card.embeddedLorebook.name === bookName || card.embeddedLorebook.id === bookName),
+    );
+    const allBooks = isEmbeddedMatch ? [] : storage.listLorebooks();
+    const matched = isEmbeddedMatch ? undefined : allBooks.find((b) => b.name === bookName || b.id === bookName);
+    const previous = isEmbeddedMatch ? (card?.embeddedLorebook?.entries ?? []) : (matched?.entries ?? []);
+    const byUid = new Map(previous.map((e) => [e.uid, e]));
+    const normalizedEntries = JSON.parse(
+      JSON.stringify(
+        entries.map((e, idx) => {
+          const normalized = normalizeSandboxEntryToLorebookEntry(e, idx);
+          const prior = byUid.get(normalized.uid);
+          return { ...prior, ...normalized };
+        }),
+      ),
+    ) as Lorebook['entries'];
+
+    if (isEmbeddedMatch && card?.embeddedLorebook) {
       if (normalizedEntries.length === 0 && card.embeddedLorebook.entries.length > 0 && allowEmpty !== true) {
         return {
           isError: true,
           content: [{ type: 'text', text: `refused to wipe non-empty embedded worldbook ${card.embeddedLorebook.name} without allowEmpty=true` }],
         };
       }
-      card.embeddedLorebook.entries = normalizedEntries;
-      storage.saveCard(card);
+      const changed = !isDeepStrictEqual(card.embeddedLorebook.entries, normalizedEntries);
+      if (changed) {
+        card.embeddedLorebook.entries = normalizedEntries;
+        storage.saveCard(card);
+      }
+      const constantCount = normalizedEntries.filter((e) => e.constant && e.enabled).length;
       return {
-        content: [{ type: 'text', text: `updated embedded worldbook ${card.embeddedLorebook.name}` }],
-        structuredContent: buildBootstrapPayload({ conversationId }),
+        content: [{ type: 'text', text: `${changed ? 'updated' : 'unchanged'} embedded worldbook ${card.embeddedLorebook.name}` }],
+        structuredContent: receiptOnly
+          ? {
+              saved: true,
+              changed,
+              bookName: card.embeddedLorebook.name,
+              embeddedCardId: card.id,
+              entryCount: normalizedEntries.length,
+              constantCount,
+              embeddedEntries: changed
+                ? normalizedEntries.map((e) => ({
+                    uid: e.uid,
+                    comment: e.comment,
+                    keys: e.keys,
+                    constant: e.constant,
+                    enabled: e.enabled,
+                    order: e.order,
+                  }))
+                : undefined,
+            }
+          : buildBootstrapPayload({ conversationId }),
       };
     }
-    const allBooks = storage.listLorebooks();
-    const matched = allBooks.find((b) => b.name === bookName || b.id === bookName);
     if (matched) {
       if (normalizedEntries.length === 0 && matched.entries.length > 0 && allowEmpty !== true) {
         return {
@@ -2889,11 +2934,24 @@ registerAppAction(
           content: [{ type: 'text', text: `refused to wipe non-empty worldbook ${matched.name} without allowEmpty=true` }],
         };
       }
-      matched.entries = normalizedEntries;
-      storage.saveLorebook(matched);
+      const changed = !isDeepStrictEqual(matched.entries, normalizedEntries);
+      if (changed) {
+        matched.entries = normalizedEntries;
+        storage.saveLorebook(matched);
+      }
+      const constantCount = normalizedEntries.filter((e) => e.constant && e.enabled).length;
       return {
-        content: [{ type: 'text', text: `updated worldbook ${matched.name}` }],
-        structuredContent: buildBootstrapPayload({ conversationId }),
+        content: [{ type: 'text', text: `${changed ? 'updated' : 'unchanged'} worldbook ${matched.name}` }],
+        structuredContent: receiptOnly
+          ? {
+              saved: true,
+              changed,
+              bookName: matched.name,
+              bookId: matched.id,
+              entryCount: normalizedEntries.length,
+              constantCount,
+            }
+          : buildBootstrapPayload({ conversationId }),
       };
     }
     return {
@@ -3886,11 +3944,12 @@ registerAppAction(
     description: 'Persist stat_data changes triggered by a card frontend or TavernHelper shim.',
     inputSchema: {
       statData: z.record(z.unknown()),
+      receiptOnly: z.boolean().optional(),
       conversationId: z.string().optional(),
     },
     _meta: APP_ONLY_META,
   },
-  async ({ statData, conversationId }) => {
+  async ({ statData, receiptOnly, conversationId }) => {
     const config = storage.getConfig();
     const ctx = storage.resolveActiveContext(conversationId, config);
     const targetSessionId =
@@ -3898,11 +3957,13 @@ registerAppAction(
         ? conversationId
         : DEFAULT_SESSION_ID;
     const session = storage.getSession(targetSessionId);
-    session.statData = statData;
-    storage.saveSession(session);
+    if (!isDeepStrictEqual(session.statData ?? {}, statData)) {
+      session.statData = statData;
+      storage.saveSession(session);
+    }
     return {
       content: [{ type: 'text', text: 'stat_data saved' }],
-      structuredContent: buildBootstrapPayload({ conversationId }),
+      structuredContent: receiptOnly ? { statData } : buildBootstrapPayload({ conversationId }),
     };
   },
 );
@@ -5222,7 +5283,9 @@ async function main() {
   await server.connect(transport);
 }
 
-main().catch((err) => {
-  console.error('TavernInAGY MCP server error:', err);
-  process.exit(1);
-});
+if (isDirectMain(import.meta.url)) {
+  main().catch((err) => {
+    console.error('TavernInAGY MCP server error:', err);
+    process.exit(1);
+  });
+}
