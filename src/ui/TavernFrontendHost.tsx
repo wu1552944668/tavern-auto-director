@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type { TavernHelperScript } from '../core/types';
 import { replyToApiProxy, type SandboxApiProxy } from './sandbox-api-proxy';
 import type { SandboxExportHandler } from './export-bridge';
+import { applyHideImagesToSrcDoc } from './FloorRenderer';
 import {
   buildSandboxedSrcDoc,
   normalizeSandboxMessageOps,
@@ -44,6 +45,7 @@ interface TavernFrontendHostProps {
   chatSlot?: string;
   activeGreetingIndex?: number;
   helperRuntimeReady?: boolean;
+  hideImages?: boolean;
   onRestartHelperRuntime?: () => void;
   onApiProxy?: SandboxApiProxy;
   onExportFile?: SandboxExportHandler;
@@ -66,6 +68,7 @@ export function TavernFrontendHost({
   chatSlot,
   activeGreetingIndex,
   helperRuntimeReady = false,
+  hideImages = false,
   onRestartHelperRuntime,
   onApiProxy,
   onExportFile,
@@ -206,29 +209,32 @@ export function TavernFrontendHost({
 
   const srcDoc = useMemo(() => {
     if (!previewOpen || !templateHtml) return '';
-    return buildSandboxedSrcDoc(templateHtml, {
-      widgetId,
-      currentMessageId: previewFloor,
-      currentNarrative: sampleFloor ? '' : undefined,
-      cardId: frontend.cardId,
-      charName: frontend.cardName,
-      userName,
-      chatSlot,
-      activeGreetingIndex,
-      statData,
-      scopedVariables,
-      storyTurns,
-      customExtensions: frontend.customExtensions,
-      worldbooks: frontend.worldbooks,
-      worldbookNames: frontend.worldbookNames,
-      charWorldbookName: frontend.charWorldbookName,
-      charData: frontend.charData,
-      regexScripts,
-    });
+    return applyHideImagesToSrcDoc(
+      buildSandboxedSrcDoc(templateHtml, {
+        widgetId,
+        currentMessageId: previewFloor,
+        currentNarrative: sampleFloor ? '' : undefined,
+        cardId: frontend.cardId,
+        charName: frontend.cardName,
+        userName,
+        chatSlot,
+        activeGreetingIndex,
+        statData,
+        scopedVariables,
+        storyTurns,
+        customExtensions: frontend.customExtensions,
+        worldbooks: frontend.worldbooks,
+        worldbookNames: frontend.worldbookNames,
+        charWorldbookName: frontend.charWorldbookName,
+        charData: frontend.charData,
+        regexScripts,
+      }),
+      hideImages,
+    );
     // Intentionally depend on primitive cardId/cardName rather than the whole frontend object so
     // live worldbook updates flow via postMessage('tavern:worldbookSync') without reloading the iframe.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [previewOpen, previewRevision, templateHtml, frontend.cardId, frontend.cardName, frontend.presetId, widgetId, userName, chatSlot, activeGreetingIndex, previewFloor, sampleFloor]);
+  }, [previewOpen, previewRevision, hideImages, templateHtml, frontend.cardId, frontend.cardName, frontend.presetId, widgetId, userName, chatSlot, activeGreetingIndex, previewFloor, sampleFloor]);
 
   return (
     <div className="card-box">

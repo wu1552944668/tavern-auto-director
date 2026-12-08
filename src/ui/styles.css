@@ -788,6 +788,11 @@ body {
 
 .app-shell.hide-images img,
 .app-shell.hide-images picture,
-.app-shell.hide-images video {
+.app-shell.hide-images video,
+.app-shell.hide-images svg image {
   display: none !important;
+}
+
+.app-shell.hide-images [style*="url("] {
+  background-image: none !important;
 }

@@ -4411,6 +4411,7 @@ export function AppView() {
                   <TavernFrontendHost
                     frontend={cardFrontend}
                     helperRuntimeReady={runtimeReady}
+                    hideImages={hideImages}
                     onRestartHelperRuntime={() => setRuntimeRevision((revision) => revision + 1)}
                     statData={data.statData ?? {}}
                     userName={data.config.userName || 'User'}

@@ -23,6 +23,13 @@ import {
   type SandboxStatUpdate,
 } from './sandbox-shim';
 
+const HIDE_IMAGES_SNIPPET = `<style id="__tavern_hide_img">img,picture,video,svg image{display:none!important;}[style*="url("]{background-image:none!important;}</style><script>(function(){function strip(){try{var els=document.querySelectorAll('*');for(var i=0;i<els.length;i++){var el=els[i];var bg=getComputedStyle(el).backgroundImage;if(bg&&bg.indexOf('url(')!==-1){el.style.setProperty('background-image','none','important');}}}catch(e){}}if(document.readyState==='loading'){document.addEventListener('DOMContentLoaded',strip);}else{strip();}try{new MutationObserver(strip).observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:['style','class']});}catch(e){}})();</script>`;
+
+export function applyHideImagesToSrcDoc(doc: string, hideImages?: boolean): string {
+  if (!hideImages || !doc) return doc;
+  return doc.includes('</head>') ? doc.replace('</head>', `${HIDE_IMAGES_SNIPPET}</head>`) : `${HIDE_IMAGES_SNIPPET}${doc}`;
+}
+
 interface FloorRendererProps {
   cardContext?: Pick<SandboxShimOptions, 'cardId' | 'chatSlot' | 'charData' | 'customExtensions'>;
   onApiProxy?: SandboxApiProxy;
@@ -281,9 +288,7 @@ function InlineRegexWidget({
         charWorldbookName,
         regexScripts,
       });
-      if (!hideImages) return doc;
-      const hideCss = '<style>img,picture,video{display:none!important;}[style*="background-image"]{background-image:none!important;}</style>';
-      return doc.includes('</head>') ? doc.replace('</head>', `${hideCss}</head>`) : `${hideCss}${doc}`;
+      return applyHideImagesToSrcDoc(doc, hideImages);
     },
     // Intentionally keep statData out of srcDoc deps so live updates flow via postMessage without flickering
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -315,6 +320,7 @@ function SandboxedProseBlock({
   onApiProxy,
   onExportFile,
   proseText,
+  hideImages,
   scripts,
   messageId,
   rawNarrative,
@@ -335,6 +341,7 @@ function SandboxedProseBlock({
   onApiProxy?: SandboxApiProxy;
   onExportFile?: SandboxExportHandler;
   proseText: string;
+  hideImages?: boolean;
   scripts: Array<{ name: string; content: string }>;
   messageId: number;
   rawNarrative: string;
@@ -407,23 +414,26 @@ function SandboxedProseBlock({
 
   const srcDoc = useMemo(
     () =>
-      buildProseBeautifierSrcDoc(proseText, scripts, {
-        cardId: cardContext?.cardId,
-        chatSlot: cardContext?.chatSlot,
-        widgetId,
-        charName,
-        userName,
-        statData,
-        scopedVariables,
-        currentMessageId: messageId,
-        currentNarrative: rawNarrative,
-        greetings,
-        activeGreetingIndex,
-        storyTurns,
-        regexScripts,
-      }),
+      applyHideImagesToSrcDoc(
+        buildProseBeautifierSrcDoc(proseText, scripts, {
+          cardId: cardContext?.cardId,
+          chatSlot: cardContext?.chatSlot,
+          widgetId,
+          charName,
+          userName,
+          statData,
+          scopedVariables,
+          currentMessageId: messageId,
+          currentNarrative: rawNarrative,
+          greetings,
+          activeGreetingIndex,
+          storyTurns,
+          regexScripts,
+        }),
+        hideImages,
+      ),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [proseText, scriptsKey, widgetId, charName, userName, messageId, rawNarrative, greetings?.length, activeGreetingIndex, cardContext?.cardId, cardContext?.chatSlot],
+    [proseText, hideImages, scriptsKey, widgetId, charName, userName, messageId, rawNarrative, greetings?.length, activeGreetingIndex, cardContext?.cardId, cardContext?.chatSlot],
   );
 
   return (
@@ -550,6 +560,7 @@ export function FloorRenderer({
                 onExportFile={onExportFile}
                 key={`prose-${idx}`}
                 proseText={seg.content}
+                hideImages={hideImages}
                 scripts={proseBeautifierScripts}
                 messageId={messageId}
                 rawNarrative={cleanNarrative}
