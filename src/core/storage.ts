@@ -535,6 +535,27 @@ export class TavernStorage {
     return fresh.some((item) => item.conversationId === conversationId);
   }
 
+  cancelDispatchTickets(conversationId?: string): number {
+    const dir = this.subPath('dispatches');
+    if (!fs.existsSync(dir)) return 0;
+    const clean = conversationId?.trim();
+    let removed = 0;
+    for (const file of fs.readdirSync(dir)) {
+      if (!file.endsWith('.json')) continue;
+      const fullPath = path.join(dir, file);
+      const item = readJsonSafe<DispatchTicket>(fullPath);
+      if (!item || !clean || clean === 'default' || item.conversationId === clean) {
+        try {
+          fs.unlinkSync(fullPath);
+          removed += 1;
+        } catch {
+          // ignore concurrent unlink
+        }
+      }
+    }
+    return removed;
+  }
+
   // --- Session Runtime ---
   getSession(conversationId: string): SessionRuntime {
     const p = this.subPath('sessions', `${safeId(conversationId)}.json`);

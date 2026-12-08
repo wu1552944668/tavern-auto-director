@@ -473,6 +473,8 @@ export interface SessionRuntime {
   autoRun?: AutoRunState;
   /** Pending Auto-Director turn metadata awaiting story_commit_turn from the spawned writer subagent */
   pendingAutoTurnMeta?: AutoTurnMeta;
+  /** Timestamp set when the user clicks "Cancel reply" or "Stop Auto-Director" in the side pane; blocks any in-flight writer from committing a cancelled turn until a new turn is dispatched */
+  turnCancelledAt?: number;
   /** Interactive Director Console conversation history (strictly isolated from story floors & main chat) */
   directorChat?: DirectorChatMessage[];
   /** Per-window selected story tone chips (inspired by ST-Director-Planner) */

@@ -680,6 +680,24 @@ server.registerTool(
       activeCtx.isWindowBound && targetConvId !== DEFAULT_SESSION_ID
         ? storage.getSession(targetConvId)
         : storage.getSession(DEFAULT_SESSION_ID);
+
+    // If the user explicitly cancelled the in-flight turn or stopped Auto-Director from the side pane,
+    // reject this late write cleanly so cancelled prose never pollutes the story log or MVU state.
+    if (session.turnCancelledAt) {
+      session.turnCancelledAt = undefined;
+      session.pendingAutoTurnMeta = undefined;
+      storage.saveSession(session);
+      return {
+        content: [
+          {
+            type: 'text',
+            text: '🚫 本轮已由用户在侧边栏取消，未写入剧情与状态；请立即结束当前回复，不要继续推进。',
+          },
+        ],
+        structuredContent: { ok: false, cancelled: true },
+      };
+    }
+
     const st = session.state;
 
     const toNum = (v: number | string | null | undefined): number | undefined => {
@@ -979,6 +997,24 @@ server.registerTool(
       activeCtx.isWindowBound && targetConvId !== DEFAULT_SESSION_ID
         ? storage.getSession(targetConvId)
         : storage.getSession(DEFAULT_SESSION_ID);
+
+    // If the user explicitly cancelled the in-flight turn or stopped Auto-Director from the side pane,
+    // reject this late write cleanly so cancelled prose never pollutes the story log or MVU state.
+    if (session.turnCancelledAt) {
+      session.turnCancelledAt = undefined;
+      session.pendingAutoTurnMeta = undefined;
+      storage.saveSession(session);
+      return {
+        content: [
+          {
+            type: 'text',
+            text: '🚫 本轮已由用户在侧边栏取消，未写入剧情与状态；请立即结束当前回复，不要继续推进。',
+          },
+        ],
+        structuredContent: { ok: false, cancelled: true },
+      };
+    }
+
     const st = session.state;
     if (args.location !== undefined) st.location = args.location;
     if (args.timeOfDay !== undefined) st.timeOfDay = args.timeOfDay;
@@ -1209,6 +1245,7 @@ server.registerTool(
     });
 
     session.autoRun = run;
+    session.turnCancelledAt = undefined;
     session.pendingAutoTurnMeta = undefined;
     storage.saveSession(session);
 
@@ -1356,6 +1393,7 @@ server.registerTool(
     session.lastUserInputForCommit = undefined;
     session.directorTurnState = 'dispatched';
     session.directorCommittedAt = undefined;
+    session.turnCancelledAt = undefined;
     storage.saveSession(session);
 
     const writerType = config.directorSubagentType === 'self' ? 'self' : 'story-writer';
@@ -4423,6 +4461,7 @@ registerAppAction(
     });
 
     session.autoRun = run;
+    session.turnCancelledAt = undefined;
     session.pendingAutoTurnMeta = undefined;
     storage.saveSession(session);
 
@@ -4567,6 +4606,86 @@ registerAppAction(
 
     return {
       content: [{ type: 'text', text: 'updated' }],
+      structuredContent: buildBootstrapPayload({ conversationId }),
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_stop_auto_run',
+  {
+    title: 'Stop Active Auto-Director Run',
+    description:
+      'Immediately stops the active Auto-Director / Novel-Sim run, cancels any unclaimed turn tickets, and blocks late in-flight writer commits while keeping already-committed floors.',
+    inputSchema: {
+      conversationId: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ conversationId }) => {
+    const config = storage.getConfig();
+    const targetConvId = resolvePanelConversationId(conversationId) || DEFAULT_SESSION_ID;
+    const activeCtx = storage.resolveActiveContext(targetConvId, config);
+    const session =
+      activeCtx.isWindowBound && targetConvId !== DEFAULT_SESSION_ID
+        ? storage.getSession(targetConvId)
+        : storage.getSession(DEFAULT_SESSION_ID);
+
+    storage.cancelDispatchTickets(targetConvId);
+    if (session.autoRun && session.autoRun.status === 'running') {
+      session.autoRun.status = 'paused';
+      session.autoRun.brakeReason = 'user_stopped';
+      session.autoRun.updatedAt = new Date().toISOString();
+    }
+    session.pendingAutoTurnMeta = undefined;
+    session.turnCancelledAt = Date.now();
+    session.directorTurnState = 'idle';
+    storage.saveSession(session);
+
+    return {
+      content: [{ type: 'text', text: 'auto_run_stopped' }],
+      structuredContent: buildBootstrapPayload({ conversationId }),
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_cancel_pending_turn',
+  {
+    title: 'Cancel Pending Writer Reply',
+    description:
+      'Cancels unclaimed dispatch tickets and marks the current in-flight writer turn as cancelled so story_commit_turn refuses to commit stale prose.',
+    inputSchema: {
+      conversationId: z.string().optional(),
+      stopAutoRun: z.boolean().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ conversationId, stopAutoRun }) => {
+    const config = storage.getConfig();
+    const targetConvId = resolvePanelConversationId(conversationId) || DEFAULT_SESSION_ID;
+    const activeCtx = storage.resolveActiveContext(targetConvId, config);
+    const session =
+      activeCtx.isWindowBound && targetConvId !== DEFAULT_SESSION_ID
+        ? storage.getSession(targetConvId)
+        : storage.getSession(DEFAULT_SESSION_ID);
+
+    storage.cancelDispatchTickets(targetConvId);
+    session.turnCancelledAt = Date.now();
+    session.pendingAutoTurnMeta = undefined;
+    session.pendingChapterRewriteTicket = undefined;
+    session.stagedSidePaneInput = undefined;
+    session.stagedSidePaneInputAt = undefined;
+    session.directorTurnState = 'idle';
+    if (stopAutoRun !== false && session.autoRun?.status === 'running') {
+      session.autoRun.status = 'paused';
+      session.autoRun.brakeReason = 'user_stopped';
+      session.autoRun.updatedAt = new Date().toISOString();
+    }
+    storage.saveSession(session);
+
+    return {
+      content: [{ type: 'text', text: 'pending_turn_cancelled' }],
       structuredContent: buildBootstrapPayload({ conversationId }),
     };
   },

@@ -488,6 +488,7 @@ export function handlePreInvocation(
     session.lastUserInputForCommit = dispatchedInput;
     session.directorTurnState = 'dispatched';
     session.directorCommittedAt = undefined;
+    session.turnCancelledAt = undefined;
     session.lastUserInputHash = inputHash;
     session.lastDispatchedUserStep = currentUserStepStamp ?? undefined;
     session.lastDispatchedStagedAt = hasFreshStagedInput ? stagedSource.stagedSidePaneInputAt : undefined;
