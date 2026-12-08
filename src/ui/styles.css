@@ -789,6 +789,7 @@ body {
 .app-shell.hide-images img,
 .app-shell.hide-images picture,
 .app-shell.hide-images video,
+.app-shell.hide-images canvas,
 .app-shell.hide-images svg image {
   display: none !important;
 }
