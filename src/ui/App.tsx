@@ -307,6 +307,7 @@ export function AppView() {
   const windowConvIdRef = useRef<string | null>(null);
   const [windowConvId, setWindowConvId] = useState<string | null>(null);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
+  const chatStreamRef = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const composerTextRef = useRef<string>('');
   const [data, setData] = useState<BootstrapData | null>(null);
@@ -1762,7 +1763,7 @@ export function AppView() {
             </div>
           )}
 
-          <div className="chat-stream">
+          <div className="chat-stream" ref={chatStreamRef}>
             {!activeCard && (
               <div className="story-paper">
                 <div className="story-prose">
@@ -3043,23 +3044,36 @@ export function AppView() {
                 )}
 
                 {toolbarMenu === 'jump' && (() => {
-                  const maxFloor = allStoryTurns.length;
+                  const maxFloor = allStoryTurns.length > 0 ? allStoryTurns[allStoryTurns.length - 1].index : 0;
                   const jumpToFloor = (targetIdx: number) => {
                     const clamped = Math.max(0, Math.min(maxFloor, Math.floor(targetIdx)));
-                    if (clamped > 0 && allStoryTurns.length - shownTurnsCount >= clamped) {
-                      setShownTurnsCount(allStoryTurns.length);
+                    if (clamped > 0) {
+                      const targetPos = allStoryTurns.findIndex((t) => t.index === clamped);
+                      if (targetPos >= 0 && targetPos < hiddenTurnsCount) {
+                        setExtraLoadedTurns((prev) => Math.max(prev, allStoryTurns.length));
+                      }
                     }
                     setToolbarMenu('none');
                     setHighlightedFloor(clamped);
-                    window.setTimeout(() => {
+                    const doScroll = (retry: boolean) => {
                       const el = document.getElementById(`story-floor-${clamped}`);
-                      if (el) {
+                      const container = chatStreamRef.current;
+                      if (el && container) {
+                        const containerRect = container.getBoundingClientRect();
+                        const elRect = el.getBoundingClientRect();
+                        const targetTop = Math.max(0, container.scrollTop + (elRect.top - containerRect.top) - 8);
+                        container.scrollTo({ top: targetTop, behavior: 'smooth' });
+                        setStatusMsg(`已跳转至第 #${clamped} 楼`);
+                      } else if (el) {
                         el.scrollIntoView({ behavior: 'smooth', block: 'start' });
                         setStatusMsg(`已跳转至第 #${clamped} 楼`);
-                      } else if (clamped === maxFloor) {
-                        chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+                      } else if (retry) {
+                        window.setTimeout(() => doScroll(false), 180);
+                      } else if (clamped === maxFloor && container) {
+                        container.scrollTo({ top: container.scrollHeight, behavior: 'smooth' });
                       }
-                    }, 50);
+                    };
+                    window.setTimeout(() => doScroll(true), 60);
                     window.setTimeout(() => {
                       setHighlightedFloor((prev) => (prev === clamped ? null : prev));
                     }, 1800);
