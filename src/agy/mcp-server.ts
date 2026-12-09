@@ -585,22 +585,23 @@ server.registerTool(
       undefined;
     const cfg = storage.getConfig();
     if (convId && convId !== DEFAULT_SESSION_ID) {
-      if (!storage.getWindowBinding(convId) && cfg.activeCardId) {
-        storage.setWindowBinding(convId, {
-          cardId: cfg.activeCardId,
-          slotId: cfg.activeChatSlots?.[cfg.activeCardId] || 'default',
-        });
-      }
-      const nextCfg = storage.getConfig();
-      const ctx = storage.resolveActiveContext(convId, nextCfg);
       const winSession = storage.getSession(convId);
-      if (winSession.rpModeActive !== true) {
-        winSession.rpModeActive = true;
-        storage.saveSession(winSession);
-      }
-      if (ctx.cardId) {
-        if (Object.keys(winSession.statData ?? {}).length === 0 && !winSession.state.location) {
-          syncSessionToStoryKey(nextCfg, resolveStoryKey(ctx.cardId, ctx.slotId), convId);
+      // STRICT ISOLATION: merely opening or auto-restoring the side pane in another workspace/chat
+      // MUST NEVER silently bind that conversation or turn on `rpModeActive`.
+      // Only conversations explicitly activated via `/rp` (winSession.rpModeActive === true) get bound.
+      if (winSession.rpModeActive === true) {
+        if (!storage.getWindowBinding(convId) && cfg.activeCardId) {
+          storage.setWindowBinding(convId, {
+            cardId: cfg.activeCardId,
+            slotId: cfg.activeChatSlots?.[cfg.activeCardId] || 'default',
+          });
+        }
+        const nextCfg = storage.getConfig();
+        const ctx = storage.resolveActiveContext(convId, nextCfg);
+        if (ctx.cardId) {
+          if (Object.keys(winSession.statData ?? {}).length === 0 && !winSession.state.location) {
+            syncSessionToStoryKey(nextCfg, resolveStoryKey(ctx.cardId, ctx.slotId), convId);
+          }
         }
       }
     }
