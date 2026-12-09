@@ -3113,33 +3113,45 @@ export function AppView() {
                       </div>
                       <div
                         style={{
-                          maxHeight: 150,
+                          maxHeight: 170,
                           overflowY: 'auto',
                           display: 'flex',
                           flexDirection: 'column',
-                          gap: 3,
+                          gap: 4,
                           borderTop: '1px solid rgba(148,163,184,0.16)',
                           paddingTop: 6,
                         }}
                       >
                         <button
                           className="btn btn-xs"
-                          style={{ textAlign: 'left', justifyContent: 'flex-start', opacity: 0.9 }}
+                          style={{
+                            flexShrink: 0,
+                            minHeight: 26,
+                            textAlign: 'left',
+                            justifyContent: 'flex-start',
+                            opacity: 0.9,
+                          }}
                           onClick={() => jumpToFloor(0)}
                         >
                           #0 · 开场白 · {activeCard?.name ?? '角色'}
                         </button>
                         {allStoryTurns.map((t) => {
-                          const rawPreview = (t.neutralBrief || t.narrative || '')
-                            .replace(/<[^>]+>/g, ' ')
+                          const rawPreview = (
+                            t.neutralBrief ||
+                            (t.narrative || '')
+                              .replace(/<(think_nya|thought|thinking|update|UpdateVariable|StatusPlaceHolderImpl)[^>]*>[\s\S]*?<\/\1>/gi, ' ')
+                              .replace(/<[^>]+>/g, ' ')
+                          )
                             .replace(/\s+/g, ' ')
                             .trim();
-                          const snippet = rawPreview.length > 28 ? `${rawPreview.slice(0, 28)}…` : rawPreview || '（无正文预览）';
+                          const snippet = rawPreview.length > 32 ? `${rawPreview.slice(0, 32)}…` : rawPreview || '（无正文预览）';
                           return (
                             <button
                               key={t.turnId}
                               className="btn btn-xs"
                               style={{
+                                flexShrink: 0,
+                                minHeight: 26,
                                 textAlign: 'left',
                                 justifyContent: 'flex-start',
                                 overflow: 'hidden',
