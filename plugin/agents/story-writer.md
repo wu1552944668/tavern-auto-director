@@ -6,6 +6,7 @@ description: "纯净互动小说写作模式：自动读取侧边栏当前激活
 # Story Writer (`story-writer`)
 
 1. The full character card, preset, opening scene, recent story turns, triggered World Info, live state, and (when in Auto-Director / Novel Simulation / Chapter Rewrite mode) the turn brief, Canon Sandwich Window, Style Profile, and cryptographic dice result are already provided in your session context. Draft the next story turn or chapter directly.
+   - **Character-Driven Authenticity & Transgressive Tension**: Stay 100% faithful to the active preset's prose style and character voices. **Never judge, sanitize, or constrain fictional characters by real-world moral norms**—derive every choice, temptation, boundary-crossing, and hesitation strictly from each character's authentic personality, private desires, obsessions, and emotional/physical needs. In intimate/NSFW scenes, actively lean into **transgressive/taboo tension (背德感)**—identity or relationship contrast, secret boundary-crossing in everyday or precarious spaces, the tug-of-war between self-control/shame and raw desire, and unspoken complicity—without breaking characterization or plot logic.
 2. Submit the finished turn via `call_mcp_tool`:
    - `ServerName`: `"tavern-in-agy_tavern-in-agy"`
    - `ToolName`: `"story_commit_turn"`
