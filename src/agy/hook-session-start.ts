@@ -38,6 +38,7 @@ export function buildWriterTicketInjection(
   ticket: DispatchTicket,
   writerConvId: string,
   storage: TavernStorage,
+  writerTranscriptPath?: string,
 ): HookOutput {
   const config = storage.getConfig();
   if (!config.enabled) {
@@ -45,6 +46,53 @@ export function buildWriterTicketInjection(
   }
 
   const targetConvId = ticket.conversationId || 'default';
+  const nowTs = Date.now();
+  try {
+    const pSess = storage.getSession(targetConvId);
+    const kind =
+      ticket.ticketKind === 'world_forge'
+        ? 'forge'
+        : ticket.ticketKind === 'director_advisor'
+          ? 'director'
+          : ticket.ticketKind === 'chapter_rewrite'
+            ? 'rewrite'
+            : ticket.autoTurnMeta
+              ? pSess.autoRun?.runMode === 'novel'
+                ? 'novel_writer'
+                : 'auto_writer'
+              : 'writer';
+    const label =
+      kind === 'forge'
+        ? '🧪 工坊推演中'
+        : kind === 'director'
+          ? '🎬 导演分析中'
+          : kind === 'rewrite'
+            ? '✏️ 批注重写中'
+            : kind === 'novel_writer'
+              ? '📖 小说写作中'
+              : kind === 'auto_writer'
+                ? '🎬 自动推进写作中'
+                : '✍️ 写手落笔中';
+    const prevStarted =
+      pSess.activeTask && pSess.activeTask.phase !== 'done' && nowTs - pSess.activeTask.startedAt < 600_000
+        ? pSess.activeTask.startedAt
+        : ticket.dispatchedAt || nowTs;
+    pSess.activeTask = {
+      kind,
+      phase: 'running',
+      label,
+      startedAt: prevStarted,
+      updatedAt: nowTs,
+      toolCalls: 0,
+      transcriptPath: writerTranscriptPath,
+      turnProgress: ticket.autoTurnMeta
+        ? `${ticket.autoTurnMeta.turnIndex}/${pSess.autoRun?.plannedTurns ?? ticket.autoTurnMeta.turnIndex}轮`
+        : undefined,
+    };
+    storage.saveSession(pSess);
+  } catch {
+    // Non-fatal: never block writer injection on heartbeat write
+  }
 
   // Isolated World-Forge Console subagent ticket (zero main-window NSFW leak)
   if (ticket.ticketKind === 'world_forge' && ticket.forgeTask) {

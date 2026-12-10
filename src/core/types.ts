@@ -409,6 +409,21 @@ export interface DispatchTicket {
   chapterRewriteTask?: ChapterRewriteTask;
 }
 
+export interface BackgroundTaskStatus {
+  kind: 'writer' | 'auto_writer' | 'novel_writer' | 'forge' | 'director' | 'rewrite';
+  phase: 'dispatched' | 'running' | 'tool' | 'done';
+  label: string;
+  startedAt: number;
+  updatedAt: number;
+  toolCalls?: number;
+  lastTool?: string;
+  transcriptPath?: string;
+  transcriptBytes?: number;
+  turnProgress?: string;
+  committedChars?: number;
+  committedFloor?: number;
+}
+
 export interface SessionRuntime {
   conversationId: string;
   turnCount: number;
@@ -475,6 +490,8 @@ export interface SessionRuntime {
   pendingAutoTurnMeta?: AutoTurnMeta;
   /** Timestamp set when the user clicks "Cancel reply" or "Stop Auto-Director" in the side pane; blocks any in-flight writer from committing a cancelled turn until a new turn is dispatched */
   turnCancelledAt?: number;
+  /** Live background subagent heartbeat status shown in the side-pane top bar */
+  activeTask?: BackgroundTaskStatus;
   /** Interactive Director Console conversation history (strictly isolated from story floors & main chat) */
   directorChat?: DirectorChatMessage[];
   /** Per-window selected story tone chips (inspired by ST-Director-Planner) */

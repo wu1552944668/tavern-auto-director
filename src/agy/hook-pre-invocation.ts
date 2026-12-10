@@ -81,7 +81,7 @@ export function handlePreInvocation(
           (senderConvId ? storage.claimDispatchByConversation(senderConvId) : null) ||
           (!explicitTicketId ? storage.claimSoleDispatchTicket() : null);
         if (ticket) {
-          return buildWriterTicketInjection(ticket, convId, storage);
+          return buildWriterTicketInjection(ticket, convId, storage, payload.transcriptPath);
         }
         return {
           injectSteps: [
@@ -489,6 +489,13 @@ export function handlePreInvocation(
     session.directorTurnState = 'dispatched';
     session.directorCommittedAt = undefined;
     session.turnCancelledAt = undefined;
+    session.activeTask = {
+      kind: 'writer',
+      phase: 'dispatched',
+      label: '⏳ 派发写手中…',
+      startedAt: dispatchedAt,
+      updatedAt: dispatchedAt,
+    };
     session.lastUserInputHash = inputHash;
     session.lastDispatchedUserStep = currentUserStepStamp ?? undefined;
     session.lastDispatchedStagedAt = hasFreshStagedInput ? stagedSource.stagedSidePaneInputAt : undefined;

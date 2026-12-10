@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { App } from '@modelcontextprotocol/ext-apps';
 import { z as zod4 } from 'zod4';
 import * as lodash from 'lodash-es';
-import type { ForgeConsoleMessage, ForgeStagedPatch, MemoryPluginConfig, RegexScript } from '../core/types';
+import type { BackgroundTaskStatus, ForgeConsoleMessage, ForgeStagedPatch, MemoryPluginConfig, RegexScript } from '../core/types';
 import { resolveMemoryPluginConfig, splitTurnsByRecentFloors } from '../core/memory-engine';
 import { MvuTreeView } from './MvuTreeView';
 import { TavernFrontendHost, type CardFrontendPayload } from './TavernFrontendHost';
@@ -291,6 +291,7 @@ interface BootstrapData {
   forgeChat?: ForgeConsoleMessage[];
   pendingForgePatch?: ForgeStagedPatch | null;
   forgeSelectedRefs?: string[];
+  activeTask?: BackgroundTaskStatus | null;
   canonSeries?: CanonSeriesSummaryItem[];
   activeCardDetail?: ActiveCardDetail | null;
   storyTurns: StoryTurnItem[];
@@ -402,6 +403,8 @@ export function AppView() {
   const [editingSummaryTurnId, setEditingSummaryTurnId] = useState<string | null>(null);
   const [editingSummaryDraft, setEditingSummaryDraft] = useState<string>('');
   const [showAutoDirector, setShowAutoDirector] = useState<boolean>(false);
+  const [liveTask, setLiveTask] = useState<BackgroundTaskStatus | null>(null);
+  const [nowTick, setNowTick] = useState<number>(() => Date.now());
   const [toolbarMenu, setToolbarMenu] = useState<'none' | 'slots' | 'jump'>('none');
   const [jumpFloorInput, setJumpFloorInput] = useState<string>('');
   const [highlightedFloor, setHighlightedFloor] = useState<number | null>(null);
@@ -688,7 +691,28 @@ export function AppView() {
   }, [data?.storyTurns, data?.autoRun, data?.directorChat, data?.forgeChat, data?.pendingForgePatch]);
 
   useEffect(() => {
-    if ((tab !== 'chat' && tab !== 'forge') || editingTurnId || editingOpening) return;
+    if (data?.activeTask !== undefined) {
+      setLiveTask(data.activeTask ?? null);
+    }
+  }, [data?.activeTask]);
+
+  const effectiveTask: BackgroundTaskStatus | null = useMemo(() => {
+    const t = liveTask ?? data?.activeTask ?? null;
+    if (!t) return null;
+    if (t.phase === 'done' && nowTick - t.updatedAt > 12_000) return null;
+    if (t.phase !== 'done' && nowTick - t.startedAt > 12 * 60_000) return null;
+    return t;
+  }, [liveTask, data?.activeTask, nowTick]);
+
+  useEffect(() => {
+    if (!effectiveTask) return;
+    setNowTick(Date.now());
+    const id = window.setInterval(() => setNowTick(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [effectiveTask?.startedAt, effectiveTask?.phase]);
+
+  useEffect(() => {
+    if (editingTurnId || editingOpening) return;
     let cancelled = false;
     let busy = false;
     const timer = window.setInterval(async () => {
@@ -714,9 +738,13 @@ export function AppView() {
               directorChatCount?: number;
               forgeChatCount?: number;
               pendingForgePatchId?: string | null;
+              activeTask?: BackgroundTaskStatus | null;
             }
           | undefined;
         if (!probe || cancelled) return;
+        if (probe.activeTask !== undefined) {
+          setLiveTask(probe.activeTask ?? null);
+        }
         const known = latestKnownRef.current;
         const probeAutoSig = probe.autoRunId
           ? `${probe.autoRunId}:${probe.autoRunStatus}:${probe.autoRunCompleted}`
@@ -1698,6 +1726,60 @@ export function AppView() {
             </span>
           )}
         </div>
+        {effectiveTask && (() => {
+          const isDone = effectiveTask.phase === 'done';
+          const elapsedSec = Math.max(0, Math.floor((nowTick - effectiveTask.startedAt) / 1000));
+          const elapsedText =
+            elapsedSec >= 60
+              ? `${Math.floor(elapsedSec / 60)}m ${elapsedSec % 60}s`
+              : `${elapsedSec}s`;
+          const kbText =
+            !isDone && effectiveTask.transcriptBytes && effectiveTask.transcriptBytes > 1024
+              ? ` · ~${Math.round(effectiveTask.transcriptBytes / 1024)}KB`
+              : '';
+          const toolText =
+            !isDone && effectiveTask.lastTool
+              ? ` · ${effectiveTask.lastTool}${effectiveTask.toolCalls && effectiveTask.toolCalls > 1 ? `×${effectiveTask.toolCalls}` : ''}`
+              : '';
+          const doneCharsText =
+            isDone && effectiveTask.committedChars
+              ? ` · ${effectiveTask.committedChars.toLocaleString()} 字`
+              : '';
+          return (
+            <div
+              className={`task-heartbeat-pill ${isDone ? 'done' : ''}`}
+              title={
+                isDone
+                  ? `${effectiveTask.label}${doneCharsText}`
+                  : `后台子体运行中（${effectiveTask.label}，已用时 ${elapsedText}${toolText}${kbText}）`
+              }
+            >
+              <span className={`task-heartbeat-dot ${isDone ? 'done' : ''}`} />
+              <span className="task-heartbeat-text">
+                {effectiveTask.label}
+                {effectiveTask.turnProgress && !isDone ? ` ${effectiveTask.turnProgress}` : ''}
+                {toolText}
+                {!isDone ? ` · ${elapsedText}` : doneCharsText}
+                {kbText}
+              </span>
+              {!isDone && (
+                <button
+                  className="btn btn-xs btn-danger"
+                  style={{ padding: '1px 5px', fontSize: 10, lineHeight: '14px', flexShrink: 0 }}
+                  title="撤回本轮派发并停止后台推进"
+                  onClick={async () => {
+                    setPendingSend(null);
+                    setLiveTask(null);
+                    await callTool('story_app_cancel_pending_turn', { stopAutoRun: true });
+                    setStatusMsg('已取消后台任务写入（如需立刻中断主对话生成，可顺手点主聊天的停止键）');
+                  }}
+                >
+                  ⏹ 停
+                </button>
+              )}
+            </div>
+          );
+        })()}
         <div className="row" style={{ gap: 4 }}>
           <button
             className="btn btn-xs"

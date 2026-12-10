@@ -51,6 +51,7 @@ import {
 import {
   createDefaultState,
   type AutoBrakeReason,
+  type BackgroundTaskStatus,
   type CharacterCard,
   type Lorebook,
   type TavernConfig,
@@ -282,6 +283,46 @@ function resolvePanelConversationId(explicitConvId?: string): string | undefined
   return undefined;
 }
 
+function resolveLiveActiveTask(session: { activeTask?: BackgroundTaskStatus }): BackgroundTaskStatus | null {
+  const t = session.activeTask;
+  if (!t) return null;
+  const now = Date.now();
+  if (t.phase === 'done' && now - t.updatedAt > 12_000) return null;
+  if (t.phase !== 'done' && now - t.startedAt > 12 * 60_000) return null;
+  let transcriptBytes = t.transcriptBytes;
+  if (t.transcriptPath) {
+    try {
+      transcriptBytes = fs.statSync(t.transcriptPath).size;
+    } catch {
+      // ignore unreadable or rotated transcript
+    }
+  }
+  return { ...t, transcriptBytes };
+}
+
+function touchActiveTaskTool(toolLabel: string, conversationId?: string): void {
+  try {
+    const config = storage.getConfig();
+    const targetConvId = resolvePanelConversationId(conversationId) || DEFAULT_SESSION_ID;
+    const activeCtx = storage.resolveActiveContext(targetConvId, config);
+    const session =
+      activeCtx.isWindowBound && targetConvId !== DEFAULT_SESSION_ID
+        ? storage.getSession(targetConvId)
+        : storage.getSession(DEFAULT_SESSION_ID);
+    if (!session.activeTask || session.activeTask.phase === 'done') return;
+    session.activeTask = {
+      ...session.activeTask,
+      phase: 'tool',
+      lastTool: toolLabel,
+      toolCalls: (session.activeTask.toolCalls ?? 0) + 1,
+      updatedAt: Date.now(),
+    };
+    storage.saveSession(session);
+  } catch {
+    // non-fatal
+  }
+}
+
 function buildBootstrapPayload(opts?: {
   omitAvatars?: boolean;
   slimForPanelOpen?: boolean;
@@ -469,6 +510,7 @@ function buildBootstrapPayload(opts?: {
     forgeChat: (session.forgeChat ?? []).slice(-40),
     pendingForgePatch: session.pendingForgePatch ?? null,
     forgeSelectedRefs: session.forgeSelectedRefs ?? [],
+    activeTask: resolveLiveActiveTask(session),
     canonSeries: opts?.slimForPanelOpen
       ? []
       : canonShelf.listSeries().map((cs) => ({
@@ -760,6 +802,15 @@ server.registerTool(
     session.latestOptions = normalizedOptions;
     session.directorTurnState = 'committed';
     session.directorCommittedAt = Date.now();
+    session.activeTask = {
+      kind: session.activeTask?.kind ?? 'writer',
+      phase: 'done',
+      label: '✓ 已落盘',
+      startedAt: session.activeTask?.startedAt ?? Date.now(),
+      updatedAt: Date.now(),
+      toolCalls: session.activeTask?.toolCalls,
+      committedChars: (args.narrative || '').trim().length,
+    };
     storage.saveSession(session);
 
     const pendingAutoMeta = session.pendingAutoTurnMeta;
@@ -1054,6 +1105,7 @@ server.registerTool(
     const targetConvId =
       (conversationId && conversationId.trim()) ||
       DEFAULT_SESSION_ID;
+    touchActiveTaskTool('查世界书', targetConvId);
     const activeCtx = storage.resolveActiveContext(targetConvId, config);
     const card = activeCtx.cardId ? storage.getCard(activeCtx.cardId) : null;
     const books: Lorebook[] = storage.resolveEffectiveLorebooks(card, config);
@@ -1395,6 +1447,14 @@ server.registerTool(
     session.directorTurnState = 'dispatched';
     session.directorCommittedAt = undefined;
     session.turnCancelledAt = undefined;
+    session.activeTask = {
+      kind: run.runMode === 'novel' ? 'novel_writer' : 'auto_writer',
+      phase: 'dispatched',
+      label: run.runMode === 'novel' ? '⏳ 派发小说章节…' : '⏳ 派发自动推进…',
+      startedAt: stagedNow,
+      updatedAt: stagedNow,
+      turnProgress: `${nextTurnIndex}/${run.plannedTurns}轮`,
+    };
     storage.saveSession(session);
 
     const writerType = config.directorSubagentType === 'self' ? 'self' : 'story-writer';
@@ -1595,6 +1655,14 @@ server.registerTool(
     };
 
     session.directorChat = [...(session.directorChat ?? []), msg].slice(-60);
+    session.activeTask = {
+      kind: 'director',
+      phase: 'done',
+      label: '✓ 导演回复已送达',
+      startedAt: session.activeTask?.startedAt ?? Date.now(),
+      updatedAt: Date.now(),
+      committedChars: args.reply.trim().length,
+    };
     storage.saveSession(session);
 
     return {
@@ -2035,6 +2103,7 @@ server.registerTool(
     },
   },
   async ({ source, targetId, sampleText, allowRecursion }) => {
+    touchActiveTaskTool('模拟触发');
     let entries: Lorebook['entries'] = [];
     let targetName = targetId;
     if (source === 'lorebook') {
@@ -2090,6 +2159,7 @@ server.registerTool(
     let entries: ForgeReadableEntry[] = [];
     let label = '';
     if (source === 'card_embedded') {
+      touchActiveTaskTool('读设定库');
       if (!targetId) return { content: [{ type: 'text', text: '缺少 targetId (cardId)' }], isError: true };
       const card = storage.getCard(targetId);
       if (!card) return { content: [{ type: 'text', text: `未找到角色卡 ${targetId}` }], isError: true };
@@ -2104,6 +2174,7 @@ server.registerTool(
         content: e.content || '',
       }));
     } else if (source === 'card_fields') {
+      touchActiveTaskTool('读设定库');
       if (!targetId) return { content: [{ type: 'text', text: '缺少 targetId (cardId)' }], isError: true };
       const card = storage.getCard(targetId);
       if (!card) return { content: [{ type: 'text', text: `未找到角色卡 ${targetId}` }], isError: true };
@@ -2321,6 +2392,15 @@ server.registerTool(
     if (fullPatch) {
       session.pendingForgePatch = fullPatch;
     }
+    session.activeTask = {
+      kind: 'forge',
+      phase: 'done',
+      label: fullPatch ? '✓ 工坊提案待审批' : '✓ 工坊回复已送达',
+      startedAt: session.activeTask?.startedAt ?? Date.now(),
+      updatedAt: Date.now(),
+      toolCalls: session.activeTask?.toolCalls,
+      committedChars: reply.trim().length,
+    };
     storage.saveSession(session);
 
     const opCount =
@@ -2358,6 +2438,7 @@ server.registerTool(
     },
   },
   async ({ mode, seriesId, volumeIndex, chapterIndex, query, offset, maxChars }) => {
+    touchActiveTaskTool(mode === 'search' ? '搜原著' : '读原著');
     const all = canonShelf.listSeries();
     if (mode === 'list_series' || !seriesId) {
       const text =
@@ -2594,6 +2675,7 @@ registerAppAction(
         directorChatCount: (session.directorChat ?? []).length,
         forgeChatCount: (session.forgeChat ?? []).length,
         pendingForgePatchId: session.pendingForgePatch?.id ?? null,
+        activeTask: resolveLiveActiveTask(session),
       },
     };
   },
@@ -4522,6 +4604,13 @@ registerAppAction(
     });
 
     session.pendingDirectorAdvisorTicket = ticket.ticket;
+    session.activeTask = {
+      kind: 'director',
+      phase: 'dispatched',
+      label: '⏳ 派发导演参谋…',
+      startedAt: Date.now(),
+      updatedAt: Date.now(),
+    };
     storage.saveSession(session);
 
     return {
@@ -4641,6 +4730,7 @@ registerAppAction(
     session.pendingAutoTurnMeta = undefined;
     session.turnCancelledAt = Date.now();
     session.directorTurnState = 'idle';
+    session.activeTask = undefined;
     storage.saveSession(session);
 
     return {
@@ -4678,6 +4768,7 @@ registerAppAction(
     session.stagedSidePaneInput = undefined;
     session.stagedSidePaneInputAt = undefined;
     session.directorTurnState = 'idle';
+    session.activeTask = undefined;
     if (stopAutoRun !== false && session.autoRun?.status === 'running') {
       session.autoRun.status = 'paused';
       session.autoRun.brakeReason = 'user_stopped';
@@ -4811,6 +4902,7 @@ registerAppAction(
     _meta: APP_ONLY_META,
   },
   async ({ source, targetId, sampleText, allowRecursion }) => {
+    touchActiveTaskTool('模拟触发');
     let entries: Lorebook['entries'] = [];
     let targetName = targetId;
     if (source === 'lorebook') {
@@ -4888,6 +4980,13 @@ registerAppAction(
     });
     session.pendingForgeTicket = ticket.ticket;
     session.forgeSelectedRefs = referencePaths ?? [];
+    session.activeTask = {
+      kind: 'forge',
+      phase: 'dispatched',
+      label: '⏳ 派发工坊任务…',
+      startedAt: Date.now(),
+      updatedAt: Date.now(),
+    };
     storage.saveSession(session);
     if (targetConvId !== DEFAULT_SESSION_ID) {
       const shared = storage.getSession(DEFAULT_SESSION_ID);
@@ -5241,6 +5340,13 @@ registerAppAction(
       },
     });
     session.pendingChapterRewriteTicket = ticket.ticket;
+    session.activeTask = {
+      kind: 'rewrite',
+      phase: 'dispatched',
+      label: '⏳ 派发批注重写…',
+      startedAt: Date.now(),
+      updatedAt: Date.now(),
+    };
     storage.saveSession(session);
     if (targetConvId !== DEFAULT_SESSION_ID) {
       const shared = storage.getSession(DEFAULT_SESSION_ID);
