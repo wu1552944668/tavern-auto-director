@@ -245,6 +245,9 @@ interface CustomEventItem {
 interface DirectorBranchItem {
   label: string;
   direction: string;
+  purpose?: string;
+  upside?: string;
+  consequence?: string;
   guidelines?: string[];
   redlines?: string[];
 }
@@ -2428,7 +2431,7 @@ export function AppView() {
                         {
                           label: '🧭 讨论下一步走向',
                           prompt:
-                            '请严格从前一幕末尾（或第 #0 楼开场白）的现场出发按五步法分析：① 讲明白当前定格现状与处境；② 在场主要人物此刻的心理、知识边界与她们接下来最可能主动采取的行动；③ 提出 2~3 个从当前现场自然生长出来的有趣剧情点子（同步填入 suggestedBranches 供我任选）；④ 询问我对哪个方向感兴趣或想怎么微调。',
+                            '请严格从前一幕末尾（或第 #0 楼开场白）的现场出发按五步法分析：① 讲明白当前定格现状与处境；② 在场主要人物此刻的心理、真实欲望、知识边界与她们接下来最可能主动采取的行动；③ 给出 4~6 个差异化剧情分支（覆盖最可能发生、有趣转折、好感升温、推进主线/支线、背德色色张力等不同方向），每个分支写清【推荐目的】【潜在好处】与【代价/后果】（不要只有好处，也不要纯负面找死，同步完整填入 suggestedBranches 供我对比点选）；④ 询问我对哪个方向感兴趣或想怎么微调。',
                         },
                         {
                           label: '📖 共创5~8章小说细纲',
@@ -2597,7 +2600,19 @@ export function AppView() {
                                 {(m.suggestedBranches ?? []).map((b, bIdx) => (
                                   <button
                                     key={`${m.id}_br_${bIdx}`}
-                                    className="btn btn-xs btn-primary"
+                                    className="btn btn-xs"
+                                    style={{
+                                      display: 'flex',
+                                      flexDirection: 'column',
+                                      alignItems: 'flex-start',
+                                      textAlign: 'left',
+                                      gap: 2,
+                                      padding: '5px 8px',
+                                      borderColor: 'rgba(129, 140, 248, 0.45)',
+                                      background: 'rgba(99, 102, 241, 0.14)',
+                                      maxWidth: '100%',
+                                      whiteSpace: 'normal',
+                                    }}
                                     title={b.direction}
                                     onClick={() => {
                                       setAutoDirection(b.direction);
@@ -2611,7 +2626,33 @@ export function AppView() {
                                       setStatusMsg(`已采纳「${b.label}」至自动推进面板`);
                                     }}
                                   >
-                                    📋 采纳 {b.label}
+                                    <span style={{ fontWeight: 600, color: '#e0e7ff' }}>
+                                      📋 采纳 {b.label}
+                                      {b.purpose ? (
+                                        <span
+                                          className="badge"
+                                          style={{
+                                            marginLeft: 6,
+                                            fontSize: 10,
+                                            padding: '0 5px',
+                                            background: 'rgba(201,168,108,0.2)',
+                                            color: '#f3e2bc',
+                                          }}
+                                        >
+                                          {b.purpose}
+                                        </span>
+                                      ) : null}
+                                    </span>
+                                    {b.upside && (
+                                      <span style={{ fontSize: 10.5, color: '#bbf7d0', lineHeight: 1.35 }}>
+                                        ✨ 收益：{b.upside}
+                                      </span>
+                                    )}
+                                    {b.consequence && (
+                                      <span style={{ fontSize: 10.5, color: '#fde68a', lineHeight: 1.35 }}>
+                                        ⚠️ 后果：{b.consequence}
+                                      </span>
+                                    )}
                                   </button>
                                 ))}
                                 {!(m.suggestedBranches?.length) && m.suggestedDirection && (

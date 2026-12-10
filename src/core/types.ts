@@ -208,6 +208,9 @@ export interface CustomRandomEvent {
 export interface DirectorBranchOption {
   label: string;
   direction: string;
+  purpose?: string;
+  upside?: string;
+  consequence?: string;
   guidelines?: string[];
   redlines?: string[];
 }

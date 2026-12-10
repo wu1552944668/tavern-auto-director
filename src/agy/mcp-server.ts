@@ -1598,6 +1598,9 @@ server.registerTool(
           z.object({
             label: z.string().min(1),
             direction: z.string().min(1),
+            purpose: z.string().optional(),
+            upside: z.string().optional(),
+            consequence: z.string().optional(),
             guidelines: z.array(z.string()).optional(),
             redlines: z.array(z.string()).optional(),
           }),
@@ -1638,6 +1641,9 @@ server.registerTool(
       .map((b) => ({
         label: b.label.trim(),
         direction: b.direction.trim(),
+        purpose: b.purpose?.trim() || undefined,
+        upside: b.upside?.trim() || undefined,
+        consequence: b.consequence?.trim() || undefined,
         guidelines: b.guidelines?.map((s) => s.trim()).filter(Boolean),
         redlines: b.redlines?.map((s) => s.trim()).filter(Boolean),
       }));
