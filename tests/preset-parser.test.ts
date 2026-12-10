@@ -252,4 +252,80 @@ describe('preset-parser', () => {
       prevIdx = idx;
     }
   });
+
+  it('emulates CatGodML / SPreset directives cleanly while preserving original summon persona verbatim', () => {
+    const preset = parsePresetJson(
+      {
+        prompts: [
+          {
+            identifier: 'init',
+            name: 'Init',
+            role: 'system',
+            content:
+              '{{trim}}<|sep|><|merge|>小猫之神会使用reply工具回复，用`soliumbra_reply`工具写<think_nya>。<run_tool_replacement><<<|catgodml|enableMenu>>>',
+            marker: false,
+          },
+          { identifier: 'chatHistory', name: 'Chat History', role: 'system', content: '', marker: true },
+          {
+            identifier: 'step20',
+            name: '防全知',
+            role: 'system',
+            content: '<<<|catgodml|menu:额外设定:防全知>>>\n避免上帝视野\n<<<|catgodml|registerThinkingStep:20:核对角色知识边界>>>',
+            marker: false,
+          },
+          {
+            identifier: 'steps',
+            name: '大思考',
+            role: 'system',
+            content:
+              '<<<|catgodml|registerThinkingStep:10:复盘前情伏笔>>>\n<<<|catgodml|registerThinkingStep:30:推演微表情与节奏>>>',
+            marker: false,
+          },
+          {
+            identifier: 'tail',
+            name: 'Tail',
+            role: 'system',
+            content: '<<<|catgodml|setLastMessage:{{lastUserMessage}}>>>',
+            marker: false,
+          },
+        ],
+        prompt_order: [
+          {
+            character_id: 100001,
+            order: [
+              { identifier: 'init', enabled: true },
+              { identifier: 'chatHistory', enabled: true },
+              { identifier: 'step20', enabled: true },
+              { identifier: 'steps', enabled: true },
+              { identifier: 'tail', enabled: true },
+            ],
+          },
+        ],
+      },
+      { name: 'CatGodMLTest' },
+    );
+
+    const compiled = compilePreset(preset, {
+      char: '安达',
+      user: 'User',
+      lastUserMessage: '推开体育馆二楼的门',
+      vars: {},
+    });
+
+    // Preserves CatGod persona while mapping reply/soliumbra_reply -> story_commit_turn
+    expect(compiled.staticText).toContain('小猫之神会使用 `story_commit_turn` 工具回复');
+    expect(compiled.staticText).toContain('`story_commit_turn`工具');
+    expect(compiled.staticText).not.toContain('soliumbra_reply');
+    expect(compiled.staticText).not.toContain('<|sep|>');
+    expect(compiled.staticText).not.toContain('<|merge|>');
+    expect(compiled.staticText).not.toContain('<run_tool_replacement>');
+    expect(compiled.staticText).not.toContain('<<<|catgodml|');
+
+    // Sorts registered thinking steps (10 -> 20 -> 30) and resolves setLastMessage
+    expect(compiled.postHistoryText).toContain('① 复盘前情伏笔');
+    expect(compiled.postHistoryText).toContain('② 核对角色知识边界');
+    expect(compiled.postHistoryText).toContain('③ 推演微表情与节奏');
+    expect(compiled.postHistoryText).toContain('|用户|推开体育馆二楼的门');
+    expect(compiled.postHistoryText).not.toContain('<<<|catgodml|');
+  });
 });

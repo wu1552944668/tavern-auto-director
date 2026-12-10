@@ -266,15 +266,65 @@ export function compilePreset(
   const staticBlocks: string[] = [];
   const depthBlocks: PositionedPromptBlock[] = [];
   const trailingPostBlocks: string[] = [];
+  const thinkingSteps: Array<{ order: number; seq: number; text: string }> = [];
 
   let afterChatHistory = false;
   let enabledCount = 0;
   let prefillCount = 0;
   let seq = 0;
+  let stepSeq = 0;
+
+  const hasCatGodMlPreset = preset.prompts.some(
+    (p) =>
+      p.enabled &&
+      typeof p.content === 'string' &&
+      (p.content.includes('<<<|catgodml|') ||
+        p.content.includes('<run_tool_replacement>') ||
+        p.content.includes('soliumbra_reply')),
+  );
+
+  const resolveSpResetAndCatGodMl = (text: string): string => {
+    if (!hasCatGodMlPreset) return text;
+    let out = text;
+
+    // 1. Collect <<<|catgodml|registerThinkingStep:[order:]desc>>> into ordered deep-think checklist
+    out = out.replace(/<<<\|catgodml\|registerThinkingStep:([\s\S]*?)>>>/g, (_m, body: string) => {
+      const trimmed = body.trim();
+      if (!trimmed) return '';
+      const numMatch = /^(-?\d+(?:\.\d+)?)\s*:\s*([\s\S]+)$/.exec(trimmed);
+      const order = numMatch ? Number(numMatch[1]) : 100;
+      const desc = (numMatch ? numMatch[2] : trimmed).trim();
+      if (desc) {
+        thinkingSteps.push({ order: Number.isFinite(order) ? order : 100, seq: stepSeq++, text: desc });
+      }
+      return '';
+    });
+
+    // 2. Resolve <<<|catgodml|setLastMessage:...>>> into a clean trailing user turn anchor
+    out = out.replace(/<<<\|catgodml\|setLastMessage:([\s\S]*?)>>>/g, (_m, msg: string) => {
+      const trimmed = msg.trim();
+      return trimmed ? `|用户|${trimmed}` : '';
+    });
+
+    // 3. Strip remaining CatGodML UI/boundary tags and SPreset transport markers
+    out = out
+      .replace(/<<<\|catgodml\|[\s\S]*?>>>/g, '')
+      .replace(/<\|(?:sep|merge)\|>/g, '')
+      .replace(/<run_tool_replacement>/g, '');
+
+    // 4. Align CatGodML's virtual reply tool name with TavernInAGY's actual story_commit_turn tool
+    //    while preserving 100% of the original summon/persona framing verbatim.
+    out = out
+      .replace(/\bsoliumbra_reply\b/g, 'story_commit_turn')
+      .replace(/使用\s*reply\s*工具回复/g, '使用 `story_commit_turn` 工具回复');
+
+    return out.replace(/\n{3,}/g, '\n\n').trim();
+  };
 
   const renderBlock = (raw: string): string => {
     const afterEjs = options.ejsRender ? options.ejsRender(raw) : raw;
-    return evaluateMacros(afterEjs, ctx).trim();
+    const afterMacro = evaluateMacros(afterEjs, ctx).trim();
+    return resolveSpResetAndCatGodMl(afterMacro);
   };
 
   for (const item of preset.prompts) {
@@ -330,6 +380,16 @@ export function compilePreset(
 
   // Official ST order: depth desc -> role (user -> assistant -> system) -> order asc -> seq asc
   depthBlocks.sort(compareInChatDepthBlocks);
+
+  // If CatGodML thinking steps were registered across enabled prompts, emit the sorted checklist cleanly
+  if (thinkingSteps.length > 0) {
+    thinkingSteps.sort((a, b) => (a.order !== b.order ? a.order - b.order : a.seq - b.seq));
+    const circled = ['①', '②', '③', '④', '⑤', '⑥', '⑦', '⑧', '⑨', '⑩'];
+    const lines = thinkingSteps.map((s, idx) => `${circled[idx] ?? `${idx + 1}.`} ${s.text}`);
+    trailingPostBlocks.unshift(
+      `【<think_nya> 深度思考步骤（按序逐项推演）】\n${lines.join('\n')}`,
+    );
+  }
 
   const postHistoryBlocks = [...depthBlocks.map((b) => b.text), ...trailingPostBlocks];
   const staticText = staticBlocks.join('\n\n');
