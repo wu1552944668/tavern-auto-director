@@ -1,3 +1,4 @@
+import { CARD_AVATAR_RESPONSE_BUDGET, CARD_LIBRARY_PAGE_SIZE } from '../core/card-library.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -9,6 +10,8 @@ import { z } from 'zod';
 import { isDirectMain } from './is-direct-main.js';
 import { TavernStorage } from '../core/storage.js';
 import { parseCharacterCardJson, parseCharacterCardPng } from '../core/card-parser.js';
+import { changeUserPersona, personaRevision, readUserPersonas } from '../core/user-personas.js';
+import { parseHelperScriptImportJson } from '../core/tavern-helper-compat.js';
 import { parsePresetJson } from '../core/preset-parser.js';
 import { parseLorebookJson, scanLorebooks } from '../core/lorebook-engine.js';
 import {
@@ -27,6 +30,15 @@ import {
   mergeInitVarDefaults,
 } from '../core/mvu-engine.js';
 import { extractMemorySummary, resolveMemoryPluginConfig } from '../core/memory-engine.js';
+import {
+  BUILTIN_SENSITIVE_WORDS,
+  filterSensitiveWordsToBopomofo,
+  resolveSensitiveWordFilterConfig,
+} from '../core/bopomofo-filter.js';
+import {
+  buildPromptPaddingBlock,
+  resolvePromptPaddingConfig,
+} from '../core/prompt-padding.js';
 import { closeDanglingCotTags } from '../core/regex-engine.js';
 import { rollAutoTurnEvent, rollDice } from '../core/dice-engine.js';
 import { CanonShelfStore, formatWorkStyleProfileBlock } from '../core/canon-shelf.js';
@@ -50,12 +62,32 @@ import {
 } from '../core/auto-director.js';
 import {
   createDefaultState,
+  resolvePeriodicAnalyzerConfig,
+  resolvePlotPlannerConfig,
+  resolveTableDatabaseConfig,
   type AutoBrakeReason,
   type BackgroundTaskStatus,
   type CharacterCard,
   type Lorebook,
   type TavernConfig,
 } from '../core/types.js';
+import { createEmptyChatAnalysisLorebook } from '../core/analyzer-engine.js';
+import {
+  buildAnalyzerStatusSnapshot,
+  clearPendingAnalyzerQueue,
+  commitSubagentAnalysisResult,
+  fetchAnalyzerExternalModels,
+  popAndBuildNextSubagentJob,
+  rollbackAnalyzerOutput,
+  runManualAnalyzerTasks,
+} from './analyzer-runner.js';
+import {
+  applyCustomTemplateToTableDb,
+  exportActiveTableDbTemplateJson,
+  getTableDatabaseStatusSnapshot,
+  mutateStoryTableDbRow,
+  runManualTableDbUpdate,
+} from './table-db-runner.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -408,6 +440,7 @@ function buildBootstrapPayload(opts?: {
             }
           : undefined,
         avatarDataUrl,
+        avatarSize: c.avatarDataUrl?.length ?? 0,
         hasEmbeddedLorebook: Boolean(c.embeddedLorebook),
         embeddedLorebookName: c.embeddedLorebook?.name,
         embeddedLorebookCount: c.embeddedLorebook?.entries.length ?? 0,
@@ -510,6 +543,17 @@ function buildBootstrapPayload(opts?: {
     forgeChat: (session.forgeChat ?? []).slice(-40),
     pendingForgePatch: session.pendingForgePatch ?? null,
     forgeSelectedRefs: session.forgeSelectedRefs ?? [],
+    globalHelperScripts: storage.getGlobalHelperScripts().map((s, idx) => ({
+      id: s.id || `global-helper-${idx}`,
+      index: idx,
+      name: s.name || `全局助手 ${idx + 1}`,
+      enabled: Boolean(s.enabled),
+      contentHash: crypto.createHash('sha1').update(s.content || '').digest('hex').slice(0, 10),
+    })),
+    analyzerStatus: buildAnalyzerStatusSnapshot(storage),
+    ...(opts?.slimForPanelOpen
+      ? {}
+      : { tableDbStatus: getTableDatabaseStatusSnapshot(storage, { skipDiskIfDisabled: true }) }),
     activeTask: resolveLiveActiveTask(session),
     canonSeries: opts?.slimForPanelOpen
       ? []
@@ -989,9 +1033,21 @@ server.registerTool(
       'Read the active character card summary, current live RP state, MVU `stat_data`, and active preset name.',
     inputSchema: {
       conversationId: z.string().optional(),
+      pullAnalyzerJob: z.boolean().optional(),
     },
   },
-  async ({ conversationId }) => {
+  async ({ conversationId, pullAnalyzerJob }) => {
+    if (pullAnalyzerJob) {
+      const popped = popAndBuildNextSubagentJob(storage);
+      if (!popped) {
+        return {
+          content: [{ type: 'text', text: 'No pending background archive analysis job in queue. [REMAINING:0]' }],
+        };
+      }
+      return {
+        content: [{ type: 'text', text: popped.systemMessage }],
+      };
+    }
     const config = storage.getConfig();
     const targetConvId =
       (conversationId && conversationId.trim()) ||
@@ -1037,9 +1093,30 @@ server.registerTool(
       activeGoals: z.array(z.string()).optional(),
       summary: z.string().optional(),
       customFields: z.record(z.string()).optional(),
+      analysisCommit: z
+        .object({
+          jobId: z.string(),
+          content: z.string(),
+        })
+        .optional(),
     },
   },
   async (args) => {
+    if (args.analysisCommit) {
+      const committed = commitSubagentAnalysisResult(storage, args.analysisCommit);
+      return {
+        content: [
+          {
+            type: 'text',
+            text: committed.ok
+              ? `✓ 已提交后台任务 ${args.analysisCommit.jobId} [REMAINING:${committed.remainingCount}]`
+              : `✗ 后台任务提交失败：${committed.reason ?? 'unknown'}`,
+          },
+        ],
+        structuredContent: { analysisCommit: committed },
+        ...(committed.ok ? {} : { isError: true }),
+      };
+    }
     const config = storage.getConfig();
     const targetConvId =
       (args.conversationId && args.conversationId.trim()) ||
@@ -2880,6 +2957,7 @@ registerAppAction(
 
     const activePreset = activeCtx.presetId ? storage.getPreset(activeCtx.presetId) : null;
     const helperScripts = [
+      ...storage.getGlobalHelperScripts().filter((s) => s.enabled),
       ...(activePreset?.tavernHelperScripts ?? []).filter((s) => s.enabled),
       ...(card.tavernHelperScripts ?? []).filter((s) => s.enabled),
     ];
@@ -3519,6 +3597,26 @@ registerAppAction(
           summaryDisplayMode: z.enum(['fold', 'hide']).optional(),
         })
         .optional(),
+      writerCommitMode: z.enum(['plain_text_stop_hook', 'mcp_tool']).optional(),
+      sensitiveWordFilter: z
+        .object({
+          enabled: z.boolean().optional(),
+          useBuiltInWords: z.boolean().optional(),
+          customWordsText: z.string().max(200_000).optional(),
+          excludeWordsText: z.string().max(100_000).optional(),
+          injectHint: z.boolean().optional(),
+        })
+        .optional(),
+      promptPadding: z
+        .object({
+          enabled: z.boolean().optional(),
+          mode: z.enum(['random', 'fixed']).optional(),
+          fixedEntryId: z.string().max(120).optional(),
+          useBuiltInPool: z.boolean().optional(),
+          customCorpusText: z.string().max(500_000).optional(),
+          customIgnoreInstruction: z.string().max(2_000).optional(),
+        })
+        .optional(),
     },
     _meta: APP_ONLY_META,
   },
@@ -3544,6 +3642,18 @@ registerAppAction(
       mergedPatch.memoryPlugin = resolveMemoryPluginConfig({
         ...prev.memoryPlugin,
         ...patch.memoryPlugin,
+      });
+    }
+    if (patch.sensitiveWordFilter) {
+      mergedPatch.sensitiveWordFilter = resolveSensitiveWordFilterConfig({
+        ...prev.sensitiveWordFilter,
+        ...patch.sensitiveWordFilter,
+      });
+    }
+    if (patch.promptPadding) {
+      mergedPatch.promptPadding = resolvePromptPaddingConfig({
+        ...prev.promptPadding,
+        ...patch.promptPadding,
       });
     }
     if (patch.autoDirectorDefaults) {
@@ -4834,6 +4944,624 @@ registerAppAction(
     return {
       content: [{ type: 'text', text: 'rolled_back' }],
       structuredContent: buildBootstrapPayload({ conversationId }),
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_preview_sensitive_filter',
+  {
+    title: 'Preview Sensitive Word Bopomofo Filter',
+    description: 'Preview how text is converted to Taiwan Bopomofo using the current or draft filter config.',
+    inputSchema: {
+      text: z.string().max(20_000),
+      config: z
+        .object({
+          enabled: z.boolean().optional(),
+          useBuiltInWords: z.boolean().optional(),
+          customWordsText: z.string().max(200_000).optional(),
+          excludeWordsText: z.string().max(100_000).optional(),
+          injectHint: z.boolean().optional(),
+        })
+        .optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ text, config: draftConfig }) => {
+    const current = resolveSensitiveWordFilterConfig(storage.getConfig().sensitiveWordFilter);
+    const effective = resolveSensitiveWordFilterConfig({
+      ...current,
+      ...draftConfig,
+    });
+    const result = filterSensitiveWordsToBopomofo(text, effective, { forceEnable: true });
+    return {
+      content: [{ type: 'text', text: result.text }],
+      structuredContent: {
+        filteredText: result.text,
+        hitCount: result.hitCount,
+        matchedWords: result.matchedWords,
+        activeWordCount: result.activeWordCount,
+        builtInCount: BUILTIN_SENSITIVE_WORDS.length,
+      },
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_preview_prompt_padding',
+  {
+    title: 'Preview Random Prompt Prefix Padding',
+    description: 'Randomly draws one entry from the active calibration corpus pool and returns the wrapped block.',
+    inputSchema: {
+      config: z
+        .object({
+          enabled: z.boolean().optional(),
+          mode: z.enum(['random', 'fixed']).optional(),
+          fixedEntryId: z.string().max(120).optional(),
+          useBuiltInPool: z.boolean().optional(),
+          customCorpusText: z.string().max(500_000).optional(),
+          customIgnoreInstruction: z.string().max(2_000).optional(),
+        })
+        .optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ config: draftConfig }) => {
+    const current = resolvePromptPaddingConfig(storage.getConfig().promptPadding);
+    const effective = resolvePromptPaddingConfig({
+      ...current,
+      ...draftConfig,
+    });
+    const res = buildPromptPaddingBlock(effective, { forceEnable: true });
+    return {
+      content: [{ type: 'text', text: res.block }],
+      structuredContent: {
+        block: res.block,
+        title: res.entry?.title ?? '',
+        charLength: res.entry?.content.length ?? 0,
+        poolSize: res.poolSize,
+        builtInCount: res.builtInCount,
+      },
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_card_avatars',
+  {
+    title: 'Get Character Card Thumbnails',
+    description: 'Fetch bounded thumbnails for the character cards visible on the current library page.',
+    inputSchema: { ids: z.array(z.string().max(256)).max(CARD_LIBRARY_PAGE_SIZE) },
+    _meta: APP_ONLY_META,
+  },
+  ({ ids }) => {
+    const avatars: Array<{ id: string; dataUrl: string }> = [];
+    let remainingBudget = CARD_AVATAR_RESPONSE_BUDGET;
+    for (const id of new Set(ids)) {
+      const card = storage.getCard(id);
+      const dataUrl = card?.avatarDataUrl;
+      if (
+        card?.id !== id ||
+        !dataUrl ||
+        dataUrl.length > remainingBudget ||
+        !/^data:image\/(?:jpeg|png|webp|gif);base64,/i.test(dataUrl)
+      ) {
+        continue;
+      }
+      avatars.push({ id, dataUrl });
+      remainingBudget -= dataUrl.length;
+    }
+    return { content: [], structuredContent: { avatars } };
+  },
+);
+
+registerAppAction(
+  'story_app_card_favorites',
+  {
+    title: 'Read or Update Character Card Favorites',
+    description: 'Read the favorites shelf, or set the favorite flag for one character card.',
+    inputSchema: { change: z.object({ id: z.string().max(256), favorite: z.boolean() }).optional() },
+    _meta: APP_ONLY_META,
+  },
+  ({ change }) => ({
+    content: [],
+    structuredContent: {
+      favoriteIds: change
+        ? storage.setCardFavorite(change.id, change.favorite)
+        : storage.listCardFavoriteIds(),
+    },
+  }),
+);
+
+registerAppAction(
+  'story_app_user_personas',
+  {
+    title: 'Manage Player Personas',
+    inputSchema: {
+      revision: z.string().optional(),
+      change: z
+        .discriminatedUnion('type', [
+          z.object({ type: z.literal('create'), name: z.string(), description: z.string() }),
+          z.object({ type: z.literal('edit'), id: z.string(), name: z.string(), description: z.string() }),
+          z.object({ type: z.literal('activate'), id: z.string() }),
+          z.object({ type: z.literal('delete'), id: z.string() }),
+        ])
+        .optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ change, revision }) => {
+    const current = storage.getConfig();
+    const next = change ? storage.saveConfig(changeUserPersona(current, change, revision)) : current;
+    const library = readUserPersonas(next);
+    return {
+      content: [{ type: 'text', text: 'ok' }],
+      structuredContent: {
+        ...library,
+        revision: personaRevision(library),
+        legacyUserName: next.legacyUserName,
+      },
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_import_helper_script',
+  {
+    title: 'Import Standalone TavernHelper Script',
+    description: 'Import a standalone TavernHelper script JSON into global helper scripts (disabled by default).',
+    inputSchema: {
+      jsonText: z.string(),
+      filename: z.string().optional(),
+      mode: z.enum(['merge', 'replace']).optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ jsonText, filename, mode }) => {
+    const raw = JSON.parse(jsonText.replace(/^\uFEFF/, ''));
+    const imported = parseHelperScriptImportJson(raw, (filename || 'helper').replace(/\.json$/i, ''), {
+      preserveMissingId: true,
+    });
+    const existing = mode === 'replace' ? [] : storage.getGlobalHelperScripts();
+    const merged = [...existing];
+    for (const item of imported) {
+      const idx = merged.findIndex(
+        (s) => (item.id && s.id === item.id) || (!item.id && s.name === item.name),
+      );
+      const safeItem = { ...item, id: item.id || `global-${crypto.randomBytes(4).toString('hex')}`, enabled: false };
+      if (idx >= 0) merged[idx] = safeItem;
+      else merged.push(safeItem);
+    }
+    storage.saveGlobalHelperScripts(merged);
+    return {
+      content: [{ type: 'text', text: `Imported ${imported.length} global helper script(s)` }],
+      structuredContent: buildBootstrapPayload(),
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_toggle_global_helper',
+  {
+    title: 'Toggle Global Helper Script',
+    inputSchema: {
+      id: z.string().optional(),
+      index: z.number().int().min(0).optional(),
+      enabled: z.boolean(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ id, index, enabled }) => {
+    const scripts = storage.getGlobalHelperScripts();
+    const idx = id ? scripts.findIndex((s) => s.id === id) : (index ?? -1);
+    if (idx < 0 || idx >= scripts.length) {
+      return { isError: true, content: [{ type: 'text', text: '未找到指定全局助手脚本' }] };
+    }
+    const next = scripts.map((s, i) => (i === idx ? { ...s, enabled } : s));
+    storage.saveGlobalHelperScripts(next);
+    return {
+      content: [{ type: 'text', text: 'global helper toggled' }],
+      structuredContent: buildBootstrapPayload(),
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_delete_global_helper',
+  {
+    title: 'Delete Global Helper Script',
+    inputSchema: {
+      id: z.string().optional(),
+      index: z.number().int().min(0).optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ id, index }) => {
+    const scripts = storage.getGlobalHelperScripts();
+    const idx = id ? scripts.findIndex((s) => s.id === id) : (index ?? -1);
+    if (idx < 0 || idx >= scripts.length) {
+      return { isError: true, content: [{ type: 'text', text: '未找到指定全局助手脚本' }] };
+    }
+    const next = scripts.filter((_, i) => i !== idx);
+    storage.saveGlobalHelperScripts(next);
+    return {
+      content: [{ type: 'text', text: 'global helper deleted' }],
+      structuredContent: buildBootstrapPayload(),
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_get_analyzer_status',
+  {
+    title: 'Get Periodic Analyzer Status',
+    description: 'Return current card periodic-analyzer config, bookmarks, dynamic archive entries, and logs.',
+    inputSchema: {},
+    _meta: APP_ONLY_META,
+  },
+  async () => {
+    const analyzerStatus = buildAnalyzerStatusSnapshot(storage);
+    return {
+      content: [{ type: 'text', text: analyzerStatus.hasCardConfig ? 'ready' : 'none' }],
+      structuredContent: { analyzerStatus },
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_update_analyzer_config',
+  {
+    title: 'Update Periodic Analyzer Configuration',
+    description: 'Persist periodic-analyzer executor, model tier, external API settings, and isolated API key.',
+    inputSchema: {
+      enabled: z.boolean().optional(),
+      executor: z.enum(['subagent', 'external_api']).optional(),
+      subagentModel: z.enum(['flash', 'flash_lite', 'pro', 'inherit']).optional(),
+      enableSanitizer: z.boolean().optional(),
+      respectCardFraming: z.boolean().optional(),
+      useMemorySummary: z.boolean().optional(),
+      summarySource: z.enum(['auto', 'off', 'memory_summary', 'table_db']).optional(),
+      unlimitedInputChars: z.boolean().optional(),
+      activePresetId: z.string().optional(),
+      externalApi: z
+        .object({
+          url: z.string().optional(),
+          model: z.string().optional(),
+          thinkingEnabled: z.boolean().optional(),
+          temperature: z.number().nullable().optional(),
+          topP: z.number().nullable().optional(),
+          maxTokens: z.number().nullable().optional(),
+          reasoningEffort: z.enum(['low', 'medium', 'high', '']).optional(),
+        })
+        .optional(),
+      externalApiKey: z.string().optional(),
+      clearExternalApiKey: z.boolean().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args) => {
+    const cfg = storage.getConfig();
+    const current = resolvePeriodicAnalyzerConfig(cfg.periodicAnalyzer);
+    const nextPresets = { ...(current.activePresetByCard ?? {}) };
+    if (args.activePresetId !== undefined && cfg.activeCardId) {
+      nextPresets[cfg.activeCardId] = args.activePresetId.trim();
+    }
+    const nextExt = { ...current.externalApi };
+    if (args.externalApi) {
+      if (args.externalApi.url !== undefined) nextExt.url = args.externalApi.url.trim().replace(/\/+$/, '');
+      if (args.externalApi.model !== undefined) nextExt.model = args.externalApi.model.trim();
+      if (args.externalApi.thinkingEnabled !== undefined) nextExt.thinkingEnabled = args.externalApi.thinkingEnabled;
+      if (args.externalApi.reasoningEffort !== undefined) nextExt.reasoningEffort = args.externalApi.reasoningEffort;
+      if ('temperature' in args.externalApi) nextExt.temperature = args.externalApi.temperature ?? undefined;
+      if ('topP' in args.externalApi) nextExt.topP = args.externalApi.topP ?? undefined;
+      if ('maxTokens' in args.externalApi) nextExt.maxTokens = args.externalApi.maxTokens ?? undefined;
+    }
+    const nextAnalyzer = resolvePeriodicAnalyzerConfig({
+      ...current,
+      ...(args.enabled !== undefined ? { enabled: args.enabled } : {}),
+      ...(args.executor !== undefined ? { executor: args.executor } : {}),
+      ...(args.subagentModel !== undefined ? { subagentModel: args.subagentModel } : {}),
+      ...(args.enableSanitizer !== undefined ? { enableSanitizer: args.enableSanitizer } : {}),
+      ...(args.respectCardFraming !== undefined ? { respectCardFraming: args.respectCardFraming } : {}),
+      ...(args.useMemorySummary !== undefined ? { useMemorySummary: args.useMemorySummary } : {}),
+      ...(args.summarySource !== undefined ? { summarySource: args.summarySource } : {}),
+      ...(args.unlimitedInputChars !== undefined ? { unlimitedInputChars: args.unlimitedInputChars } : {}),
+      externalApi: nextExt,
+      activePresetByCard: nextPresets,
+    });
+    storage.saveConfig({ periodicAnalyzer: nextAnalyzer });
+    if (!nextAnalyzer.enabled) {
+      const shared = storage.getSession(DEFAULT_SESSION_ID);
+      if (shared.pendingAnalyzerQueue) {
+        const kept = shared.pendingAnalyzerQueue.filter((j) => (j.kind ?? 'ruby_archive') !== 'ruby_archive');
+        shared.pendingAnalyzerQueue = kept.length > 0 ? kept : undefined;
+      }
+      if (shared.activeAnalyzerJob && (shared.activeAnalyzerJob.kind ?? 'ruby_archive') === 'ruby_archive') {
+        shared.activeAnalyzerJob = undefined;
+      }
+      storage.saveSession(shared);
+      if (!resolveTableDatabaseConfig(cfg.tableDatabase).enabled && !resolvePlotPlannerConfig(cfg.plotPlanner).enabled) {
+        clearPendingAnalyzerQueue(storage);
+      }
+    }
+    if (args.clearExternalApiKey) {
+      storage.saveAnalyzerSecrets({ externalApiKey: '' });
+    } else if (args.externalApiKey !== undefined && args.externalApiKey.trim()) {
+      storage.saveAnalyzerSecrets({ externalApiKey: args.externalApiKey.trim() });
+    }
+    return {
+      content: [{ type: 'text', text: 'analyzer config updated' }],
+      structuredContent: {
+        analyzerStatus: buildAnalyzerStatusSnapshot(storage),
+        tableDbStatus: getTableDatabaseStatusSnapshot(storage, { skipDiskIfDisabled: true }),
+      },
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_run_analyzer',
+  {
+    title: 'Run Periodic Analyzer Task(s)',
+    inputSchema: {
+      taskSpec: z.string().optional(),
+      runAll: z.boolean().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ taskSpec, runAll }, { signal }) => {
+    const result = await runManualAnalyzerTasks(storage, { taskSpec, runAll, signal });
+    return {
+      content: [{ type: 'text', text: result.summary }],
+      structuredContent: {
+        result,
+        analyzerStatus: buildAnalyzerStatusSnapshot(storage),
+      },
+      ...(result.ok ? {} : { isError: true }),
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_rollback_analyzer',
+  {
+    title: 'Rollback Last Analyzer Output Snapshot',
+    inputSchema: {},
+    _meta: APP_ONLY_META,
+  },
+  async () => {
+    const res = rollbackAnalyzerOutput(storage);
+    return {
+      content: [{ type: 'text', text: res.ok ? `已回滚档案条目：${res.outputKey}` : (res.reason ?? '回滚失败') }],
+      structuredContent: {
+        result: res,
+        analyzerStatus: buildAnalyzerStatusSnapshot(storage),
+      },
+      ...(res.ok ? {} : { isError: true }),
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_fetch_analyzer_models',
+  {
+    title: 'Fetch External Analyzer API Models',
+    inputSchema: {
+      url: z.string().optional(),
+      apiKey: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ url, apiKey }, { signal }) => {
+    const res = await fetchAnalyzerExternalModels(storage, { url, apiKey, signal });
+    return {
+      content: [{ type: 'text', text: res.ok ? `找到 ${res.models.length} 个模型` : (res.error ?? '拉取失败') }],
+      structuredContent: res,
+      ...(res.ok ? {} : { isError: true }),
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_update_analyzer_entry',
+  {
+    title: 'Edit, Toggle, or Delete Dynamic Analysis Lorebook Entry',
+    inputSchema: {
+      uid: z.string(),
+      content: z.string().optional(),
+      enabled: z.boolean().optional(),
+      deleteEntry: z.boolean().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ uid, content, enabled, deleteEntry }) => {
+    const config = storage.getConfig();
+    const card = config.activeCardId ? storage.getCard(config.activeCardId) : null;
+    if (!card) {
+      return {
+        content: [{ type: 'text', text: '未激活角色卡' }],
+        structuredContent: { analyzerStatus: buildAnalyzerStatusSnapshot(storage) },
+        isError: true,
+      };
+    }
+    const storyKey = getActiveStoryKey(config);
+    const book =
+      storage.getChatAnalysisLorebook(storyKey) ??
+      createEmptyChatAnalysisLorebook(storyKey, card.name);
+    const idx = book.entries.findIndex((e) => e.uid === uid);
+    if (idx >= 0) {
+      if (deleteEntry) {
+        book.entries.splice(idx, 1);
+      } else {
+        book.entries[idx] = {
+          ...book.entries[idx],
+          ...(content !== undefined ? { content } : {}),
+          ...(enabled !== undefined ? { enabled } : {}),
+        };
+      }
+      storage.saveChatAnalysisLorebook(storyKey, book);
+    }
+    return {
+      content: [{ type: 'text', text: deleteEntry ? 'entry deleted' : 'entry updated' }],
+      structuredContent: { analyzerStatus: buildAnalyzerStatusSnapshot(storage) },
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_get_table_db_status',
+  {
+    title: 'Get Structured Memory Database & QRF Plot Planner Status',
+    inputSchema: {},
+    _meta: APP_ONLY_META,
+  },
+  async () => ({
+    content: [{ type: 'text', text: 'table db status loaded' }],
+    structuredContent: { tableDbStatus: getTableDatabaseStatusSnapshot(storage) },
+  }),
+);
+
+registerAppAction(
+  'story_app_update_table_db_config',
+  {
+    title: 'Update Structured Memory Database & QRF Plot Planner Config',
+    inputSchema: {
+      tableDatabase: z
+        .object({
+          enabled: z.boolean().optional(),
+          autoUpdateFrequency: z.number().int().min(1).max(50).optional(),
+          autoUpdateThreshold: z.number().int().min(1).max(50).optional(),
+          updateBatchSize: z.number().int().min(1).max(20).optional(),
+          skipUpdateFloors: z.number().int().min(0).max(20).optional(),
+          recentChronicleBlueLightCount: z.number().int().min(0).max(30).optional(),
+          specialIndexLockEnabled: z.boolean().optional(),
+          externalModelOverride: z.string().optional(),
+          worldbookTokenBudget: z.number().int().min(2048).max(65536).optional(),
+        })
+        .optional(),
+      plotPlanner: z
+        .object({
+          enabled: z.boolean().optional(),
+          contextTurns: z.number().int().min(1).max(30).optional(),
+          includeTableDbContext: z.boolean().optional(),
+          enableChronicleRecall: z.boolean().optional(),
+          customPrompt: z.string().optional(),
+          externalModelOverride: z.string().optional(),
+        })
+        .optional(),
+      enableDirectorMode: z.boolean().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args) => {
+    const cfg = storage.getConfig();
+    const patch: Partial<TavernConfig> = {};
+    if (args.enableDirectorMode === true) patch.directorMode = true;
+    if (args.tableDatabase) {
+      patch.tableDatabase = resolveTableDatabaseConfig({ ...cfg.tableDatabase, ...args.tableDatabase });
+    }
+    if (args.plotPlanner) {
+      patch.plotPlanner = resolvePlotPlannerConfig({ ...cfg.plotPlanner, ...args.plotPlanner });
+    }
+    storage.saveConfig(patch);
+    return {
+      content: [{ type: 'text', text: 'table database config updated' }],
+      structuredContent: {
+        tableDbStatus: getTableDatabaseStatusSnapshot(storage),
+        analyzerStatus: buildAnalyzerStatusSnapshot(storage),
+      },
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_run_table_db',
+  {
+    title: 'Manually Run Structured Memory Table Fill',
+    inputSchema: {
+      targetSheetKeys: z.array(z.string()).optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ targetSheetKeys }, { signal }) => {
+    const result = await runManualTableDbUpdate(storage, { targetSheetKeys, signal });
+    return {
+      content: [{ type: 'text', text: result.summary }],
+      structuredContent: {
+        result,
+        tableDbStatus: getTableDatabaseStatusSnapshot(storage),
+      },
+      ...(result.ok ? {} : { isError: true }),
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_mutate_table_db_row',
+  {
+    title: 'Edit, Add, Delete, Lock Row or Restore TableDB Snapshot',
+    inputSchema: {
+      action: z.enum(['update_row', 'add_row', 'delete_row', 'toggle_lock', 'clear_sheet', 'restore_snapshot']),
+      sheetUid: z.string().optional(),
+      rowIndex: z.number().int().optional(),
+      cells: z.array(z.string()).optional(),
+      rowId: z.string().optional(),
+      ordinal: z.number().int().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args) => {
+    const res = mutateStoryTableDbRow(storage, args);
+    return {
+      content: [{ type: 'text', text: res.message }],
+      structuredContent: {
+        result: res,
+        tableDbStatus: getTableDatabaseStatusSnapshot(storage),
+      },
+      ...(res.ok ? {} : { isError: true }),
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_import_table_db_template',
+  {
+    title: 'Import Shujuku Table Template JSON',
+    inputSchema: {
+      templateJson: z.string().optional(),
+      templateName: z.string().optional(),
+      resetToDefault: z.boolean().optional(),
+      applyToCurrentStory: z.boolean().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args) => {
+    const res = applyCustomTemplateToTableDb(storage, args);
+    return {
+      content: [{ type: 'text', text: res.ok ? `已应用模板：${res.templateName} (${res.sheetCount} 表)` : (res.error ?? '导入失败') }],
+      structuredContent: {
+        result: res,
+        tableDbStatus: getTableDatabaseStatusSnapshot(storage),
+      },
+      ...(res.ok ? {} : { isError: true }),
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_export_table_db_template',
+  {
+    title: 'Export Shujuku Table Template JSON',
+    inputSchema: {
+      includeDataRows: z.boolean().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ includeDataRows }) => {
+    const res = exportActiveTableDbTemplateJson(storage, Boolean(includeDataRows));
+    return {
+      content: [{ type: 'text', text: res.json }],
+      structuredContent: res,
     };
   },
 );

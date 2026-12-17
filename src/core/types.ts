@@ -1,3 +1,10 @@
+import type {
+  PendingPlotPlan,
+  PlotPlannerConfig,
+  TableDatabaseConfig,
+} from './table-db-types.js';
+export * from './table-db-types.js';
+
 export interface LorebookEntry {
   uid: string;
   keys: string[];
@@ -44,7 +51,9 @@ export interface TavernHelperScript {
   name: string;
   content: string;
   enabled: boolean;
+  info?: string;
   buttons?: TavernHelperScriptButton[];
+  button?: { enabled: boolean; buttons: TavernHelperScriptButton[] };
   data?: Record<string, unknown>;
 }
 
@@ -88,6 +97,8 @@ export interface PresetPromptItem {
   injectionOrder: number;
   isSectionHeader: boolean;
   forbidOverrides?: boolean;
+  extra?: Record<string, unknown>;
+  unused?: boolean;
 }
 
 export interface RegexScript {
@@ -104,6 +115,8 @@ export interface RegexScript {
   maxDepth?: number | null;
   /** 0 = NONE, 1 = RAW, 2 = ESCAPED */
   substituteRegex?: number;
+  runOnEdit?: boolean;
+  strictPlacement?: boolean;
 }
 
 export interface Preset {
@@ -113,6 +126,8 @@ export interface Preset {
   regexScripts: RegexScript[];
   tavernHelperScripts?: TavernHelperScript[];
   samplingMeta: Record<string, unknown>;
+  extensions?: Record<string, unknown>;
+  resourceOrigins?: string[];
   importedAt: string;
 }
 
@@ -271,6 +286,8 @@ export interface StoryTurn {
   turnId: string;
   index: number;
   userMessage?: string;
+  /** Speaker at the time of the turn. Older logs use the pre-migration name. */
+  userName?: string;
   narrative: string;
   thought?: string;
   /** Per-turn concise plot summary (~200 chars) used when this floor falls outside the full-prose window */
@@ -412,6 +429,36 @@ export interface DispatchTicket {
   chapterRewriteTask?: ChapterRewriteTask;
 }
 
+export interface SensitiveWordFilterConfig {
+  /** Master toggle for pre-prompt sensitive-word to Taiwan Bopomofo (注音符号) filtering */
+  enabled: boolean;
+  /** Whether to include the built-in common single-char & two-char sensitive word list (default true) */
+  useBuiltInWords: boolean;
+  /** User custom rules, one per line: `词` (auto Bopomofo) or `词=自定义注音` (`#` lines are comments) */
+  customWordsText: string;
+  /** Whitelist of words exempted from replacement, one per line */
+  excludeWordsText: string;
+  /** Whether to inject a brief system hint so the model naturally understands Bopomofo terms (default true) */
+  injectHint: boolean;
+}
+
+export interface PromptPaddingConfig {
+  /** Master toggle for prepending a calibration corpus entry to assembled prompts */
+  enabled: boolean;
+  /** Selection mode: 'random' picks a random entry each turn; 'fixed' pins one entry for KV-Cache prefix stability */
+  mode?: 'random' | 'fixed';
+  /** Entry ID pinned when mode === 'fixed' (e.g. 'builtin-1' or 'custom-1') */
+  fixedEntryId?: string;
+  /** Whether to include the built-in corpus pool (default true) */
+  useBuiltInPool: boolean;
+  /** Optional user custom corpus entries separated by a standalone `---` line */
+  customCorpusText: string;
+  /** Optional custom ignore directive placed at the top of the isolation tag (blank = built-in directive) */
+  customIgnoreInstruction?: string;
+}
+
+export type WriterCommitMode = 'plain_text_stop_hook' | 'mcp_tool';
+
 export interface BackgroundTaskStatus {
   kind: 'writer' | 'auto_writer' | 'novel_writer' | 'forge' | 'director' | 'rewrite';
   phase: 'dispatched' | 'running' | 'tool' | 'done';
@@ -427,6 +474,159 @@ export interface BackgroundTaskStatus {
   committedFloor?: number;
 }
 
+export interface ScopedVariablesBuckets {
+  chatByStoryKey?: Record<string, Record<string, unknown>>;
+  scriptByStoryKey?: Record<string, Record<string, Record<string, unknown>>>;
+  characterByCardId?: Record<string, Record<string, unknown>>;
+  presetByPresetId?: Record<string, Record<string, unknown>>;
+  global?: Record<string, unknown>;
+}
+
+export type PeriodicAnalyzerExecutor = 'subagent' | 'external_api';
+export type PeriodicAnalyzerSubagentModel = 'flash' | 'flash_lite' | 'pro' | 'inherit';
+
+export interface PeriodicAnalyzerExternalApiConfig {
+  url: string;
+  model: string;
+  thinkingEnabled?: boolean;
+  temperature?: number;
+  topP?: number;
+  maxTokens?: number;
+  reasoningEffort?: 'low' | 'medium' | 'high' | '';
+}
+
+export type PeriodicAnalyzerSummarySource = 'auto' | 'off' | 'memory_summary' | 'table_db';
+
+export interface PeriodicAnalyzerConfig {
+  enabled: boolean;
+  executor: PeriodicAnalyzerExecutor;
+  subagentModel: PeriodicAnalyzerSubagentModel;
+  externalApi: PeriodicAnalyzerExternalApiConfig;
+  enableSanitizer: boolean;
+  respectCardFraming: boolean;
+  useMemorySummary: boolean;
+  summarySource?: PeriodicAnalyzerSummarySource;
+  unlimitedInputChars: boolean;
+  activePresetByCard?: Record<string, string>;
+}
+
+export interface PeriodicAnalyzerSecrets {
+  externalApiKey?: string;
+}
+
+export type BackgroundAnalyzerJobKind = 'ruby_archive' | 'table_db' | 'plot_plan';
+
+export interface PendingAnalyzerTaskJob {
+  jobId: string;
+  kind?: BackgroundAnalyzerJobKind;
+  storyKey: string;
+  cardId: string;
+  presetId: string;
+  taskKey: string;
+  displayName: string;
+  source: 'auto' | 'manual';
+  endOrdinal: number;
+  createdAt: number;
+  tableDbScope?: 'incremental' | 'full';
+  tableDbTargetTables?: number[];
+  plotUserInput?: string;
+  tableGroup?: {
+    groupId: number;
+    sheetKeys: string[];
+    sheetNames: string[];
+    startOrdinal: number;
+    endOrdinal: number;
+    batchSize: number;
+    contextDepth: number;
+  };
+  plotRequest?: {
+    userInput: string;
+    inputHash: string;
+  };
+}
+
+export function createDefaultPeriodicAnalyzerConfig(): PeriodicAnalyzerConfig {
+  return {
+    enabled: false,
+    executor: 'subagent',
+    subagentModel: 'flash',
+    externalApi: {
+      url: '',
+      model: '',
+      thinkingEnabled: false,
+      reasoningEffort: '',
+    },
+    enableSanitizer: true,
+    respectCardFraming: true,
+    useMemorySummary: false,
+    summarySource: 'auto',
+    unlimitedInputChars: false,
+    activePresetByCard: {},
+  };
+}
+
+export function resolvePeriodicAnalyzerConfig(
+  partial?: Partial<PeriodicAnalyzerConfig> | null,
+): PeriodicAnalyzerConfig {
+  const def = createDefaultPeriodicAnalyzerConfig();
+  if (!partial || typeof partial !== 'object') return def;
+  const executor: PeriodicAnalyzerExecutor =
+    partial.executor === 'external_api' ? 'external_api' : 'subagent';
+  const subagentModel: PeriodicAnalyzerSubagentModel =
+    partial.subagentModel === 'flash_lite' ||
+    partial.subagentModel === 'pro' ||
+    partial.subagentModel === 'inherit'
+      ? partial.subagentModel
+      : 'flash';
+  const ext = partial.externalApi;
+  const temp = typeof ext?.temperature === 'number' && Number.isFinite(ext.temperature)
+    ? Math.max(0, Math.min(2, ext.temperature))
+    : undefined;
+  const topP = typeof ext?.topP === 'number' && Number.isFinite(ext.topP)
+    ? Math.max(0, Math.min(1, ext.topP))
+    : undefined;
+  const maxTokens = typeof ext?.maxTokens === 'number' && Number.isFinite(ext.maxTokens)
+    ? Math.max(256, Math.min(65536, Math.round(ext.maxTokens)))
+    : undefined;
+  const reasoningEffort =
+    ext?.reasoningEffort === 'low' ||
+    ext?.reasoningEffort === 'medium' ||
+    ext?.reasoningEffort === 'high'
+      ? ext.reasoningEffort
+      : '';
+  return {
+    enabled: partial.enabled ?? def.enabled,
+    executor,
+    subagentModel,
+    externalApi: {
+      url: String(ext?.url ?? '').trim().replace(/\/+$/, ''),
+      model: String(ext?.model ?? '').trim(),
+      thinkingEnabled: ext?.thinkingEnabled === true,
+      ...(temp !== undefined ? { temperature: temp } : {}),
+      ...(topP !== undefined ? { topP } : {}),
+      ...(maxTokens !== undefined ? { maxTokens } : {}),
+      reasoningEffort,
+    },
+    enableSanitizer: partial.enableSanitizer ?? def.enableSanitizer,
+    respectCardFraming: partial.respectCardFraming ?? def.respectCardFraming,
+    useMemorySummary: Boolean(partial.useMemorySummary),
+    summarySource:
+      partial.summarySource === 'off' ||
+      partial.summarySource === 'memory_summary' ||
+      partial.summarySource === 'table_db' ||
+      partial.summarySource === 'auto'
+        ? partial.summarySource
+        : partial.useMemorySummary
+          ? 'memory_summary'
+          : 'auto',
+    unlimitedInputChars: Boolean(partial.unlimitedInputChars),
+    activePresetByCard:
+      partial.activePresetByCard && typeof partial.activePresetByCard === 'object'
+        ? { ...partial.activePresetByCard }
+        : {},
+  };
+}
+
 export interface SessionRuntime {
   conversationId: string;
   turnCount: number;
@@ -434,6 +634,7 @@ export interface SessionRuntime {
   /** Tracks which card & preset had SessionStart injected into this conversation */
   sessionStartCardId?: string;
   sessionStartPresetId?: string;
+  sessionStartPersonaSignature?: string;
   /** Lorebook entry key (`${bookId}:${uid}`) -> last turn injected */
   injectedLorebookTurns: Record<string, number>;
   lastStateInjectedHash: string;
@@ -458,6 +659,13 @@ export interface SessionRuntime {
   stagedSidePaneInputAt?: number;
   /** Fallback user message captured by PreInvocation in case story_commit_turn omits userMessage */
   lastUserInputForCommit?: string;
+  lastTurnPersona?: { storyKey: string; userName: string; userPersona: string; startedAt: number };
+  scopedVariables?: ScopedVariablesBuckets;
+  isAnalyzerSubagent?: boolean;
+  pendingAnalyzerQueue?: PendingAnalyzerTaskJob[];
+  activeAnalyzerJob?: PendingAnalyzerTaskJob;
+  pendingPlotPlan?: PendingPlotPlan;
+  pendingDirectorScriptPrompts?: Array<{ id?: string; position?: string; depth?: number; role?: string; content: string }>;
   /** Tracks whether [Memory Summary Contract] has already been injected in this session */
   memoryContractInjected?: boolean;
   /** Stream-scoped MVU signature (`${cardId}#${slotId}|${hash}`) of blocks applied by latest story_commit_turn */
@@ -495,6 +703,15 @@ export interface SessionRuntime {
   turnCancelledAt?: number;
   /** Live background subagent heartbeat status shown in the side-pane top bar */
   activeTask?: BackgroundTaskStatus;
+  /** Set on writer subagent session when Stop-hook plain-text commit is disabled for this specific turn (e.g. Auto-Director / Rewrite / MCP mode) */
+  writerUsesMcpTool?: boolean;
+  /** Parent card/slot/userMessage metadata cached on writer subagent session for Stop-hook plain-text commit */
+  writerCardId?: string;
+  writerSlotId?: string;
+  writerUserMessage?: string;
+  /** Ticket/turn ID already committed by Stop hook so second-round receipt stop exits cleanly */
+  stopHookCommittedTurnId?: string;
+  stopHookTicketId?: string;
   /** Interactive Director Console conversation history (strictly isolated from story floors & main chat) */
   directorChat?: DirectorChatMessage[];
   /** Per-window selected story tone chips (inspired by ST-Director-Planner) */
@@ -542,10 +759,28 @@ export interface ChatSlotSummary {
   updatedAt: string;
 }
 
+export interface UserPersona {
+  id: string;
+  name: string;
+  description: string;
+}
+
+export interface UserPersonaLibrary {
+  activeId: string;
+  profiles: UserPersona[];
+}
+
+export type UserPersonaChange =
+  | { type: 'create'; name: string; description: string }
+  | { type: 'edit'; id: string; name: string; description: string }
+  | { type: 'activate' | 'delete'; id: string };
+
 export interface TavernConfig {
   enabled: boolean;
   userName: string;
   userPersona: string;
+  userPersonas?: UserPersonaLibrary;
+  legacyUserName?: string;
   activeCardId: string | null;
   activePresetId: string | null;
   activeLorebookIds: string[];
@@ -597,6 +832,18 @@ export interface TavernConfig {
   visibleFloorLimit?: number;
   /** Memory & sliding-window summary plugin configuration */
   memoryPlugin?: MemoryPluginConfig;
+  /** Writer subagent commit mode: default 'plain_text_stop_hook' (zero-tool plain text auto-committed by Stop hook) or legacy 'mcp_tool' */
+  writerCommitMode?: WriterCommitMode;
+  /** Pre-prompt sensitive-word to Taiwan Bopomofo (注音符号) filter configuration */
+  sensitiveWordFilter?: SensitiveWordFilterConfig;
+  /** Optional random prefix calibration corpus injection configuration */
+  promptPadding?: PromptPaddingConfig;
+  /** Structured memory table database configuration */
+  tableDatabase?: TableDatabaseConfig;
+  /** Periodic archive analyzer configuration */
+  periodicAnalyzer?: PeriodicAnalyzerConfig;
+  /** Pre-generation QRF plot planner configuration */
+  plotPlanner?: PlotPlannerConfig;
 }
 
 export function createDefaultState(): LiveCharacterState {

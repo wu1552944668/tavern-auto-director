@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import path from 'node:path';
 
 export interface ParsedWaveOption {
   label: string;
@@ -201,4 +202,66 @@ export function extractWaveOptions(texts: string[]): ParsedWaveOption[] {
     if (options.length > 0) return options;
   }
   return [];
+}
+
+export interface LatestAssistantReply {
+  content: string;
+  thinking?: string;
+}
+
+function resolveFullTranscriptPath(transcriptPath: string): string {
+  if (path.basename(transcriptPath) === 'transcript.jsonl') {
+    const fullPath = path.join(path.dirname(transcriptPath), 'transcript_full.jsonl');
+    if (fs.existsSync(fullPath)) {
+      return fullPath;
+    }
+  }
+  return transcriptPath;
+}
+
+/**
+ * Reads the most recent plain-text assistant reply (`PLANNER_RESPONSE` without tool calls)
+ * from an Antigravity transcript file, preferring sibling `transcript_full.jsonl` when present
+ * so long narrative turns are never truncated by `truncated_fields`.
+ */
+export function readLatestAssistantReplyFromTranscript(
+  transcriptPath: string | undefined,
+): LatestAssistantReply | null {
+  if (!transcriptPath) return null;
+  const targetPath = resolveFullTranscriptPath(transcriptPath);
+  if (!fs.existsSync(targetPath)) return null;
+  try {
+    const { lines } = readTailLines(targetPath, EXTENDED_STAMP_TAIL_BYTES);
+    for (let i = lines.length - 1; i >= 0; i--) {
+      let obj: Record<string, unknown>;
+      try {
+        obj = JSON.parse(lines[i]) as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+      const isPlanner = obj.type === 'PLANNER_RESPONSE' || obj.source === 'MODEL';
+      if (!isPlanner) continue;
+      if (Array.isArray(obj.tool_calls) && obj.tool_calls.length > 0) continue;
+
+      const rawContent =
+        typeof obj.content === 'string'
+          ? obj.content
+          : typeof obj.response === 'string'
+            ? obj.response
+            : typeof obj.text === 'string'
+              ? obj.text
+              : '';
+      const content = rawContent.trim();
+      if (!content) continue;
+
+      const thinking =
+        typeof obj.thinking === 'string' && obj.thinking.trim().length > 0
+          ? obj.thinking.trim()
+          : undefined;
+      return { content, thinking };
+    }
+    return null;
+  } catch {
+    return null;
+  }
 }

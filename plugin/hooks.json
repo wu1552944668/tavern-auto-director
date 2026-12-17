@@ -13,6 +13,13 @@
         "command": "node ./dist/agy/hook-pre-invocation.js",
         "timeout": 20
       }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node ./dist/agy/hook-stop.js",
+        "timeout": 20
+      }
     ]
   }
 }

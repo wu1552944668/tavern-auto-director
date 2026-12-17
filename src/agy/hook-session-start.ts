@@ -8,7 +8,8 @@ import {
 import { StoryLogStore, resolveStoryKey } from '../core/story-log.js';
 import { buildForgeReferenceDigest, listForgeReferenceFiles } from '../core/forge-engine.js';
 import { CanonShelfStore, formatWorkStyleProfileBlock } from '../core/canon-shelf.js';
-import type { DispatchTicket, Lorebook } from '../core/types.js';
+import { buildTableDatabaseLorebook } from '../core/table-db-worldbook.js';
+import { resolveTableDatabaseConfig, type DispatchTicket, type Lorebook } from '../core/types.js';
 
 export interface SessionStartInput {
   conversationId?: string;
@@ -366,6 +367,21 @@ export function buildWriterTicketInjection(
   const presetId = ticket.presetId !== undefined ? ticket.presetId : config.activePresetId;
   const preset = presetId ? storage.getPreset(presetId) : null;
   const lorebooks: Lorebook[] = storage.resolveEffectiveLorebooks(card, config);
+  const activeStoryKeyForMem = resolveStoryKey(card.id, ticket.slotId || 'default');
+  const chatArchiveBook = storage.getChatAnalysisLorebook(activeStoryKeyForMem);
+  if (chatArchiveBook && chatArchiveBook.entries.length > 0) {
+    lorebooks.push(chatArchiveBook);
+  }
+  const dbCfg = resolveTableDatabaseConfig(config.tableDatabase);
+  if (dbCfg.enabled) {
+    const dbState = storage.getStoryTableDatabase(activeStoryKeyForMem);
+    if (dbState) {
+      const tableBook = buildTableDatabaseLorebook(dbState, dbCfg);
+      if (tableBook && tableBook.entries.length > 0) {
+        lorebooks.push(tableBook);
+      }
+    }
+  }
 
   const writerSession = storage.getSession(writerConvId);
   const parentSession = storage.getSession(targetConvId);
@@ -485,6 +501,9 @@ export function buildWriterTicketInjection(
       }
     : undefined;
 
+  const commitMode = config.writerCommitMode ?? 'plain_text_stop_hook';
+  const usePlainTextStopHook =
+    commitMode === 'plain_text_stop_hook' && !isAdvisor && !isChapterRewrite && !ticket.autoTurnMeta;
   const bundle = assembleSessionStart({
     config,
     card,
@@ -498,12 +517,19 @@ export function buildWriterTicketInjection(
     commitConversationId: targetConvId !== 'default' ? targetConvId : undefined,
     autoTurnMeta: ticket.autoTurnMeta,
     advisorMeta,
+    writerCommitMode: usePlainTextStopHook ? 'plain_text_stop_hook' : 'mcp_tool',
   });
 
   writerSession.variables = bundle.variables;
   writerSession.statData = bundle.statData;
   writerSession.sessionStartCardId = card.id;
   writerSession.sessionStartPresetId = preset?.id ?? '';
+  writerSession.writerUsesMcpTool = !usePlainTextStopHook;
+  writerSession.writerCardId = card.id;
+  writerSession.writerSlotId = ticket.slotId || 'default';
+  writerSession.writerUserMessage = ticket.input || undefined;
+  writerSession.stopHookTicketId = ticket.ticket;
+  writerSession.stopHookCommittedTurnId = undefined;
   if (config.enablePostHistoryInjection) {
     writerSession.lastPostHistoryTurn = writerSession.turnCount + 1;
   }
@@ -618,6 +644,21 @@ export function handleSessionStart(
 
   const preset = activeCtx.presetId ? storage.getPreset(activeCtx.presetId) : null;
   const lorebooks: Lorebook[] = storage.resolveEffectiveLorebooks(card, config);
+  const activeStoryKeyForMem = resolveStoryKey(card.id, activeCtx.slotId || 'default');
+  const chatArchiveBook = storage.getChatAnalysisLorebook(activeStoryKeyForMem);
+  if (chatArchiveBook && chatArchiveBook.entries.length > 0) {
+    lorebooks.push(chatArchiveBook);
+  }
+  const dbCfg = resolveTableDatabaseConfig(config.tableDatabase);
+  if (dbCfg.enabled) {
+    const dbState = storage.getStoryTableDatabase(activeStoryKeyForMem);
+    if (dbState) {
+      const tableBook = buildTableDatabaseLorebook(dbState, dbCfg);
+      if (tableBook && tableBook.entries.length > 0) {
+        lorebooks.push(tableBook);
+      }
+    }
+  }
   const shared = convId === 'default' ? session : storage.getSession('default');
 
   if (convId !== 'default' && !activeCtx.isWindowBound) {

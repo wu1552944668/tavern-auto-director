@@ -502,12 +502,16 @@ export function handlePreInvocation(
     storage.saveSession(session);
 
     const writerType = config.directorSubagentType === 'self' ? 'self' : 'story-writer';
+    const useStopHook = (config.writerCommitMode ?? 'plain_text_stop_hook') === 'plain_text_stop_hook';
+    const writerPrompt = useStopHook
+      ? `开始 [turn:${ticket.ticket}]，请直接以纯文本输出本轮完整剧情正文与所有预设标签，严禁调用任何工具（包括 story_commit_turn），输出完成后本地 Stop 钩子会自动落盘至侧边栏。`
+      : `开始 [turn:${ticket.ticket}]，本轮所有输出内容均通过调用 story_commit_turn 完整包裹并提交至侧边栏。`;
     return {
       injectSteps: [
         {
           systemMessage: {
             systemMessage:
-              `[Story Director · Turn Router] Delegate this story turn to \`${writerType}\` via invoke_subagent(TypeName="${writerType}", Role="Story Turn Writer", Prompt="开始 [turn:${ticket.ticket}]，本轮所有输出内容均通过调用 story_commit_turn 完整包裹并提交至侧边栏。"), wait for completion, clean up the subagent, and reply with only the 1-line floor index.`,
+              `[Story Director · Turn Router] Delegate this story turn to \`${writerType}\` via invoke_subagent(TypeName="${writerType}", Role="Story Turn Writer", Prompt=${JSON.stringify(writerPrompt)}), wait for completion, clean up the subagent, and reply with only the 1-line floor index.`,
           },
         },
       ],

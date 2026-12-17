@@ -9,12 +9,16 @@ import {
   type DispatchTicket,
   type Lorebook,
   type PendingForkContext,
+  type PeriodicAnalyzerSecrets,
   type Preset,
   type SessionRuntime,
   type SessionSnapshot,
+  type StoryTableDatabaseState,
   type TavernConfig,
+  type TavernHelperScript,
   type WindowBinding,
 } from './types.js';
+import type { StoryAnalyzerState } from './analyzer-engine.js';
 
 export interface DataDirHints {
   transcriptPath?: string;
@@ -239,7 +243,161 @@ export class TavernStorage {
         }
       }
     }
+    const favorites = this.readCardFavoriteIds();
+    if (favorites.includes(id)) {
+      try {
+        this.writeCardFavoriteIds(favorites.filter((entry) => entry !== id));
+      } catch {
+        // non-fatal
+      }
+    }
     return true;
+  }
+
+  private readCardFavoriteIds(): string[] {
+    const stored = this.readJsonCached<unknown>(this.subPath('card-favorites.json'));
+    return Array.isArray(stored)
+      ? [...new Set(stored.filter((item): item is string => typeof item === 'string'))]
+      : [];
+  }
+
+  private writeCardFavoriteIds(ids: string[]): void {
+    const p = this.subPath('card-favorites.json');
+    try {
+      writeJsonAtomic(p, ids);
+    } finally {
+      this.invalidateCache(p);
+    }
+  }
+
+  listCardFavoriteIds(): string[] {
+    return this.readCardFavoriteIds().filter((id) => this.getCard(id)?.id === id);
+  }
+
+  setCardFavorite(id: string, favorite: boolean): string[] {
+    if (this.getCard(id)?.id !== id) throw new Error('该角色卡已不存在');
+    const ids = this.listCardFavoriteIds();
+    if (ids.includes(id) === favorite) return ids;
+    const next = favorite ? [...ids, id] : ids.filter((entry) => entry !== id);
+    this.writeCardFavoriteIds(next);
+    return next;
+  }
+
+  getGlobalHelperScripts(): TavernHelperScript[] {
+    const raw = this.readJsonCached<unknown>(this.subPath('global-helpers.json'));
+    return Array.isArray(raw) ? (raw as TavernHelperScript[]) : [];
+  }
+
+  saveGlobalHelperScripts(scripts: TavernHelperScript[]): TavernHelperScript[] {
+    const p = this.subPath('global-helpers.json');
+    try {
+      writeJsonAtomic(p, scripts);
+    } finally {
+      this.invalidateCache(p);
+    }
+    return scripts;
+  }
+
+  getAnalyzerSecrets(): PeriodicAnalyzerSecrets {
+    const saved = readJsonSafe<PeriodicAnalyzerSecrets>(this.subPath('analyzer-secrets.json'));
+    return saved && typeof saved === 'object' ? saved : {};
+  }
+
+  saveAnalyzerSecrets(patch: Partial<PeriodicAnalyzerSecrets>): PeriodicAnalyzerSecrets {
+    const current = this.getAnalyzerSecrets();
+    const merged: PeriodicAnalyzerSecrets = { ...current };
+    if ('externalApiKey' in patch) {
+      const v = (patch.externalApiKey ?? '').trim();
+      if (v) merged.externalApiKey = v;
+      else delete merged.externalApiKey;
+    }
+    const target = this.subPath('analyzer-secrets.json');
+    writeJsonAtomic(target, merged);
+    try {
+      fs.chmodSync(target, 0o600);
+    } catch {
+      // ignore on Windows
+    }
+    return merged;
+  }
+
+  getChatAnalysisLorebook(storyKey: string): Lorebook | null {
+    return this.readJsonCached<Lorebook>(this.subPath('chat-lorebooks', `${safeId(storyKey)}.json`));
+  }
+
+  saveChatAnalysisLorebook(storyKey: string, lorebook: Lorebook): Lorebook {
+    const p = this.subPath('chat-lorebooks', `${safeId(storyKey)}.json`);
+    try {
+      writeJsonAtomic(p, lorebook);
+    } finally {
+      this.invalidateCache(p);
+    }
+    return lorebook;
+  }
+
+  deleteChatAnalysisLorebook(storyKey: string): void {
+    const p = this.subPath('chat-lorebooks', `${safeId(storyKey)}.json`);
+    if (!fs.existsSync(p)) return;
+    try {
+      fs.unlinkSync(p);
+    } finally {
+      this.invalidateCache(p);
+    }
+  }
+
+  getStoryAnalyzerState(storyKey: string): StoryAnalyzerState | null {
+    return this.readJsonCached<StoryAnalyzerState>(
+      this.subPath('analyzer-state', `${safeId(storyKey)}.json`),
+    );
+  }
+
+  saveStoryAnalyzerState(storyKey: string, state: StoryAnalyzerState): StoryAnalyzerState {
+    const p = this.subPath('analyzer-state', `${safeId(storyKey)}.json`);
+    try {
+      writeJsonAtomic(p, state);
+    } finally {
+      this.invalidateCache(p);
+    }
+    return state;
+  }
+
+  deleteStoryAnalyzerState(storyKey: string): void {
+    const p = this.subPath('analyzer-state', `${safeId(storyKey)}.json`);
+    if (!fs.existsSync(p)) return;
+    try {
+      fs.unlinkSync(p);
+    } finally {
+      this.invalidateCache(p);
+    }
+  }
+
+  getStoryTableDatabase(storyKey: string): StoryTableDatabaseState | null {
+    return this.readJsonCached<StoryTableDatabaseState>(
+      this.subPath('table-db', `${safeId(storyKey)}.json`),
+    );
+  }
+
+  saveStoryTableDatabase(
+    storyKey: string,
+    state: StoryTableDatabaseState,
+  ): StoryTableDatabaseState {
+    const p = this.subPath('table-db', `${safeId(storyKey)}.json`);
+    try {
+      writeJsonAtomic(p, state);
+    } finally {
+      this.invalidateCache(p);
+    }
+    return state;
+  }
+
+  deleteStoryTableDatabase(storyKey: string): void {
+    const p = this.subPath('table-db', `${safeId(storyKey)}.json`);
+    if (!fs.existsSync(p)) return;
+    try {
+      fs.unlinkSync(p);
+    } finally {
+      this.invalidateCache(p);
+    }
   }
 
   // --- Presets ---

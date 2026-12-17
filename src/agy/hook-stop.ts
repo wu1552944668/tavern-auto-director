@@ -1,0 +1,177 @@
+import { isDirectMain } from './is-direct-main.js';
+import { extractWaveOptions, readLatestAssistantReplyFromTranscript } from './transcript-reader.js';
+import { TavernStorage } from '../core/storage.js';
+import { StoryLogStore, resolveStoryKey } from '../core/story-log.js';
+import { applyMvuUpdates, computeMvuBlockSignature } from '../core/mvu-engine.js';
+import { extractMemorySummary } from '../core/memory-engine.js';
+import { closeDanglingCotTags } from '../core/regex-engine.js';
+
+export interface StopHookInput {
+  conversationId?: string;
+  rootConversationId?: string;
+  transcriptPath?: string;
+  executionNum?: number;
+  terminationReason?: string;
+  error?: string;
+  fullyIdle?: boolean;
+  continuationActive?: boolean;
+}
+
+export interface StopHookOutput {
+  decision?: 'continue';
+  reason?: string;
+}
+
+async function readStdin(): Promise<string> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of process.stdin) {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+export async function handleStopHook(
+  payload: StopHookInput,
+  storage = new TavernStorage(),
+): Promise<StopHookOutput> {
+  const config = storage.getConfig();
+  const commitMode = config.writerCommitMode ?? 'plain_text_stop_hook';
+  if (!config.enabled || commitMode !== 'plain_text_stop_hook') {
+    return {};
+  }
+
+  const convId = payload.conversationId?.trim();
+  if (!convId || convId === 'default') {
+    return {};
+  }
+
+  const writerSession = storage.getSession(convId);
+  // Only intercept Director-spawned plain-text RP writer subagents; leave Auto-Director, Novel-Sim,
+  // Chapter-Rewrite, World-Forge, Director-Advisor, main chats, and coding sessions untouched.
+  if (!writerSession.isWriterSubagent || writerSession.writerUsesMcpTool) {
+    return {};
+  }
+
+  const boundTicketId = writerSession.stopHookTicketId;
+  if (
+    payload.continuationActive ||
+    (boundTicketId && writerSession.stopHookCommittedTurnId === boundTicketId) ||
+    (!boundTicketId && Boolean(writerSession.stopHookCommittedTurnId))
+  ) {
+    if (writerSession.stopHookCommittedTurnId) {
+      writerSession.stopHookCommittedTurnId = undefined;
+      storage.saveSession(writerSession);
+    }
+    return {};
+  }
+
+  if (payload.terminationReason === 'USER_CANCELED' || payload.terminationReason === 'ERROR') {
+    return {};
+  }
+
+  const targetConvId = writerSession.parentConversationId || 'default';
+  const activeCtx = storage.resolveActiveContext(targetConvId, config);
+  const parentSession =
+    activeCtx.isWindowBound && targetConvId !== 'default'
+      ? storage.getSession(targetConvId)
+      : storage.getSession('default');
+
+  // Respect explicit side-pane cancellation ("⏹ 取消回复")
+  if (parentSession.turnCancelledAt) {
+    parentSession.turnCancelledAt = undefined;
+    parentSession.activeTask = undefined;
+    storage.saveSession(parentSession);
+    return {};
+  }
+
+  const reply = readLatestAssistantReplyFromTranscript(payload.transcriptPath);
+  if (!reply || !reply.content) {
+    return {};
+  }
+
+  // If the writer already emitted only a 1-line receipt (e.g. after calling story_commit_turn manually), don't double-commit
+  if (/^✦\s*第\s*#\d+\s*楼/.test(reply.content.trim()) && reply.content.trim().length < 160) {
+    return {};
+  }
+
+  const cardId = writerSession.writerCardId || activeCtx.cardId;
+  if (!cardId) {
+    return {};
+  }
+  const slotId = writerSession.writerSlotId || activeCtx.slotId || 'default';
+  const storyKey = resolveStoryKey(cardId, slotId);
+
+  const healedNarrative = closeDanglingCotTags(reply.content);
+  const mvuSig = computeMvuBlockSignature(healedNarrative);
+  let nextStatData = { ...(parentSession.statData ?? {}) };
+  let cleanedText = healedNarrative;
+  if (mvuSig && mvuSig !== parentSession.lastCommittedMvuSignature) {
+    const mvuRes = applyMvuUpdates(nextStatData, healedNarrative);
+    nextStatData = mvuRes.statData;
+    cleanedText = mvuRes.cleanedText || healedNarrative;
+    parentSession.lastCommittedMvuSignature = mvuSig;
+  }
+
+  const extractedMem = extractMemorySummary(cleanedText);
+  const persistedNarrative =
+    extractedMem.matchedTag === 'memory_summary' ? extractedMem.strippedText : cleanedText;
+  const parsedOptions = extractWaveOptions([persistedNarrative]);
+
+  const storyLog = new StoryLogStore(storage.rootDir);
+  const committedTurn = storyLog.appendTurn(storyKey, {
+    userMessage: writerSession.writerUserMessage || parentSession.lastUserInputForCommit || undefined,
+    narrative: persistedNarrative,
+    thought: reply.thinking,
+    memorySummary: extractedMem.summary || undefined,
+    statData: nextStatData,
+    statsSnapshot: {
+      location: parentSession.state.location,
+      timeOfDay: parentSession.state.timeOfDay,
+      mood: parentSession.state.mood,
+      outfit: parentSession.state.outfit,
+      affection: parentSession.state.affection,
+    },
+    options: parsedOptions.length > 0 ? parsedOptions : undefined,
+  });
+
+  parentSession.statData = nextStatData;
+  parentSession.lastUserInputForCommit = undefined;
+  parentSession.latestOptions = parsedOptions;
+  parentSession.directorTurnState = 'committed';
+  parentSession.directorCommittedAt = Date.now();
+  parentSession.activeTask = {
+    kind: parentSession.activeTask?.kind ?? 'writer',
+    phase: 'done',
+    label: '✓ 已落盘',
+    startedAt: parentSession.activeTask?.startedAt ?? Date.now(),
+    updatedAt: Date.now(),
+    toolCalls: parentSession.activeTask?.toolCalls,
+    committedChars: persistedNarrative.trim().length,
+    committedFloor: committedTurn.index,
+  };
+  storage.saveSession(parentSession);
+
+  writerSession.stopHookCommittedTurnId = boundTicketId ?? committedTurn.turnId;
+  storage.saveSession(writerSession);
+
+  const floorReceipt = `✦ 第 #${committedTurn.index} 楼已落笔至侧边栏`;
+  return {
+    decision: 'continue',
+    reason:
+      `本轮正文已由本地 Stop 钩子自动落盘至侧边栏（第 #${committedTurn.index} 楼）。` +
+      `请严禁调用任何工具，严禁重复任何正文内容，现在只回复下面这一行内容并立刻结束：\n${floorReceipt}`,
+  };
+}
+
+async function main(): Promise<void> {
+  const raw = (await readStdin()).trim();
+  const payload: StopHookInput = raw ? (JSON.parse(raw) as StopHookInput) : {};
+  const result = await handleStopHook(payload);
+  process.stdout.write(JSON.stringify(result));
+}
+
+if (isDirectMain(import.meta.url)) {
+  main().catch(() => {
+    process.stdout.write(JSON.stringify({}));
+  });
+}

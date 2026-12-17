@@ -782,7 +782,8 @@ export function applyMvuUpdates(
           rejectedPaths.push(dotPath);
           continue;
         }
-        const parsed = parseLiteralValue(args[1]);
+        // MVU also emits _.set(path, expectedOldValue, newValue). The old value is not the write.
+        const parsed = parseLiteralValue(args.length === 3 ? args[2] : args[1]);
         if (parsed.ok) {
           setByDotPath(next, dotPath, parsed.value);
           appliedCount += 1;

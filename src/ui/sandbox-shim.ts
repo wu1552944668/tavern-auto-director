@@ -354,16 +354,99 @@ window.addEventListener('DOMContentLoaded', function(){
 
 type InlineHelperScript = Pick<TavernHelperScript, 'name' | 'content' | 'id' | 'button'>;
 
+type BuiltinHelperModule = 'zod' | 'lodash' | 'jquery' | 'yaml' | 'mvu_zod';
+
+function getBuiltinHelperModule(specifier: string): BuiltinHelperModule | undefined {
+  function npmPackage(path: string): BuiltinHelperModule | undefined {
+    if (/^zod4?(?:@[\w.+~-]+)?(?:\/v4)?(?:\/\+esm)?$/.test(path)) return 'zod';
+    if (/^lodash(?:-es)?(?:@[\w.+~-]+)?(?:\/\+esm)?$/.test(path)) return 'lodash';
+    if (/^jquery(?:@[\w.+~-]+)?(?:\/\+esm)?$/.test(path)) return 'jquery';
+    if (/^(?:js-)?yaml(?:@[\w.+~-]+)?(?:\/\+esm)?$/.test(path)) return 'yaml';
+    return undefined;
+  }
+  if (specifier === 'mvu_zod') return 'mvu_zod';
+  const bare = npmPackage(specifier);
+  if (bare) return bare;
+  let url: URL;
+  try { url = new URL(specifier); } catch { return undefined; }
+  if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password || url.port) return undefined;
+  if (['cdn.jsdelivr.net', 'testingcf.jsdelivr.net', 'fastly.jsdelivr.net', 'gcore.jsdelivr.net'].includes(url.hostname)) {
+    if (/^\/gh\/StageDog\/tavern_resource(?:@[^/]+)?\/dist\/util\/mvu_zod\.js$/i.test(url.pathname)) return 'mvu_zod';
+    return url.pathname.startsWith('/npm/') ? npmPackage(url.pathname.slice(5)) : undefined;
+  }
+  if (url.hostname === 'esm.sh' || url.hostname === 'unpkg.com') return npmPackage(url.pathname.slice(1));
+  return undefined;
+}
+
+/** Uses only declared identifiers from the masked source, never executable text from module URLs. */
+function bindBuiltinHelperImport(clause: string, module: BuiltinHelperModule, resolve: string): string[] | undefined {
+  const importId = /^[$_\p{ID_Start}][$\p{ID_Continue}\u200c\u200d]*$/u;
+  const bindings: string[] = [];
+  function bind(local: string, member: string) {
+    bindings.push('const ' + local + ' = ' + resolve + '(' + JSON.stringify(module) + ', ' + JSON.stringify(member) + ');');
+  }
+  let remaining = clause.trim();
+  if (!remaining) return bindings;
+  if (!remaining.startsWith('{') && !remaining.startsWith('*')) {
+    const comma = remaining.indexOf(',');
+    const name = (comma < 0 ? remaining : remaining.slice(0, comma)).trim();
+    if (!importId.test(name)) return undefined;
+    bind(name, 'default');
+    if (comma < 0) return bindings;
+    remaining = remaining.slice(comma + 1).trim();
+  }
+  if (remaining.startsWith('*')) {
+    const name = /^\*\s+as\s+(.+)$/.exec(remaining)?.[1];
+    if (!name || !importId.test(name)) return undefined;
+    bind(name, '*');
+  } else if (remaining.startsWith('{') && remaining.endsWith('}')) {
+    const members = remaining.slice(1, -1).trim().replace(/,\s*$/, '');
+    if (!members) return bindings;
+    for (const entry of members.split(',')) {
+      const [member, alias, ...extra] = entry.trim().split(/\s+as\s+/);
+      const local = alias ?? member;
+      if (extra.length || !importId.test(member) || !importId.test(local)) return undefined;
+      bind(local, member);
+    }
+  } else {
+    return undefined;
+  }
+  return bindings;
+}
+
+// This runs in the existing per-script scope. $ is the owner-aware jQuery callback wrapper.
+const INLINE_HELPER_MODULE_RESOLVER = `(module, member) => {
+  let library;
+  let extra;
+  if (module === 'zod') { library = window.z; extra = { z: library, Zod: library }; }
+  else if (module === 'lodash') { library = window._; extra = { _: library, lodash: library }; }
+  else if (module === 'jquery') { library = $; extra = { $: library, jQuery: library }; }
+  else if (module === 'yaml') { library = window.YAML; extra = { YAML: library, yaml: library }; }
+  else if (module === 'mvu_zod') { extra = { registerMvuSchema: window.registerMvuSchema }; }
+  if (!extra || (module === 'mvu_zod' ? typeof extra.registerMvuSchema !== 'function' : !library)) {
+    throw new Error('Tavern Helper: built-in module unavailable: ' + module);
+  }
+  const defaultExport = module === 'lodash' && typeof library.default === 'function' ? library.default : library;
+  if (member === '*') {
+    return Object.freeze(library ? { ...library, ...extra, default: defaultExport } : { ...extra });
+  }
+  if (member === 'default' && library) return defaultExport;
+  if (Object.hasOwn(extra, member)) return extra[member];
+  if (library && Object.hasOwn(library, member)) return library[member];
+  throw new Error('Tavern Helper: ' + module + ' does not provide export ' + member);
+}`;
+
 /** Only rewrite module declarations. Cards often embed example scripts in template strings. */
-export function sanitizeHelperScriptForInlineStage(content: string): string {
+export function sanitizeHelperScriptForInlineStage(content: string, resolver = '__tavernImport'): string {
+  const imports: string[] = [];
   let result = '';
   let cursor = 0;
-  if (/^[\t ]*(?:import|export)\b/m.test(content)) {
+  if (/(?<![\w$.])(?:import|export)\b/.test(content)) {
     const code = stripLiteral(content, { fillChar: '_' });
     // Must also catch `...;import{...}from'...'` inside minified single-line scripts:
     // anchoring on line start silently skipped every import after the first one.
     const tokens = /(?<![\w$.])(?:import|export)\b|[()[\]{}]/gm;
-    const staticImport = /import\s*(?:(?:[$\p{ID_Continue}]+\s*,?\s*)?(?:\{[^}]*\}|\*\s+as\s+[$\p{ID_Continue}]+)?\s*from\s*)?(['"])[^'"\r\n]*\1(?:\s*(?:with|assert)\s*\{[^}]*\})?[ \t]*;?/uy;
+    const staticImport = /import\s*(?:((?:[$\p{ID_Continue}]+\s*,?\s*)?(?:\{[^}]*\}|\*\s+as\s+[$\p{ID_Continue}]+)?)\s*from\s*)?(['"])([^'"\r\n]*)\2(?:\s*(?:with|assert)\s*\{[^}]*\})?[ \t]*;?/uy;
     const exportPrefix = /export\s*(?:(\{[^}]*\}[ \t]*;?)|(default\b)\s*|(?=(?:const|let|var|function|async\s+function|class)\b))/y;
     const namedDeclaration = /^(?:(?:async\s+)?function\b\s*\*?\s*|class\s+)(?!extends\b)[$_\p{ID_Start}]/u;
     let depth = 0;
@@ -384,8 +467,17 @@ export function sanitizeHelperScriptForInlineStage(content: string): string {
       const end = pattern.lastIndex;
       let replacement = '';
       if (isImport) {
-        const specifier = index + statement[0].indexOf(statement[1]) + 1;
-        if (!/^https?:\/\//i.test(content.slice(specifier, specifier + 8))) continue;
+        const offset = index + statement[0].indexOf(statement[2]) + 1;
+        const specifier = content.slice(offset, offset + statement[3].length);
+        const builtin = getBuiltinHelperModule(specifier);
+        const bindings = builtin && bindBuiltinHelperImport(statement[1] ?? '', builtin, resolver);
+        if (bindings) {
+          // Module bindings are available before the script body, including before a later import.
+          imports.push(...bindings);
+          replacement = '\n';
+        } else if (!/^https?:\/\//i.test(specifier)) {
+          continue;
+        }
       } else if (statement[1]) {
         replacement = '// [stripped export]\n';
       } else if (statement[2] && !namedDeclaration.test(code.slice(end))) {
@@ -397,7 +489,7 @@ export function sanitizeHelperScriptForInlineStage(content: string): string {
       cursor = end;
     }
   }
-  return (result + content.slice(cursor)).replace(/<\/script(?=[\s/>])/gi, tag => '<\\/' + tag.slice(2));
+  return ((imports.length ? imports.join('\n') + '\n' : '') + result + content.slice(cursor)).replace(/<\/script(?=[\s/>])/gi, tag => '<\\/' + tag.slice(2));
 }
 
 function buildInlineHelperTags(scripts: InlineHelperScript[]): string {
@@ -422,6 +514,9 @@ function buildInlineHelperTags(scripts: InlineHelperScript[]): string {
     }
     const id = safeJsonForInlineScript(script.id);
     const name = safeJsonForInlineScript(script.name);
+    let resolver = '__tavernImport';
+    while (content.includes(resolver)) resolver += '_';
+    const body = sanitizeHelperScriptForInlineStage(content, resolver);
     tags.push(
       `<script>window.__TAVERN_CURRENT_SCRIPT__ = ${name}; window.__TAVERN_CURRENT_SCRIPT_ID__ = ${id};</script>`,
       `<script>
@@ -437,8 +532,9 @@ function buildInlineHelperTags(scripts: InlineHelperScript[]): string {
     getScriptId, getScriptName, getButtonEvent, getScriptButtons, replaceScriptButtons, appendInexistentScriptButtons,
     eventOn, eventOnButton, eventOnce, eventMakeFirst, eventMakeLast,
   });
+  ${body.includes(resolver + '(') ? 'const ' + resolver + ' = ' + INLINE_HELPER_MODULE_RESOLVER + ';' : ''}
   try {
-${sanitizeHelperScriptForInlineStage(content)}
+${body}
   } catch (e) { window.__tavernReportScriptError(${name}, e); }
 })();
 </script>`,

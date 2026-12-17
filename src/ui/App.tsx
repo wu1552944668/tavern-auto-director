@@ -2,7 +2,16 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { App } from '@modelcontextprotocol/ext-apps';
 import { z as zod4 } from 'zod4';
 import * as lodash from 'lodash-es';
-import type { BackgroundTaskStatus, ForgeConsoleMessage, ForgeStagedPatch, MemoryPluginConfig, RegexScript } from '../core/types';
+import type {
+  BackgroundTaskStatus,
+  ForgeConsoleMessage,
+  ForgeStagedPatch,
+  MemoryPluginConfig,
+  PromptPaddingConfig,
+  RegexScript,
+  SensitiveWordFilterConfig,
+  WriterCommitMode,
+} from '../core/types';
 import { resolveMemoryPluginConfig, splitTurnsByRecentFloors } from '../core/memory-engine';
 import { MvuTreeView } from './MvuTreeView';
 import { TavernFrontendHost, type CardFrontendPayload } from './TavernFrontendHost';
@@ -24,6 +33,13 @@ import { InlineCardEditor, type ActiveCardDetail } from './InlineCardEditor';
 import type { CanonSeriesSummaryItem } from './CanonShelfPanel';
 import { NovelSimSetupPanel } from './NovelSimSetupPanel';
 import { unpackCharacterCardPng } from './png-unpack';
+import { SensitiveFilterSettings, type SensitiveFilterPreviewResult } from './SensitiveFilterSettings';
+import { PromptPaddingSettings, type PromptPaddingPreviewResult } from './PromptPaddingSettings';
+import { CharacterCardLibrary } from './CharacterCardLibrary';
+import { UserPersonas, type PersonaSnapshot } from './UserPersonas';
+import { GlobalHelperManager, prepareGlobalHelperImport } from './GlobalHelperManager';
+import { TableDatabaseSettings, type TableDatabaseStatusSummary } from './TableDatabaseSettings';
+import { PeriodicAnalyzerSettings, type AnalyzerStatusSummary } from './PeriodicAnalyzerSettings';
 
 if (typeof window !== 'undefined') {
   const w = window as unknown as Record<string, unknown>;
@@ -66,6 +82,7 @@ interface CardSummary {
     tags?: string[];
   };
   avatarDataUrl?: string;
+  avatarSize?: number;
   hasEmbeddedLorebook: boolean;
   embeddedLorebookName?: string;
   embeddedLorebookCount: number;
@@ -224,6 +241,9 @@ interface TavernConfig {
   authorsNoteEnabled?: boolean;
   visibleFloorLimit?: number;
   memoryPlugin?: MemoryPluginConfig;
+  writerCommitMode?: WriterCommitMode;
+  sensitiveWordFilter?: SensitiveWordFilterConfig;
+  promptPadding?: PromptPaddingConfig;
 }
 
 interface WindowBindingSummary {
@@ -294,6 +314,9 @@ interface BootstrapData {
   forgeChat?: ForgeConsoleMessage[];
   pendingForgePatch?: ForgeStagedPatch | null;
   forgeSelectedRefs?: string[];
+  globalHelperScripts?: Array<{ id: string; index: number; name: string; enabled: boolean; contentHash: string }>;
+  analyzerStatus?: AnalyzerStatusSummary;
+  tableDbStatus?: TableDatabaseStatusSummary;
   activeTask?: BackgroundTaskStatus | null;
   canonSeries?: CanonSeriesSummaryItem[];
   activeCardDetail?: ActiveCardDetail | null;
@@ -406,6 +429,7 @@ export function AppView() {
   const [editingSummaryTurnId, setEditingSummaryTurnId] = useState<string | null>(null);
   const [editingSummaryDraft, setEditingSummaryDraft] = useState<string>('');
   const [showAutoDirector, setShowAutoDirector] = useState<boolean>(false);
+  const [memorySubTab, setMemorySubTab] = useState<'summary' | 'table_db' | 'plot_planner' | 'analyzer'>('summary');
   const [liveTask, setLiveTask] = useState<BackgroundTaskStatus | null>(null);
   const [nowTick, setNowTick] = useState<number>(() => Date.now());
   const [toolbarMenu, setToolbarMenu] = useState<'none' | 'slots' | 'jump'>('none');
@@ -3445,123 +3469,88 @@ export function AppView() {
                 <strong>story-director</strong>
                 ，在此一键切卡即刻生效。
               </div>
-              {data.cards.length === 0 && (
+              {data.cards.length === 0 ? (
                 <div className="muted">暂未导入角色卡，点击右上角导入标准 PNG/JSON 角色卡。</div>
+              ) : (
+                <CharacterCardLibrary
+                  cards={data.cards}
+                  activeId={data.config.activeCardId}
+                  avatarRefresh={0}
+                  activateDisabled={false}
+                  deleteDisabled={false}
+                  onSelect={(id) => callTool('story_app_update_config', { activeCardId: id })}
+                  onDelete={(id) => callTool('story_app_delete_asset', { kind: 'card', id })}
+                  requestFavorites={async (change) => {
+                    const app = appRef.current;
+                    if (!app) return [];
+                    const res = await callAppTool(app, 'story_app_card_favorites', change ? { change } : {});
+                    const sc = res?.structuredContent as { favoriteIds?: string[] } | undefined;
+                    return Array.isArray(sc?.favoriteIds) ? sc.favoriteIds : [];
+                  }}
+                  loadAvatars={async (ids) => {
+                    const app = appRef.current;
+                    if (!app || ids.length === 0) return [];
+                    const res = await callAppTool(app, 'story_app_card_avatars', { ids });
+                    const sc = res?.structuredContent as { avatars?: Array<{ id: string; dataUrl: string }> } | undefined;
+                    return Array.isArray(sc?.avatars) ? sc.avatars : [];
+                  }}
+                />
               )}
-              {data.cards.map((card) => {
-                const isActive = data.config.activeCardId === card.id;
-                return (
-                  <div key={card.id} className="card-box" style={{ background: 'var(--ink-header)' }}>
-                    <div className="row">
-                      <div className="row" style={{ justifyContent: 'flex-start' }}>
-                        {card.avatarDataUrl && <img className="avatar" src={card.avatarDataUrl} alt={card.name} />}
-                        <div>
-                          <strong>{card.name}</strong>
-                          <div className="muted">
-                            {card.hasEmbeddedLorebook ? `内嵌世界书 ${card.embeddedLorebookCount} 条` : '无内嵌世界书'}
-                          </div>
-                        </div>
-                      </div>
-                      <div className="row">
-                        <button
-                          className={`btn btn-xs ${card.lockLorebooks ? 'btn-primary' : ''}`}
-                          onClick={() =>
-                            callTool('story_app_set_card_lorebook_lock', {
-                              cardId: card.id,
-                              lockLorebooks: !card.lockLorebooks,
-                              boundLorebookIds: card.boundLorebookIds ?? [],
-                            }).then(() =>
-                              setStatusMsg(
-                                !card.lockLorebooks
-                                  ? `已锁定「${card.name}」的世界书（不再受全局开关影响）`
-                                  : `已解除「${card.name}」的世界书锁定（恢复跟随全局）`,
-                              ),
-                            )
-                          }
-                          title="锁定后该角色卡仅使用自身内嵌世界书与下方专属勾选的外部世界书，不再受全局世界书开关影响"
-                        >
-                          {card.lockLorebooks ? '🔒 已锁书' : '🔓 锁世界书'}
-                        </button>
-                        <button
-                          className={`btn ${isActive ? 'btn-primary' : ''}`}
-                          onClick={() =>
-                            callTool('story_app_update_config', {
-                              activeCardId: isActive ? null : card.id,
-                            })
-                          }
-                        >
-                          {isActive ? '已激活' : '启用'}
-                        </button>
-                        <button
-                          className="btn btn-danger"
-                          onClick={() => callTool('story_app_delete_asset', { kind: 'card', id: card.id })}
-                        >
-                          删
-                        </button>
-                      </div>
-                    </div>
-                    {card.scenario && <div className="muted">场景：{card.scenario.slice(0, 100)}</div>}
-                    {card.lockLorebooks && (
-                      <div
-                        style={{
-                          marginTop: 6,
-                          padding: '6px 8px',
-                          borderRadius: 6,
-                          background: 'rgba(255,255,255,0.03)',
-                          border: '1px solid var(--ink-border)',
-                          display: 'flex',
-                          flexDirection: 'column',
-                          gap: 4,
-                        }}
-                      >
-                        <div className="muted" style={{ fontSize: 11 }}>
-                          🔒 世界书已锁定（隔离全局；不选外部书则仅启用内嵌世界书）：
-                        </div>
-                        {data.lorebooks.length === 0 ? (
-                          <div className="muted" style={{ fontSize: 11 }}>
-                            暂无外部世界书（当前仅使用内嵌世界书）
-                          </div>
-                        ) : (
-                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-                            {data.lorebooks.map((book) => {
-                              const checked = (card.boundLorebookIds ?? []).includes(book.id);
-                              return (
-                                <label
-                                  key={book.id}
-                                  style={{
-                                    display: 'inline-flex',
-                                    alignItems: 'center',
-                                    gap: 4,
-                                    fontSize: 11,
-                                    cursor: 'pointer',
-                                  }}
-                                >
-                                  <input
-                                    type="checkbox"
-                                    checked={checked}
-                                    onChange={() => {
-                                      const cur = card.boundLorebookIds ?? [];
-                                      const nextIds = checked
-                                        ? cur.filter((id) => id !== book.id)
-                                        : [...cur, book.id];
-                                      callTool('story_app_set_card_lorebook_lock', {
-                                        cardId: card.id,
-                                        lockLorebooks: true,
-                                        boundLorebookIds: nextIds,
-                                      });
-                                    }}
-                                  />
-                                  <span>{book.name}</span>
-                                </label>
-                              );
-                            })}
-                          </div>
-                        )}
-                      </div>
-                    )}
+
+              {activeCard && (
+                <div className="card-box" style={{ background: 'var(--ink-header)', marginTop: 6 }}>
+                  <div className="row">
+                    <strong style={{ fontSize: 12 }}>当前卡世界书绑定：{activeCard.name}</strong>
+                    <button
+                      className={`btn btn-xs ${activeCard.lockLorebooks ? 'btn-primary' : ''}`}
+                      onClick={() =>
+                        callTool('story_app_set_card_lorebook_lock', {
+                          cardId: activeCard.id,
+                          lockLorebooks: !activeCard.lockLorebooks,
+                          boundLorebookIds: activeCard.boundLorebookIds ?? [],
+                        }).then(() =>
+                          setStatusMsg(
+                            !activeCard.lockLorebooks
+                              ? `已锁定「${activeCard.name}」的世界书（不再受全局开关影响）`
+                              : `已解除「${activeCard.name}」的世界书锁定（恢复跟随全局）`,
+                          ),
+                        )
+                      }
+                    >
+                      {activeCard.lockLorebooks ? '🔒 已锁书' : '🔓 锁世界书'}
+                    </button>
                   </div>
-                );
-              })}
+                  {activeCard.lockLorebooks && (
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 4 }}>
+                      {data.lorebooks.length === 0 ? (
+                        <div className="muted" style={{ fontSize: 11 }}>暂无外部世界书（仅用内嵌世界书）</div>
+                      ) : (
+                        data.lorebooks.map((book) => {
+                          const checked = (activeCard.boundLorebookIds ?? []).includes(book.id);
+                          return (
+                            <label key={book.id} style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11, cursor: 'pointer' }}>
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() => {
+                                  const cur = activeCard.boundLorebookIds ?? [];
+                                  const nextIds = checked ? cur.filter((id) => id !== book.id) : [...cur, book.id];
+                                  callTool('story_app_set_card_lorebook_lock', {
+                                    cardId: activeCard.id,
+                                    lockLorebooks: true,
+                                    boundLorebookIds: nextIds,
+                                  });
+                                }}
+                              />
+                              <span>{book.name}</span>
+                            </label>
+                          );
+                        })
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
 
               <InlineCardEditor
                 app={appRef.current}
@@ -3997,6 +3986,39 @@ export function AppView() {
                   })}
                 </>
               )}
+              <GlobalHelperManager
+                scripts={data.globalHelperScripts ?? []}
+                busy={false}
+                onImport={async (file) => {
+                  try {
+                    const text = await file.text();
+                    const prepared = prepareGlobalHelperImport(text, file.name);
+                    await callTool('story_app_import_helper_script', {
+                      jsonText: prepared,
+                      filename: file.name,
+                      mode: 'merge',
+                    });
+                    setStatusMsg(`已导入全局助手脚本：${file.name}（默认关闭，请手动开启）`);
+                    return true;
+                  } catch (err) {
+                    setStatusMsg(`导入全局助手失败：${err instanceof Error ? err.message : String(err)}`);
+                    return false;
+                  }
+                }}
+                onToggle={(script, enabled) => {
+                  callTool('story_app_toggle_global_helper', {
+                    id: script.id,
+                    index: script.index,
+                    enabled,
+                  });
+                }}
+                onDelete={(script) => {
+                  callTool('story_app_delete_global_helper', {
+                    id: script.id,
+                    index: script.index,
+                  });
+                }}
+              />
             </div>
           )}
 
@@ -4637,8 +4659,204 @@ export function AppView() {
                 if (msg) setStatusMsg(msg);
               });
 
+            const updateTableDbConfig = async (payload: Record<string, unknown>) => {
+              const app = appRef.current;
+              if (!app) return;
+              const res = await callAppTool(app, 'story_app_update_table_db_config', payload);
+              const sc = res?.structuredContent as
+                | { tableDbStatus?: TableDatabaseStatusSummary; analyzerStatus?: AnalyzerStatusSummary }
+                | undefined;
+              if (sc?.tableDbStatus || sc?.analyzerStatus) {
+                setData((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        ...(sc.tableDbStatus ? { tableDbStatus: sc.tableDbStatus } : {}),
+                        ...(sc.analyzerStatus ? { analyzerStatus: sc.analyzerStatus } : {}),
+                      }
+                    : prev,
+                );
+              }
+              setStatusMsg(res?.isError ? '记忆表格配置保存失败' : '记忆表格配置已保存');
+            };
+
             return (
               <>
+                <div className="card-box" style={{ padding: '6px 8px' }}>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                    <button
+                      className={`btn btn-xs ${memorySubTab === 'summary' ? 'btn-primary' : ''}`}
+                      onClick={() => setMemorySubTab('summary')}
+                    >
+                      🪟 滑动窗口小总结{memCfg.enabled ? ' ●' : ''}
+                    </button>
+                    <button
+                      className={`btn btn-xs ${memorySubTab === 'table_db' ? 'btn-primary' : ''}`}
+                      onClick={() => setMemorySubTab('table_db')}
+                    >
+                      📊 结构化记忆表格{data.tableDbStatus?.config?.enabled ? ' ●' : ''}
+                    </button>
+                    <button
+                      className={`btn btn-xs ${memorySubTab === 'plot_planner' ? 'btn-primary' : ''}`}
+                      onClick={() => setMemorySubTab('plot_planner')}
+                    >
+                      🧭 剧情预规划{data.tableDbStatus?.plotPlanner?.enabled ? ' ●' : ''}
+                    </button>
+                    <button
+                      className={`btn btn-xs ${memorySubTab === 'analyzer' ? 'btn-primary' : ''}`}
+                      onClick={() => setMemorySubTab('analyzer')}
+                    >
+                      🔍 周期归档分析{data.analyzerStatus?.config?.enabled ? ' ●' : ''}
+                    </button>
+                  </div>
+                </div>
+
+                {(memorySubTab === 'table_db' || memorySubTab === 'plot_planner') && (
+                  <TableDatabaseSettings
+                    mode={memorySubTab}
+                    status={data.tableDbStatus}
+                    onSaveConfig={updateTableDbConfig}
+                    onRunFill={async (targetSheetKeys) => {
+                      if (pendingSend) {
+                        setStatusMsg('当前正在落笔生成正文，请等本轮完成后再手动触发填表');
+                        return;
+                      }
+                      const app = appRef.current;
+                      if (!app) return;
+                      const res = await callAppTool(app, 'story_app_run_table_db', {
+                        ...(targetSheetKeys ? { targetSheetKeys } : {}),
+                      });
+                      const sc = res?.structuredContent as
+                        | { result?: { summary?: string }; tableDbStatus?: TableDatabaseStatusSummary }
+                        | undefined;
+                      if (sc?.tableDbStatus) {
+                        setData((prev) => (prev ? { ...prev, tableDbStatus: sc.tableDbStatus } : prev));
+                      }
+                      setStatusMsg(sc?.result?.summary || '记忆表格更新已触发');
+                    }}
+                    onMutateRow={async (payload) => {
+                      const app = appRef.current;
+                      if (!app) return;
+                      const res = await callAppTool(app, 'story_app_mutate_table_db_row', payload);
+                      const sc = res?.structuredContent as
+                        | { result?: { message?: string }; tableDbStatus?: TableDatabaseStatusSummary }
+                        | undefined;
+                      if (sc?.tableDbStatus) {
+                        setData((prev) => (prev ? { ...prev, tableDbStatus: sc.tableDbStatus } : prev));
+                      }
+                      if (sc?.result?.message) setStatusMsg(sc.result.message);
+                    }}
+                    onImportTemplate={async (payload) => {
+                      const app = appRef.current;
+                      if (!app) return false;
+                      const res = await callAppTool(app, 'story_app_import_table_db_template', payload);
+                      const sc = res?.structuredContent as
+                        | { result?: { ok?: boolean; error?: string }; tableDbStatus?: TableDatabaseStatusSummary }
+                        | undefined;
+                      if (sc?.tableDbStatus) {
+                        setData((prev) => (prev ? { ...prev, tableDbStatus: sc.tableDbStatus } : prev));
+                      }
+                      setStatusMsg(sc?.result?.ok ? '模板已导入' : (sc?.result?.error || '模板导入失败'));
+                      return Boolean(sc?.result?.ok);
+                    }}
+                    onExportTemplate={async (includeDataRows) => {
+                      const app = appRef.current;
+                      if (!app) return null;
+                      const res = await callAppTool(app, 'story_app_export_table_db_template', { includeDataRows });
+                      const sc = res?.structuredContent as { json?: string } | undefined;
+                      return sc?.json ?? null;
+                    }}
+                    onRefresh={async () => {
+                      const app = appRef.current;
+                      if (!app) return;
+                      const res = await callAppTool(app, 'story_app_get_table_db_status', {});
+                      const sc = res?.structuredContent as { tableDbStatus?: TableDatabaseStatusSummary } | undefined;
+                      if (sc?.tableDbStatus) {
+                        setData((prev) => (prev ? { ...prev, tableDbStatus: sc.tableDbStatus } : prev));
+                      }
+                    }}
+                  />
+                )}
+
+                {memorySubTab === 'analyzer' && (
+                  <PeriodicAnalyzerSettings
+                    status={data.analyzerStatus}
+                    onSaveConfig={async (payload) => {
+                      const app = appRef.current;
+                      if (!app) return;
+                      const res = await callAppTool(app, 'story_app_update_analyzer_config', payload);
+                      const sc = res?.structuredContent as
+                        | { analyzerStatus?: AnalyzerStatusSummary; tableDbStatus?: TableDatabaseStatusSummary }
+                        | undefined;
+                      if (sc?.analyzerStatus || sc?.tableDbStatus) {
+                        setData((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                ...(sc.analyzerStatus ? { analyzerStatus: sc.analyzerStatus } : {}),
+                                ...(sc.tableDbStatus ? { tableDbStatus: sc.tableDbStatus } : {}),
+                              }
+                            : prev,
+                        );
+                      }
+                      setStatusMsg(res?.isError ? '周期分析配置保存失败' : '周期分析配置已保存');
+                    }}
+                    onRunTasks={async (params) => {
+                      const app = appRef.current;
+                      if (!app) return;
+                      const res = await callAppTool(app, 'story_app_run_analyzer', params);
+                      const sc = res?.structuredContent as
+                        | { result?: { summary?: string }; analyzerStatus?: AnalyzerStatusSummary }
+                        | undefined;
+                      if (sc?.analyzerStatus) {
+                        setData((prev) => (prev ? { ...prev, analyzerStatus: sc.analyzerStatus } : prev));
+                      }
+                      setStatusMsg(sc?.result?.summary || '周期分析已触发');
+                    }}
+                    onRollback={async () => {
+                      const app = appRef.current;
+                      if (!app) return;
+                      const res = await callAppTool(app, 'story_app_rollback_analyzer', {});
+                      const sc = res?.structuredContent as { analyzerStatus?: AnalyzerStatusSummary } | undefined;
+                      if (sc?.analyzerStatus) {
+                        setData((prev) => (prev ? { ...prev, analyzerStatus: sc.analyzerStatus } : prev));
+                      }
+                      setStatusMsg('已回滚上次周期分析快照');
+                    }}
+                    onFetchModels={async (params) => {
+                      const app = appRef.current;
+                      if (!app) return [];
+                      const res = await callAppTool(app, 'story_app_fetch_analyzer_models', params);
+                      const sc = res?.structuredContent as { models?: string[] } | undefined;
+                      return Array.isArray(sc?.models) ? sc.models : [];
+                    }}
+                    onUpdateEntry={async (params) => {
+                      const app = appRef.current;
+                      if (!app) return;
+                      const res = await callAppTool(app, 'story_app_update_analyzer_entry', params);
+                      const sc = res?.structuredContent as { analyzerStatus?: AnalyzerStatusSummary } | undefined;
+                      if (sc?.analyzerStatus) {
+                        setData((prev) => (prev ? { ...prev, analyzerStatus: sc.analyzerStatus } : prev));
+                      }
+                    }}
+                    onRefresh={async () => {
+                      const app = appRef.current;
+                      if (!app) return;
+                      const res = await callAppTool(app, 'story_app_get_analyzer_status', {});
+                      const sc = res?.structuredContent as { analyzerStatus?: AnalyzerStatusSummary } | undefined;
+                      if (sc?.analyzerStatus) {
+                        setData((prev) => (prev ? { ...prev, analyzerStatus: sc.analyzerStatus } : prev));
+                      }
+                    }}
+                    onEnableTableDb={async () => {
+                      await updateTableDbConfig({ tableDatabase: { enabled: true } });
+                      setMemorySubTab('table_db');
+                    }}
+                  />
+                )}
+
+                {memorySubTab === 'summary' && (
+                <>
                 <div className="card-box">
                   <div className="row" style={{ alignItems: 'center' }}>
                     <div>
@@ -4898,6 +5116,8 @@ export function AppView() {
                     </div>
                   )}
                 </div>
+                </>
+                )}
               </>
             );
           })()}
@@ -5021,22 +5241,39 @@ export function AppView() {
               </div>
 
               <div className="card-box">
-                <strong>玩家设定（User Persona）</strong>
-                <input
-                  className="input"
-                  placeholder="玩家称呼 ({{user}})"
-                  value={userNameDraft}
-                  onChange={(e) => setUserNameDraft(e.target.value)}
-                  onBlur={() => callTool('story_app_update_config', { userName: userNameDraft })}
-                />
-                <textarea
-                  className="textarea"
-                  placeholder="玩家人设描述 ({{persona}})"
-                  value={userPersonaDraft}
-                  onChange={(e) => setUserPersonaDraft(e.target.value)}
-                  onBlur={() =>
-                    callTool('story_app_update_config', { userPersona: userPersonaDraft })
-                  }
+                <strong>玩家人设库（多套 User Persona 一键切换）</strong>
+                <UserPersonas
+                  open={tab === 'state'}
+                  pending={Boolean(pendingSend)}
+                  refresh={0}
+                  request={async (change, revision) => {
+                    const app = appRef.current;
+                    if (!app) throw new Error('面板未连接');
+                    const res = await callAppTool(app, 'story_app_user_personas', {
+                      ...(change ? { change } : {}),
+                      ...(revision ? { revision } : {}),
+                    });
+                    if (res?.isError) {
+                      const errText = (res.content ?? [])
+                        .map((c) => ('text' in c && typeof c.text === 'string' ? c.text : ''))
+                        .filter(Boolean)
+                        .join(' ');
+                      throw new Error(errText || '人设操作失败');
+                    }
+                    return res?.structuredContent as PersonaSnapshot;
+                  }}
+                  onSnapshot={(snap) => {
+                    const active = snap.profiles.find((p) => p.id === snap.activeId);
+                    if (active) {
+                      setUserNameDraft(active.name);
+                      setUserPersonaDraft(active.description);
+                      setData((prev) =>
+                        prev
+                          ? { ...prev, config: { ...prev.config, userName: active.name, userPersona: active.description } }
+                          : prev,
+                      );
+                    }
+                  }}
                 />
               </div>
 
@@ -5224,6 +5461,58 @@ export function AppView() {
                     <option value="hide">静默隐藏</option>
                   </select>
                 </div>
+                <div className="row" style={{ alignItems: 'center', gap: 8 }}>
+                  <div style={{ flex: 1 }}>
+                    <div style={{ fontSize: 12 }}>普通 RP 写手提交方式（v0.10 Stop-Hook）</div>
+                    <div className="muted" style={{ fontSize: 11 }}>
+                      推荐「零工具纯文本」：写手直接纯文本落笔，由本地 Stop 钩子自动解析落盘，大幅减少长文 JSON 截断与工具调用拒答（自动推进与小说推演仍保留结构化控制）
+                    </div>
+                  </div>
+                  <select
+                    className="input"
+                    style={{ width: 150, flexShrink: 0 }}
+                    value={data.config.writerCommitMode ?? 'plain_text_stop_hook'}
+                    onChange={(e) =>
+                      callTool('story_app_update_config', {
+                        writerCommitMode: e.target.value as WriterCommitMode,
+                      })
+                    }
+                  >
+                    <option value="plain_text_stop_hook">零工具纯文本（推荐）</option>
+                    <option value="mcp_tool">传统 MCP 工具提交</option>
+                  </select>
+                </div>
+                <SensitiveFilterSettings
+                  config={data.config.sensitiveWordFilter}
+                  onSave={async (patch, toast) => {
+                    await callTool('story_app_update_config', { sensitiveWordFilter: patch });
+                    if (toast) setStatusMsg(toast);
+                  }}
+                  onPreview={async (text, draftConfig) => {
+                    const app = appRef.current;
+                    if (!app) return null;
+                    const res = await callAppTool(app, 'story_app_preview_sensitive_filter', {
+                      text,
+                      config: draftConfig,
+                    });
+                    return (res?.structuredContent as SensitiveFilterPreviewResult | undefined) ?? null;
+                  }}
+                />
+                <PromptPaddingSettings
+                  config={data.config.promptPadding}
+                  onSave={async (patch, toast) => {
+                    await callTool('story_app_update_config', { promptPadding: patch });
+                    if (toast) setStatusMsg(toast);
+                  }}
+                  onPreview={async (draftConfig) => {
+                    const app = appRef.current;
+                    if (!app) return null;
+                    const res = await callAppTool(app, 'story_app_preview_prompt_padding', {
+                      config: draftConfig,
+                    });
+                    return (res?.structuredContent as PromptPaddingPreviewResult | undefined) ?? null;
+                  }}
+                />
                 <div className="row">
                   <span className="muted">默认渲染最近楼层数（点击顶部按此步长加载更早楼层）</span>
                   <input
