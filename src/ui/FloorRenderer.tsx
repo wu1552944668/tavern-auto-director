@@ -23,7 +23,15 @@ import {
   type SandboxStatUpdate,
 } from './sandbox-shim';
 
-const HIDE_IMAGES_SNIPPET = `<style id="__tavern_hide_img">img,picture,video,canvas,svg image{display:none!important;}[style*="url("]{background-image:none!important;}</style><script>(function(){try{if(typeof CanvasRenderingContext2D!=='undefined'&&CanvasRenderingContext2D.prototype){CanvasRenderingContext2D.prototype.drawImage=function(){};}}catch(e){}function strip(){try{var els=document.querySelectorAll('*');for(var i=0;i<els.length;i++){var el=els[i];var bg=getComputedStyle(el).backgroundImage;if(bg&&bg.indexOf('url(')!==-1){el.style.setProperty('background-image','none','important');}}}catch(e){}}if(document.readyState==='loading'){document.addEventListener('DOMContentLoaded',strip);}else{strip();}try{new MutationObserver(strip).observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:['style','class']});}catch(e){}})();</script>`;
+const HIDE_IMAGES_SNIPPET = `<style id="__tavern_hide_img">
+html,body{background:#1c1916!important;background-color:#1c1916!important;background-image:none!important;color:#dcd6cc!important;font-family:system-ui,-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif!important;}
+*,*::before,*::after{background-image:none!important;box-shadow:none!important;text-shadow:none!important;font-family:inherit!important;color:#dcd6cc!important;border-color:rgba(255,255,255,0.14)!important;outline-color:rgba(255,255,255,0.14)!important;}
+body *,body *::before,body *::after{background-color:transparent!important;}
+button,input,select,textarea,summary,[role="tab"]{background-color:#26221d!important;color:#e8e2d5!important;border-color:rgba(255,255,255,0.2)!important;}
+h1,h2,h3,h4,strong,b,th{color:#ece6da!important;}
+svg{color:#a89f91!important;}
+img,picture,video,canvas,svg image{display:none!important;}
+</style><script>(function(){try{if(typeof CanvasRenderingContext2D!=='undefined'&&CanvasRenderingContext2D.prototype){CanvasRenderingContext2D.prototype.drawImage=function(){};}}catch(e){}function strip(){try{var els=document.querySelectorAll('*');for(var i=0;i<els.length;i++){var el=els[i];var bg=getComputedStyle(el).backgroundImage;if(bg&&bg!=='none'){el.style.setProperty('background-image','none','important');}}}catch(e){}}if(document.readyState==='loading'){document.addEventListener('DOMContentLoaded',strip);}else{strip();}try{new MutationObserver(strip).observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:['style','class']});}catch(e){}})();</script>`;
 
 export function applyHideImagesToSrcDoc(doc: string, hideImages?: boolean): string {
   if (!hideImages || !doc) return doc;
