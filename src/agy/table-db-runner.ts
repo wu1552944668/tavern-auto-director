@@ -1,12 +1,30 @@
 import crypto from 'node:crypto';
 import {
   countStoryOrdinals,
+  mergeChatAnalysisLorebooks,
   resolveActiveOpeningGreeting,
 } from '../core/analyzer-engine.js';
 import {
+  buildPlannerLoreIndex,
+  buildPlannerMatchedLoreEntries,
   buildPlotPlannerPrompt,
+  formatPlannerMatchedLoreBlocks,
   parsePlotPlanOutput,
+  resolvePromotedLoreFromEntries,
+  type DirectorPromptContext,
+  type PlannerIncrementalState,
+  type PlannerLoreEntry,
+  type PlannerPromptState,
 } from '../core/plot-planner.js';
+import {
+  applyDirectorFailure,
+  applyDirectorSuccess,
+  computeDirectorStall,
+  directorSpacingFloor,
+  ensureDirectorState,
+  parseDirectorOutput,
+} from '../core/story-director.js';
+import { LORE_SCAN_RECENT_TURNS, scanLorebooks } from '../core/lorebook-engine.js';
 import { TavernStorage } from '../core/storage.js';
 import { StoryLogStore, resolveStoryKey } from '../core/story-log.js';
 import {
@@ -51,6 +69,9 @@ import {
   enqueueStoryWork,
   extractAssistantTextFromProxyBody,
 } from './background-api-utils.js';
+const emitImProcessStage = async (..._args: unknown[]): Promise<void> => {
+  // IM Bridge intentionally not enabled in this build.
+};
 
 const DEFAULT_SESSION_ID = 'default';
 const JOB_TTL_MS = 1_800_000;
@@ -817,6 +838,7 @@ export async function runManualTableDbUpdate(
   );
   shared.pendingAnalyzerQueue = [...plan.subagentJobs, ...existing];
   shared.activeAnalyzerJob = undefined;
+  shared.analyzerDispatchCount = 0;
   shared.pendingDirectorInput = undefined;
   shared.pendingDirectorInputAt = undefined;
   storage.saveSession(shared);
@@ -835,9 +857,35 @@ export async function runManualTableDbUpdate(
 // QRF Pre-Generation Plot Planner (External API via MCP + Subagent via Queue)
 // ---------------------------------------------------------------------------
 
+/**
+ * World books the planner may see: the card's embedded book plus the active external ones, with
+ * the same shadowing the writer gets (a dynamic archive entry replaces the embedded static entry
+ * with the same key). The dynamic archive and the TableDB projection are left out as books; each
+ * has its own planner section.
+ */
+function getPlannerLorebooks(storage: TavernStorage, card: CharacterCard, storyKey: string): Lorebook[] {
+  const config = storage.getConfig();
+  const external = config.activeLorebookIds
+    .map((id) => storage.getLorebook(id))
+    .filter((b): b is Lorebook => b !== null);
+  const chatLorebook = resolvePeriodicAnalyzerConfig(config.periodicAnalyzer).enabled
+    ? storage.getChatAnalysisLorebook(storyKey)
+    : null;
+  const { embeddedLorebook } = mergeChatAnalysisLorebooks(card.embeddedLorebook, external, chatLorebook);
+  return embeddedLorebook ? [embeddedLorebook, ...external] : external;
+}
+
 function assemblePlotPromptFromStorage(
   storage: TavernStorage,
-  params: { storyKey: string; card: CharacterCard; userInput: string },
+  params: {
+    storyKey: string;
+    card: CharacterCard;
+    userInput: string;
+    /** Set for a reused planner: render only what changed since its previous task. */
+    incremental?: PlannerIncrementalState;
+    /** Story director ledger + schedule context. */
+    director?: DirectorPromptContext;
+  },
 ) {
   const config = storage.getConfig();
   const plotCfg = resolvePlotPlannerConfig(config.plotPlanner);
@@ -850,28 +898,56 @@ function assemblePlotPromptFromStorage(
   // Strictly respect independent switches: only read TableDB / RUBY if their own switches are ON
   let tableDbOverview = '';
   let hasChronicleCodes = false;
+  let tableDbSections: string[] = [];
   if (dbCfg.enabled && plotCfg.includeTableDbContext) {
     const dbState = storage.getStoryTableDatabase(params.storyKey);
     const ov = buildTableDbOverviewForPlanner(dbState);
     tableDbOverview = ov.overviewText;
     hasChronicleCodes = ov.hasChronicleCodes;
+    tableDbSections = ov.sections;
   }
 
   const rubyArchiveLorebook = analyzerCfg.enabled
     ? storage.getChatAnalysisLorebook(params.storyKey)
     : null;
 
-  return buildPlotPlannerPrompt({
-    config: plotCfg,
-    userInput: params.userInput,
-    card: params.card,
-    userName: config.userName || 'User',
-    turns,
-    liveState: shared.state,
-    tableDbOverview,
-    hasChronicleCodes,
-    rubyArchiveLorebook,
-  });
+  // World book: an index of every enabled entry plus the full text of what this turn's keyword
+  // scan already activates. The planner only names the rest; it never reads their bodies.
+  const loreBooks = getPlannerLorebooks(storage, params.card, params.storyKey);
+  const loreIndex = buildPlannerLoreIndex(loreBooks);
+  // Same buffer and order as the writer's scan (hook-session-start), so "already matched" here
+  // means "the writer will receive it anyway".
+  const scanMessages = [
+    ...turns
+      .slice(-LORE_SCAN_RECENT_TURNS)
+      .flatMap((t) => [t.userMessage ?? '', t.narrative ?? '']),
+    params.userInput,
+  ].filter((text) => text.trim().length > 0);
+  const matchedLore = buildPlannerMatchedLoreEntries(loreBooks, scanMessages, loreIndex);
+  const loreMatchedText = formatPlannerMatchedLoreBlocks(matchedLore.entries, matchedLore.skipped);
+
+  return {
+    ...buildPlotPlannerPrompt({
+      config: plotCfg,
+      userInput: params.userInput,
+      card: params.card,
+      userName: config.userName || 'User',
+      turns,
+      liveState: shared.state,
+      tableDbOverview,
+      hasChronicleCodes,
+      rubyArchiveLorebook,
+      loreIndexText: loreIndex.indexText,
+      loreMatchedText,
+      matchedLoreEntries: matchedLore.entries,
+      tableDbSections,
+      incremental: params.incremental,
+      director: params.director,
+    }),
+    // The ids exactly as shown to the planner. Its answer is resolved against this list, not a
+    // later rebuild: ids are positional, and the world book may change while the planner runs.
+    loreSnapshot: Array.from(loreIndex.entries.values()),
+  };
 }
 
 export async function runExternalApiPlotPlan(
@@ -956,24 +1032,63 @@ export async function runExternalApiPlotPlan(
     }
 
     const rawText = extractAssistantTextFromProxyBody(body);
-    const parsed = parsePlotPlanOutput(rawText, plotCfg.enableChronicleRecall);
-    if (!parsed.planText) {
-      return { ok: false, summary: '剧情规划返回为空，降级直接落笔', recalledCodes: [] };
+    const floors = (() => {
+      try {
+        return new StoryLogStore(storage.rootDir).readTurns(storyKey).length;
+      } catch {
+        return 0;
+      }
+    })();
+    const stateBase = ensureDirectorState(storage.getStoryDirectorState(storyKey), floors);
+    const stall = computeDirectorStall(stateBase, floors, plotCfg.stallFloors);
+    const parsed = parseDirectorOutput(rawText, {
+      enableChronicleRecall: plotCfg.enableChronicleRecall,
+      adaptive: plotCfg.adaptive,
+      maxInterval: plotCfg.maxInterval,
+      minSpacing: plotCfg.minSpacing,
+      stall,
+    });
+    if (!parsed.ok) {
+      return {
+        ok: false,
+        summary: `剧情导演输出无效（${parsed.reason ?? '未知'}），降级直接落笔`,
+        recalledCodes: [],
+      };
     }
 
     const latestShared = storage.getSession(DEFAULT_SESSION_ID);
+    const promotedLore = resolvePromotedLoreFromEntries(parsed.promotedLoreCodes, prompt.loreSnapshot);
     latestShared.pendingPlotPlan = {
       inputHash,
-      planText: parsed.planText,
+      planText: parsed.directive,
       recalledCodes: parsed.recalledCodes,
+      ...(promotedLore.length > 0 ? { promotedLore } : {}),
       createdAt: Date.now(),
       storyKey,
     };
     storage.saveSession(latestShared);
 
+    storage.saveStoryDirectorState(
+      storyKey,
+      applyDirectorSuccess(stateBase, {
+        runFloor: floors,
+        goals: parsed.goals,
+        directive: parsed.directive,
+        nextRefresh: parsed.nextRefresh,
+        interval: plotCfg.interval,
+        adaptive: plotCfg.adaptive,
+        maxInterval: plotCfg.maxInterval,
+        minSpacing: plotCfg.minSpacing,
+        warnings: parsed.warnings,
+      }),
+    );
+
+    // IM process output: let the chat know planning finished before the writer starts.
+    void emitImProcessStage(storage, 'planning').catch(() => undefined);
+
     return {
       ok: true,
-      summary: `剧情规划完成（${parsed.planText.length} 字${parsed.recalledCodes.length > 0 ? `，点名召回 ${parsed.recalledCodes.join(', ')}` : ''}）`,
+      summary: `剧情规划完成（${parsed.directive.length} 字${parsed.recalledCodes.length > 0 ? `，点名召回 ${parsed.recalledCodes.join(', ')}` : ''}${promotedLore.length > 0 ? `，点名提权 ${promotedLore.length} 条世界书` : ''}）`,
       recalledCodes: parsed.recalledCodes,
     };
   } catch (err) {
@@ -987,7 +1102,7 @@ export async function runExternalApiPlotPlan(
 
 export function enqueuePlotPlanSubagentJob(
   storage: TavernStorage,
-  params: { storyKey: string; cardId: string; userInput: string; inputHash: string },
+  params: { storyKey: string; cardId: string; userInput: string; inputHash: string; runFloor?: number },
 ): PendingAnalyzerTaskJob {
   const now = Date.now();
   const job: PendingAnalyzerTaskJob = {
@@ -997,9 +1112,10 @@ export function enqueuePlotPlanSubagentJob(
     cardId: params.cardId,
     presetId: '',
     taskKey: 'plot_plan',
-    displayName: '前置剧情规划 (QRF)',
+    displayName: '剧情导演（阶段目标）',
     source: 'auto',
     endOrdinal: 0,
+    ...(typeof params.runFloor === 'number' ? { runFloor: params.runFloor } : {}),
     createdAt: now,
     plotRequest: {
       userInput: params.userInput,
@@ -1021,29 +1137,78 @@ export function buildPlotPlanSubagentJobPrompt(
   storage: TavernStorage,
   job: PendingAnalyzerTaskJob,
   remainingAfterPop: number,
-): string | null {
+  /** The conversation receiving the prompt (when known); only its own lease may go incremental. */
+  requesterConversationId?: string,
+): { systemMessage: string; loreSnapshot: PlannerLoreEntry[]; plannerContext: PlannerPromptState } | null {
   if (!job.plotRequest) return null;
   const card = storage.getCard(job.cardId);
   if (!card) return null;
+  // A reused planner keeps its earlier task in context, so it only receives what changed since then
+  // (new / changed entries, changed table rows, new archive entries, new turns). A freshly spawned
+  // planner has no lease yet (or its lease was just retired) and gets the full task.
+  const lease = storage.getSession(DEFAULT_SESSION_ID).plannerLease;
+  const incremental: PlannerIncrementalState | undefined =
+    lease && (!requesterConversationId || lease.conversationId === requesterConversationId)
+      ? {
+          digests: lease.plannerPromptDigests ?? {},
+          seenEntries: lease.seenLorebookKeys ?? [],
+          lastTurnIndex: lease.servedFloor ?? 0,
+        }
+      : undefined;
+  const plotCfg = resolvePlotPlannerConfig(storage.getConfig().plotPlanner);
+  const floors = (() => {
+    try {
+      return new StoryLogStore(storage.rootDir).readTurns(job.storyKey).length;
+    } catch {
+      return 0;
+    }
+  })();
+  const runFloorForJob = typeof job.runFloor === 'number' ? job.runFloor : floors;
+  const directorState = ensureDirectorState(storage.getStoryDirectorState(job.storyKey), runFloorForJob);
+  const stall = computeDirectorStall(directorState, runFloorForJob, plotCfg.stallFloors);
+  const spacingFloor = directorSpacingFloor(plotCfg.minSpacing);
   const prompt = assemblePlotPromptFromStorage(storage, {
     storyKey: job.storyKey,
     card,
     userInput: job.plotRequest.userInput,
+    incremental,
+    director: {
+      floors: runFloorForJob,
+      state: directorState,
+      interval: plotCfg.interval,
+      adaptive: plotCfg.adaptive,
+      maxInterval: plotCfg.maxInterval,
+      minSpacing: plotCfg.minSpacing,
+      stallFloors: plotCfg.stallFloors,
+      stall,
+    },
   });
 
+  const loreHint = prompt.loreSnapshot.length > 0 ? ' / `<lore>L00x</lore>`' : '';
+  const extraTagHint = loreHint ? ' and optional <recall>/<lore> tags' : '';
   const commitContract = [
     '[Pre-Generation Plot Plan Delivery Contract]',
     `- jobId: ${job.jobId}`,
     `- remainingAfterThis: ${remainingAfterPop}`,
-    'Output ONLY the `<plot>...</plot>` guidance block (and optional `<recall>AM000x</recall>` when needed). Do NOT write story prose.',
+    `Output ONLY one \`<director>...</director>\` block (阶段 / 长期目标 / 中期目标 / 短期目标 / 下一步 / 本轮推进 / 伏笔 / 禁则${plotCfg.adaptive ? ' / 下次刷新' : ''}), plus optional \`<recall>AM000x</recall>\`${loreHint} outside the block when needed. Do NOT write story prose.${plotCfg.adaptive && spacingFloor > 0 ? ` 下次刷新 must be between ${Math.min(plotCfg.maxInterval, spacingFloor)} and ${plotCfg.maxInterval} floors.` : ''}`,
+    ...(stall.stalled
+      ? [
+          `Short-term goal STALLED (【停滞告警】): 短期目标 has not been rewritten for ${stall.age} floors (threshold ${stall.threshold}). You MUST output a new, more concrete 短期目标 this run; repeating the old one is rejected.`,
+        ]
+      : []),
     'Submit it immediately via `call_mcp_tool`:',
     '  ServerName: "tavern-in-agy_tavern-in-agy"',
     '  ToolName: "story_update_state"',
-    `  Arguments: { "analysisCommit": { "jobId": "${job.jobId}", "content": "<your <plot> and optional <recall> output>" } }`,
+    `  Arguments: { "analysisCommit": { "jobId": "${job.jobId}", "content": "<your <director> block${extraTagHint}>" } }`,
+    'If the tool answers "Plot plan failed" because of missing fields, a missing block, or a stalled 短期目标 that was not rewritten, fix the problem and submit the same jobId again (up to the configured retry limit).',
     'After the tool succeeds, reply with ONLY 1 concise line and `[PLOT_READY]`.',
   ].join('\n');
 
-  return `${prompt.systemPrompt}\n\n---\n\n${prompt.userPrompt}\n\n---\n\n${commitContract}`;
+  return {
+    systemMessage: `${prompt.systemPrompt}\n\n---\n\n${prompt.userPrompt}\n\n---\n\n${commitContract}`,
+    loreSnapshot: prompt.loreSnapshot,
+    plannerContext: prompt.state,
+  };
 }
 
 export function commitPlotPlanSubagentResult(
@@ -1051,35 +1216,157 @@ export function commitPlotPlanSubagentResult(
   job: PendingAnalyzerTaskJob,
   content: string,
   remainingCount: number,
-): { ok: boolean; displayName: string; remainingCount: number; recalledCodes: string[]; reason?: string } {
+): {
+  ok: boolean;
+  displayName: string;
+  remainingCount: number;
+  recalledCodes: string[];
+  /** Titles of the world-book entries promoted for this turn's writer */
+  promotedLore: string[];
+  reason?: string;
+  /** Format failure a retry may fix (missing <director> block / fields). */
+  retryable?: boolean;
+} {
   const config = storage.getConfig();
   const plotCfg = resolvePlotPlannerConfig(config.plotPlanner);
-  const parsed = parsePlotPlanOutput(content, plotCfg.enableChronicleRecall);
-  if (!parsed.planText) {
+  const floors = (() => {
+    try {
+      return new StoryLogStore(storage.rootDir).readTurns(job.storyKey).length;
+    } catch {
+      return 0;
+    }
+  })();
+  const runFloor = typeof job.runFloor === 'number' ? job.runFloor : floors;
+  const stateBase = ensureDirectorState(storage.getStoryDirectorState(job.storyKey), runFloor);
+  const parsed = parseDirectorOutput(content, {
+    enableChronicleRecall: plotCfg.enableChronicleRecall,
+    adaptive: plotCfg.adaptive,
+    maxInterval: plotCfg.maxInterval,
+    minSpacing: plotCfg.minSpacing,
+    stall: computeDirectorStall(stateBase, runFloor, plotCfg.stallFloors),
+  });
+  if (!parsed.ok) {
+    const reason = parsed.reason ?? '导演输出无效';
+    storage.saveStoryDirectorState(
+      job.storyKey,
+      applyDirectorFailure(stateBase, { runFloor, reason }),
+    );
     return {
       ok: false,
       displayName: job.displayName,
       remainingCount,
       recalledCodes: [],
-      reason: '剧情规划输出为空',
+      promotedLore: [],
+      reason,
+      retryable: parsed.retryable,
     };
   }
+
+  // Resolve against the ids the planner was shown, not a fresh index: the world book may have
+  // been edited while the planner ran, and a rebuilt index would point the id at another entry.
+  const promotedLore = resolvePromotedLoreFromEntries(parsed.promotedLoreCodes, job.loreSnapshot ?? []);
 
   const shared = storage.getSession(DEFAULT_SESSION_ID);
   shared.pendingPlotPlan = {
     inputHash: job.plotRequest?.inputHash || '',
-    planText: parsed.planText,
+    planText: parsed.directive,
     recalledCodes: parsed.recalledCodes,
+    ...(promotedLore.length > 0 ? { promotedLore } : {}),
     createdAt: Date.now(),
     storyKey: job.storyKey,
   };
   storage.saveSession(shared);
+
+  // Story director bookkeeping: the goal ledger + directive, and the next scheduled run.
+  storage.saveStoryDirectorState(
+    job.storyKey,
+    applyDirectorSuccess(stateBase, {
+      runFloor,
+      goals: parsed.goals,
+      directive: parsed.directive,
+      nextRefresh: parsed.nextRefresh,
+      interval: plotCfg.interval,
+      adaptive: plotCfg.adaptive,
+      maxInterval: plotCfg.maxInterval,
+      minSpacing: plotCfg.minSpacing,
+      warnings: parsed.warnings,
+    }),
+  );
+
+  // IM process output: let the chat know planning finished before the writer starts.
+  void emitImProcessStage(storage, 'planning').catch(() => undefined);
 
   return {
     ok: true,
     displayName: job.displayName,
     remainingCount,
     recalledCodes: parsed.recalledCodes,
+    promotedLore: promotedLore.map((entry) => entry.comment),
+  };
+}
+
+/** Total characters of promoted entries handed to the writer; longer sets are trimmed, never cut mid-entry. */
+const PROMOTED_LORE_MAX_CHARS = 12_000;
+
+/**
+ * Builds the one-turn virtual lorebook for the entries the planner named: each is injected in full
+ * as a constant entry at its own slot. Entries the writer's own keyword scan would already activate
+ * are skipped, so naming an entry that is already in play never injects it twice.
+ */
+export function buildPromotedLorebook(params: {
+  card: CharacterCard;
+  lorebooks: Lorebook[];
+  promoted: ReadonlyArray<{ bookId: string; uid: string; comment: string }>;
+  scanMessages: ReadonlyArray<string>;
+}): Lorebook | null {
+  const { card, lorebooks, promoted, scanMessages } = params;
+  const books = card.embeddedLorebook ? [card.embeddedLorebook, ...lorebooks] : lorebooks;
+  if (books.length === 0 || promoted.length === 0) return null;
+
+  const scan = scanLorebooks(books, {
+    recentMessages: [...scanMessages],
+    currentTurn: 1,
+    cooldownTurns: 0,
+    injectedLorebookTurns: {},
+  });
+  const alreadyActive = new Set(
+    [...scan.constantBefore, ...scan.constantAfter, ...scan.triggered].map(
+      (item) => `${item.bookId}:${item.entry.uid}`,
+    ),
+  );
+
+  const entries: Lorebook['entries'] = [];
+  const included = new Set<string>();
+  let used = 0;
+  for (const item of promoted) {
+    const key = `${item.bookId}:${item.uid}`;
+    if (alreadyActive.has(key) || included.has(key)) continue;
+    const book = books.find((b) => b.id === item.bookId);
+    const entry = book?.entries.find((e) => e.uid === item.uid);
+    if (!entry || !entry.enabled || !entry.content.trim()) continue;
+    if (used + entry.content.length > PROMOTED_LORE_MAX_CHARS) continue;
+    used += entry.content.length;
+    included.add(key);
+    entries.push({
+      ...entry,
+      constant: true,
+      keys: [],
+      secondaryKeys: [],
+      selective: false,
+      enabled: true,
+    });
+  }
+  if (entries.length === 0) return null;
+
+  return {
+    id: 'planner-promoted',
+    name: '规划点名提权',
+    scanDepth: 1,
+    tokenBudget: 2048,
+    recursiveScanning: false,
+    maxRecursionSteps: 0,
+    entries,
+    importedAt: new Date().toISOString(),
   };
 }
 

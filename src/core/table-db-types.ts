@@ -1,5 +1,8 @@
 export type TablePlacementPosition = 'before_char' | 'after_char' | 'at_depth_as_system' | 'in_chat';
 
+/** Model tiers accepted by `invoke_subagent` and by an agent's `model:` frontmatter. */
+export type SubagentModelTier = 'flash' | 'flash_lite' | 'pro' | 'inherit';
+
 export interface TableEntryPlacement {
   position: TablePlacementPosition;
   depth: number;
@@ -121,8 +124,6 @@ export interface StoryTableDatabaseState {
   updatedAt: string;
 }
 
-export type MemoryLongTermMode = 'light_summary' | 'table_db_takeover' | 'hybrid_both';
-
 export interface TableDatabaseConfig {
   /** Master enable switch (false = strict zero-footprint: 0 reads, 0 writes, 0 injections, 0 calls) */
   enabled: boolean;
@@ -149,24 +150,40 @@ export interface TableDatabaseConfig {
 }
 
 export interface PlotPlannerConfig {
-  /** Master enable switch for QRF pre-generation plot planning (requires directorMode; false = strict zero-footprint) */
+  /** Master enable switch for the story director / stage-goal generator (requires directorMode; false = strict zero-footprint) */
   enabled: boolean;
-  /** Recent story turns fed to the plot planner (default 6) */
+  /** Recent story turns fed to the director (default 6) */
   contextTurns: number;
   /** Include active TableDB summary + chronicle index when TableDB is enabled (default true) */
   includeTableDbContext: boolean;
-  /** Automatically promote AM000x chronicle rows mentioned by the planner to temporary blue-light (default true) */
+  /** Automatically promote AM000x chronicle rows named by the director to temporary blue-light (default true) */
   enableChronicleRecall: boolean;
-  /** Custom system/director prompt override (empty = clean-room default plot planning prompt) */
+  /** Custom system prompt override (empty = clean-room default director prompt) */
   customPrompt: string;
+  /** Model tier passed to invoke_subagent for the director subagent (default 'inherit') */
+  subagentModel?: SubagentModelTier;
   /** Optional model ID override when using shared external_api executor */
   externalModelOverride?: string;
+  /** Fixed scheduling interval in committed floors (same default as RUBY's director cycleLength: 20) */
+  interval: number;
+  /** Adaptive mode: the director may pick the next interval itself ("下次刷新: K", 2..maxInterval) */
+  adaptive: boolean;
+  /** Upper bound of the adaptive interval (default 60, same as RUBY's aggressive range) */
+  maxInterval: number;
+  /** Retries when the director output cannot be parsed (default 2, same as RUBY's retryLimit) */
+  retryLimit: number;
+  /** Minimum floors between two director runs; 0 = no limit (same default as RUBY's minSpacing) */
+  minSpacing: number;
+  /** Short-term goal stall threshold: unchanged for N floors → the next run must rewrite it (0 = off) */
+  stallFloors: number;
 }
 
 export interface PendingPlotPlan {
   inputHash: string;
   planText: string;
   recalledCodes: string[];
+  /** World-book entries the planner named in `<lore>`; injected in full to this turn's writer only */
+  promotedLore?: Array<{ bookId: string; uid: string; comment: string }>;
   createdAt: number;
   storyKey: string;
 }
@@ -186,12 +203,19 @@ export const DEFAULT_TABLE_DATABASE_CONFIG: TableDatabaseConfig = {
 };
 
 export const DEFAULT_PLOT_PLANNER_CONFIG: PlotPlannerConfig = {
-  enabled: false,
+  enabled: true,
   contextTurns: 6,
   includeTableDbContext: true,
   enableChronicleRecall: true,
   customPrompt: '',
+  subagentModel: 'inherit',
   externalModelOverride: '',
+  interval: 20,
+  adaptive: false,
+  maxInterval: 60,
+  retryLimit: 2,
+  minSpacing: 0,
+  stallFloors: 40,
 };
 
 function clampInt(val: unknown, fallback: number, min: number, max: number): number {
@@ -200,12 +224,17 @@ function clampInt(val: unknown, fallback: number, min: number, max: number): num
   return Math.max(min, Math.min(max, Math.floor(n)));
 }
 
+/** Falls back to `fallback` for anything that is not one of the 4 tiers the host accepts. */
+export function resolveSubagentModelTier(raw: unknown, fallback: SubagentModelTier): SubagentModelTier {
+  return raw === 'flash' || raw === 'flash_lite' || raw === 'pro' || raw === 'inherit' ? raw : fallback;
+}
+
 export function resolveTableDatabaseConfig(
   raw?: Partial<TableDatabaseConfig> | null,
 ): TableDatabaseConfig {
   const r = raw && typeof raw === 'object' ? raw : {};
   return {
-    enabled: Boolean(r.enabled),
+    enabled: r.enabled !== false,
     autoUpdateFrequency: clampInt(r.autoUpdateFrequency, DEFAULT_TABLE_DATABASE_CONFIG.autoUpdateFrequency, 1, 50),
     autoUpdateThreshold: clampInt(r.autoUpdateThreshold, DEFAULT_TABLE_DATABASE_CONFIG.autoUpdateThreshold, 1, 50),
     updateBatchSize: clampInt(r.updateBatchSize, DEFAULT_TABLE_DATABASE_CONFIG.updateBatchSize, 1, 20),
@@ -234,11 +263,18 @@ export function resolvePlotPlannerConfig(
 ): PlotPlannerConfig {
   const r = raw && typeof raw === 'object' ? raw : {};
   return {
-    enabled: Boolean(r.enabled),
+    enabled: r.enabled !== false,
     contextTurns: clampInt(r.contextTurns, DEFAULT_PLOT_PLANNER_CONFIG.contextTurns, 1, 30),
     includeTableDbContext: r.includeTableDbContext !== false,
     enableChronicleRecall: r.enableChronicleRecall !== false,
     customPrompt: typeof r.customPrompt === 'string' ? r.customPrompt : '',
+    subagentModel: resolveSubagentModelTier(r.subagentModel, 'inherit'),
     externalModelOverride: typeof r.externalModelOverride === 'string' ? r.externalModelOverride.trim() : '',
+    interval: clampInt(r.interval, DEFAULT_PLOT_PLANNER_CONFIG.interval, 1, 200),
+    adaptive: r.adaptive === true,
+    maxInterval: clampInt(r.maxInterval, DEFAULT_PLOT_PLANNER_CONFIG.maxInterval, 2, 60),
+    retryLimit: clampInt(r.retryLimit, DEFAULT_PLOT_PLANNER_CONFIG.retryLimit, 0, 5),
+    minSpacing: clampInt(r.minSpacing, DEFAULT_PLOT_PLANNER_CONFIG.minSpacing, 0, 60),
+    stallFloors: clampInt(r.stallFloors, DEFAULT_PLOT_PLANNER_CONFIG.stallFloors, 0, 200),
   };
 }

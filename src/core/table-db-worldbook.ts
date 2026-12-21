@@ -129,6 +129,7 @@ function makeEntry(params: {
   keys?: string[];
   preventRecursion?: boolean;
   placement: TableEntryPlacement;
+  recallCodes?: string[];
 }): LorebookEntry {
   const mapped = mapPlacementToLorebook(params.placement);
   return {
@@ -148,6 +149,7 @@ function makeEntry(params: {
     preventRecursion: params.preventRecursion !== false,
     excludeRecursion: false,
     delayUntilRecursion: false,
+    ...(params.recallCodes && params.recallCodes.length > 0 ? { recallCodes: params.recallCodes } : {}),
   };
 }
 
@@ -336,6 +338,15 @@ export function buildTableDatabaseLorebook(
         recalledSet.size > 0 &&
         (rowKeys.some((k) => recalledSet.has(k.toUpperCase())) ||
           fullRow.some((cell) => recalledSet.has(cell.trim().toUpperCase())));
+      const matchedRecallCodes = isRecalled
+        ? Array.from(
+            new Set(
+              [...rowKeys, ...fullRow.map((c) => c.trim())]
+                .map((v) => v.toUpperCase())
+                .filter((v) => recalledSet.has(v)),
+            ),
+          )
+        : [];
       const isRecentChronicleBlue = isChronicle && r >= recentBlueCutoff;
       const constant = ec.entryType === 'constant' || isRecentChronicleBlue || isRecalled;
 
@@ -349,6 +360,7 @@ export function buildTableDatabaseLorebook(
           keys: constant ? [] : rowKeys,
           preventRecursion: ec.preventRecursion,
           placement: { ...ec.entryPlacement, order: cursorOrder++ },
+          recallCodes: matchedRecallCodes,
         }),
       );
     }
@@ -634,9 +646,9 @@ export function buildShujukuSummaryFromDbState(
  */
 export function buildTableDbOverviewForPlanner(
   state: StoryTableDatabaseState | null | undefined,
-): { overviewText: string; hasChronicleCodes: boolean } {
+): { overviewText: string; hasChronicleCodes: boolean; sections: string[] } {
   if (!state || !hasAnyDbDataRows(state)) {
-    return { overviewText: '', hasChronicleCodes: false };
+    return { overviewText: '', hasChronicleCodes: false, sections: [] };
   }
 
   const sections: string[] = [];
@@ -675,5 +687,6 @@ export function buildTableDbOverviewForPlanner(
   return {
     overviewText: sections.join('\n\n').slice(0, 12_000),
     hasChronicleCodes,
+    sections,
   };
 }

@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
 export interface ParsedWaveOption {
@@ -239,6 +240,10 @@ export function readLatestAssistantReplyFromTranscript(
       } catch {
         continue;
       }
+      if (obj.type === 'USER_INPUT' || obj.source === 'USER_EXPLICIT') {
+        // Never cross the current turn boundary back into an earlier reused turn's reply.
+        break;
+      }
       const isPlanner = obj.type === 'PLANNER_RESPONSE' || obj.source === 'MODEL';
       if (!isPlanner) continue;
       if (Array.isArray(obj.tool_calls) && obj.tool_calls.length > 0) continue;
@@ -253,12 +258,146 @@ export function readLatestAssistantReplyFromTranscript(
               : '';
       const content = rawContent.trim();
       if (!content) continue;
+      // Never mistake a previous reused turn's Stop-hook receipt line for a fresh story narrative.
+      if (/^✦\s*第\s*#\d+\s*楼已落笔至侧边栏/.test(content)) continue;
 
       const thinking =
         typeof obj.thinking === 'string' && obj.thinking.trim().length > 0
           ? obj.thinking.trim()
           : undefined;
       return { content, thinking };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/** Candidate Antigravity app data directories (App, CLI, IDE) that hold the per-conversation brain. */
+const APP_DATA_DIR_NAMES = ['antigravity', 'antigravity-cli', 'antigravity-ide'];
+
+/**
+ * True when at least one candidate host `brain/` root exists, i.e. the transcript layout is the one
+ * this module knows how to read. When none exists (unexpected platform / changed layout) a missing
+ * transcript must not be read as "the subagent was closed": the lease falls back to its turn budget.
+ */
+export function hasConversationTranscriptLayout(): boolean {
+  return APP_DATA_DIR_NAMES.some((dirName) => fs.existsSync(path.join(os.homedir(), '.gemini', dirName, 'brain')));
+}
+
+/**
+ * Resolves the transcript path of a subagent conversation, so the plugin can measure how large the
+ * leased subagent's context has grown. Returns undefined when the conversation has no transcript
+ * yet (or the host layout changed).
+ */
+export function resolveConversationTranscriptPath(conversationId: string | undefined): string | undefined {
+  if (!conversationId) return undefined;
+  const safe = conversationId.replace(/[^A-Za-z0-9_-]/g, '');
+  if (!safe) return undefined;
+  for (const dirName of APP_DATA_DIR_NAMES) {
+    const candidate = path.join(
+      os.homedir(),
+      '.gemini',
+      dirName,
+      'brain',
+      safe,
+      '.system_generated',
+      'logs',
+      'transcript.jsonl',
+    );
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return undefined;
+}
+
+/**
+ * Reads the context size of a conversation from its transcript.
+ *
+ * The context of a conversation is the input of its LATEST model call, i.e. `input_tokens` plus the
+ * tokens served from the prompt cache (`cache_read_tokens`). Records without token counters (tool
+ * calls, system messages) are skipped.
+ */
+export function readLatestContextTokens(transcriptPath: string | undefined): number {
+  if (!transcriptPath || !fs.existsSync(transcriptPath)) return 0;
+  try {
+    const { lines } = readTailLines(transcriptPath, DEFAULT_TAIL_BYTES);
+    for (let i = lines.length - 1; i >= 0; i--) {
+      try {
+        const obj = JSON.parse(lines[i]) as Record<string, unknown>;
+        const input = typeof obj.input_tokens === 'number' ? obj.input_tokens : undefined;
+        const cached = typeof obj.cache_read_tokens === 'number' ? obj.cache_read_tokens : undefined;
+        if (input === undefined && cached === undefined) continue;
+        return (input ?? 0) + (cached ?? 0);
+      } catch {
+        // Ignore malformed lines
+      }
+    }
+    return 0;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * Convenience wrapper: measures the current context size of a conversation by id.
+ */
+export function measureConversationContextTokens(conversationId: string | undefined): number {
+  return readLatestContextTokens(resolveConversationTranscriptPath(conversationId));
+}
+
+const DIRECTOR_NOTE_MAX_CHARS = 160;
+const FLOOR_LINE_PATTERN = /第\s*#?\d+\s*楼|楼已落笔/;
+
+/**
+ * Normalizes a director progress note (a short, playful status line the story-director posts in
+ * the main window while a subagent works).
+ */
+export function normalizeDirectorProgressNote(raw: string | undefined | null): string | null {
+  const text = String(raw ?? '').replace(/\s+/g, ' ').trim();
+  if (!text || text.length > DIRECTOR_NOTE_MAX_CHARS) return null;
+  if (/^[✦✧★☆]/.test(text)) return null;
+  if (FLOOR_LINE_PATTERN.test(text)) return null;
+  if (/\[(?:PLOT_READY|REMAINING|PENDING_ANALYSIS|BUDGET_EXHAUSTED)/i.test(text)) return null;
+  if (/story-[a-z]|jobId|turnId/i.test(text)) return null;
+  const startsWithEmoji = /^\p{Extended_Pictographic}/u.test(text);
+  const playful = /喵/.test(text) && text.length <= 80;
+  return startsWithEmoji || playful ? text : null;
+}
+
+/**
+ * Reads the latest director progress note from the main conversation transcript.
+ */
+export function readLatestDirectorProgressNote(
+  conversationId: string | undefined,
+  maxRecords = 80,
+): string | null {
+  const transcriptPath = resolveConversationTranscriptPath(conversationId);
+  if (!transcriptPath) return null;
+  try {
+    const { lines } = readTailLines(transcriptPath, DEFAULT_TAIL_BYTES);
+    const recent = lines.slice(-maxRecords);
+    let turnStart = -1;
+    for (let i = recent.length - 1; i >= 0; i--) {
+      try {
+        const obj = JSON.parse(recent[i]) as Record<string, unknown>;
+        if (obj.type === 'USER_INPUT' || obj.source === 'USER_EXPLICIT') {
+          turnStart = i;
+          break;
+        }
+      } catch {
+        // Ignore malformed lines
+      }
+    }
+    for (let i = recent.length - 1; i > turnStart; i--) {
+      try {
+        const obj = JSON.parse(recent[i]) as Record<string, unknown>;
+        if (obj.type !== 'PLANNER_RESPONSE') continue;
+        if (typeof obj.content !== 'string' || !obj.content.trim()) continue;
+        const note = normalizeDirectorProgressNote(obj.content);
+        if (note) return note;
+      } catch {
+        // Ignore malformed lines
+      }
     }
     return null;
   } catch {

@@ -3,6 +3,10 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import {
+  extractTavernHelperScripts,
+  mergeTavernHelperScripts,
+} from './card-parser.js';
+import {
   createDefaultConfig,
   createDefaultState,
   type CharacterCard,
@@ -13,6 +17,7 @@ import {
   type Preset,
   type SessionRuntime,
   type SessionSnapshot,
+  type StoryDirectorState,
   type StoryTableDatabaseState,
   type TavernConfig,
   type TavernHelperScript,
@@ -132,6 +137,38 @@ function safeId(id: string): string {
   return id.replace(/[^a-zA-Z0-9_\-\u4e00-\u9fa5]/g, '_');
 }
 
+function hydrateLegacyCardHelperScripts(card: CharacterCard): CharacterCard {
+  const ext = card.customExtensions;
+  if (!ext || typeof ext !== 'object') return card;
+  const legacyKeys = ['TavernHelper', 'TavernHelper_scripts', 'tavern_helper_scripts'] as const;
+  const legacyRaw = legacyKeys
+    .map((key) => ext[key])
+    .filter((entry) => entry !== undefined);
+  if (legacyRaw.length === 0) return card;
+
+  const extraOrigins = new Set<string>(card.resourceOrigins ?? []);
+  const extracted = legacyRaw.flatMap((entry) => extractTavernHelperScripts(entry, extraOrigins));
+  const cleanedEntries = Object.entries(ext).filter(
+    ([key]) =>
+      key !== 'TavernHelper' &&
+      key !== 'TavernHelper_scripts' &&
+      key !== 'tavern_helper_scripts',
+  );
+  const nextCustomExtensions =
+    cleanedEntries.length > 0 ? Object.fromEntries(cleanedEntries) : undefined;
+  const mergedScripts =
+    extracted.length > 0
+      ? mergeTavernHelperScripts(card.tavernHelperScripts, extracted)
+      : card.tavernHelperScripts;
+  const nextOrigins = extraOrigins.size > 0 ? Array.from(extraOrigins) : card.resourceOrigins;
+  return {
+    ...card,
+    tavernHelperScripts: mergedScripts && mergedScripts.length > 0 ? mergedScripts : card.tavernHelperScripts,
+    customExtensions: nextCustomExtensions,
+    ...(nextOrigins ? { resourceOrigins: nextOrigins } : {}),
+  };
+}
+
 export class TavernStorage {
   readonly rootDir: string;
   private readonly jsonCache = new Map<string, { mtimeMs: number; size: number; data: unknown }>();
@@ -190,11 +227,12 @@ export class TavernStorage {
 
   // --- Character Cards ---
   listCards(): CharacterCard[] {
-    return this.listCollection<CharacterCard>('cards');
+    return this.listCollection<CharacterCard>('cards').map(hydrateLegacyCardHelperScripts);
   }
 
   getCard(id: string): CharacterCard | null {
-    return this.readJsonCached<CharacterCard>(this.subPath('cards', `${safeId(id)}.json`));
+    const card = this.readJsonCached<CharacterCard>(this.subPath('cards', `${safeId(id)}.json`));
+    return card ? hydrateLegacyCardHelperScripts(card) : null;
   }
 
   saveCard(card: CharacterCard): CharacterCard {
@@ -392,6 +430,32 @@ export class TavernStorage {
 
   deleteStoryTableDatabase(storyKey: string): void {
     const p = this.subPath('table-db', `${safeId(storyKey)}.json`);
+    if (!fs.existsSync(p)) return;
+    try {
+      fs.unlinkSync(p);
+    } finally {
+      this.invalidateCache(p);
+    }
+  }
+
+  getStoryDirectorState(storyKey: string): StoryDirectorState | null {
+    return this.readJsonCached<StoryDirectorState>(
+      this.subPath('director', `${safeId(storyKey)}.json`),
+    );
+  }
+
+  saveStoryDirectorState(storyKey: string, state: StoryDirectorState): StoryDirectorState {
+    const p = this.subPath('director', `${safeId(storyKey)}.json`);
+    try {
+      writeJsonAtomic(p, state);
+    } finally {
+      this.invalidateCache(p);
+    }
+    return state;
+  }
+
+  deleteStoryDirectorState(storyKey: string): void {
+    const p = this.subPath('director', `${safeId(storyKey)}.json`);
     if (!fs.existsSync(p)) return;
     try {
       fs.unlinkSync(p);

@@ -194,6 +194,8 @@ function matchesEntry(haystack: string, entry: LorebookEntry): boolean {
   }
 }
 
+export const LORE_SCAN_RECENT_TURNS = 6;
+
 export interface LorebookScanOptions {
   recentMessages: string[];
   currentTurn: number;

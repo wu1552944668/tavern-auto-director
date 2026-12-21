@@ -61,7 +61,6 @@ interface PeriodicAnalyzerSettingsProps {
   onSaveConfig: (payload: Record<string, unknown>) => Promise<void>;
   onRunTasks: (params: { taskSpec?: string; runAll?: boolean }) => Promise<void>;
   onRollback: () => Promise<void>;
-  onFetchModels: (params: { url?: string; apiKey?: string }) => Promise<string[]>;
   onUpdateEntry: (params: {
     uid: string;
     content?: string;
@@ -81,22 +80,25 @@ function formatTime(ts?: number): string {
   }
 }
 
-export function PeriodicAnalyzerSettings({
+interface SharedExecutorSettingsProps {
+  status?: AnalyzerStatusSummary;
+  onSaveConfig: (payload: Record<string, unknown>) => Promise<void>;
+  onFetchModels: (params: { url?: string; apiKey?: string }) => Promise<string[]>;
+}
+
+/**
+ * Shared background executor (结构化填表 + 周期档案分析共用): the executor choice, the subagent tier,
+ * or the external OpenAI-compatible API form. Rendered inside the 结构化记忆数据库 card.
+ */
+export function SharedExecutorSettings({
   status,
   onSaveConfig,
-  onRunTasks,
-  onRollback,
   onFetchModels,
-  onUpdateEntry,
-  onRefresh,
-  onEnableTableDb,
-}: PeriodicAnalyzerSettingsProps) {
+}: SharedExecutorSettingsProps) {
   const cfg = resolvePeriodicAnalyzerConfig(status?.config);
   const [busy, setBusy] = useState(false);
-  const [runningSpec, setRunningSpec] = useState<string | null>(null);
   const [fetchingModels, setFetchingModels] = useState(false);
   const [modelOptions, setModelOptions] = useState<string[]>([]);
-
   const [extUrl, setExtUrl] = useState(cfg.externalApi.url);
   const [extModel, setExtModel] = useState(cfg.externalApi.model);
   const [extKeyDraft, setExtKeyDraft] = useState('');
@@ -106,9 +108,6 @@ export function PeriodicAnalyzerSettings({
   const [extMaxTokensDraft, setExtMaxTokensDraft] = useState(
     cfg.externalApi.maxTokens !== undefined ? String(cfg.externalApi.maxTokens) : '',
   );
-
-  const [editingUid, setEditingUid] = useState<string | null>(null);
-  const [editingContent, setEditingContent] = useState('');
 
   useEffect(() => {
     setExtUrl(cfg.externalApi.url);
@@ -159,86 +158,27 @@ export function PeriodicAnalyzerSettings({
     }
   };
 
-  const handleRun = async (spec?: string, runAll = false) => {
-    setRunningSpec(runAll ? '__all__' : spec ?? '__all__');
-    try {
-      await onRunTasks({ taskSpec: spec, runAll });
-    } finally {
-      setRunningSpec(null);
-    }
-  };
-
-  const hasCardConfig = Boolean(status?.hasCardConfig);
-  const entries = status?.entries ?? [];
-  const tasks = status?.tasks ?? [];
-  const logs = status?.logs ?? [];
-
   return (
-    <div className="card-box">
+    <div
+      style={{
+        marginTop: 8,
+        paddingTop: 8,
+        borderTop: '1px solid var(--border)',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 6,
+      }}
+    >
+      <div>
+        <strong style={{ fontSize: 12 }}>共享后台执行器</strong>
+        <div className="muted" style={{ fontSize: 11 }}>
+          结构化填表与下方「周期档案分析」共用。子智能体执行需开启单窗口导演模式；外部副模型 API 为纯后台异步。
+        </div>
+      </div>
       <div className="row">
-        <strong>周期档案分析（兼容 RUBY v3 配置）</strong>
-        <div className="row" style={{ gap: 6 }}>
-          <button
-            className="btn btn-xs"
-            disabled={busy}
-            onClick={() => void onRefresh()}
-            title="刷新分析状态与动态档案条目"
-          >
-            刷新
-          </button>
-          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12 }}>
-            <input
-              type="checkbox"
-              checked={cfg.enabled}
-              disabled={busy}
-              onChange={(e) => void savePatch({ enabled: e.currentTarget.checked })}
-            />
-            启用
-          </label>
-        </div>
-      </div>
-
-      <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
-        {hasCardConfig ? (
-          <>
-            已识别当前角色卡内嵌配置 · 周期进度：第{' '}
-            <strong>
-              {status?.currentPosition || 0}/{status?.cycleLength || 0}
-            </strong>{' '}
-            位（累计序数 {status?.currentOrdinal || 0}） · 动态档案 {entries.length} 条
-            {(status?.pendingQueueCount ?? 0) > 0 && ` · 待执行队列 ${status?.pendingQueueCount} 项`}
-          </>
-        ) : (
-          <>当前激活角色卡未携带 RUBY 周期分析配置（导入内嵌 RubyAnalyzer 配置的角色卡后自动生效）。</>
-        )}
-      </div>
-
-      {/* Preset selector when card carries multiple analyzer presets */}
-      {hasCardConfig && (status?.presets?.length ?? 0) > 1 && (
-        <div className="row" style={{ marginTop: 8 }}>
-          <span className="muted" style={{ fontSize: 12 }}>分析方案</span>
-          <select
-            className="input"
-            style={{ maxWidth: 240 }}
-            value={status?.activePresetId || ''}
-            disabled={busy}
-            onChange={(e) => void savePatch({ activePresetId: e.currentTarget.value })}
-          >
-            {status?.presets.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.name}（{p.taskCount} 任务）
-              </option>
-            ))}
-          </select>
-        </div>
-      )}
-
-      {/* Executor selector */}
-      <div className="row" style={{ marginTop: 8 }}>
-        <span className="muted" style={{ fontSize: 12 }}>分析执行器</span>
+        <span className="muted" style={{ fontSize: 12, minWidth: 84 }}>执行器</span>
         <select
           className="input"
-          style={{ maxWidth: 240 }}
           value={cfg.executor}
           disabled={busy}
           onChange={(e) =>
@@ -249,35 +189,34 @@ export function PeriodicAnalyzerSettings({
           <option value="external_api">外部副模型 API（纯后台异步）</option>
         </select>
       </div>
+      {cfg.executor === 'subagent' && (
+        <div className="row">
+          <span className="muted" style={{ fontSize: 12, minWidth: 84 }}>子智能体档位</span>
+          <select
+            className="input"
+            value={cfg.subagentModel}
+            disabled={busy}
+            onChange={(e) =>
+              void savePatch({
+                subagentModel: e.currentTarget.value as PeriodicAnalyzerSubagentModel,
+              })
+            }
+          >
+            <option value="flash">flash（推荐 · 轻量快速）</option>
+            <option value="flash_lite">flash_lite（极速低耗）</option>
+            <option value="pro">pro（强推理大杯）</option>
+            <option value="inherit">inherit（跟随主写手）</option>
+          </select>
+        </div>
+      )}
 
       {cfg.executor === 'subagent' ? (
-        <div style={{ marginTop: 8 }}>
-          <div className="row">
-            <span className="muted" style={{ fontSize: 12 }}>子智能体档位</span>
-            <select
-              className="input"
-              style={{ maxWidth: 200 }}
-              value={cfg.subagentModel}
-              disabled={busy}
-              onChange={(e) =>
-                void savePatch({
-                  subagentModel: e.currentTarget.value as PeriodicAnalyzerSubagentModel,
-                })
-              }
-            >
-              <option value="flash">flash（推荐 · 轻量快速）</option>
-              <option value="flash_lite">flash_lite（极速低耗）</option>
-              <option value="pro">pro（强推理大杯）</option>
-              <option value="inherit">inherit（跟随主写手）</option>
-            </select>
-          </div>
-          <div className="muted" style={{ fontSize: 11, marginTop: 4 }}>
-            在单窗口导演模式下，楼层落笔后若命中到期任务，导演会自动派发一次性分析子智能体（默认{' '}
-            <code>story-analyzer</code>，选用加强版时自动联动加强版分析子体）更新当前周目动态档案并立即销毁，主窗零污染。
-          </div>
+        <div className="muted" style={{ fontSize: 11 }}>
+          在单窗口导演模式下，楼层落笔后若命中到期任务，导演会自动派发一次性分析子智能体（默认{' '}
+          <code>story-analyzer</code>，选用加强版时自动联动加强版分析子体）更新当前周目动态档案 / 表库并立即销毁，主窗零污染。
         </div>
       ) : (
-        <div style={{ marginTop: 8, display: 'flex', flexDirection: 'column', gap: 6 }}>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
           <div className="row">
             <span className="muted" style={{ fontSize: 12, minWidth: 72 }}>API 地址</span>
             <input
@@ -341,24 +280,28 @@ export function PeriodicAnalyzerSettings({
               </select>
             </div>
           )}
-          <div className="row" style={{ gap: 8 }}>
+          <div className="row">
+            <span className="muted" style={{ fontSize: 12, minWidth: 72 }}>Temperature</span>
             <input
               className="input"
-              style={{ maxWidth: 110 }}
-              placeholder="Temperature"
+              placeholder="留空使用模型默认"
               value={extTempDraft}
               onChange={(e) => setExtTempDraft(e.currentTarget.value)}
             />
+          </div>
+          <div className="row">
+            <span className="muted" style={{ fontSize: 12, minWidth: 72 }}>Max Tokens</span>
             <input
               className="input"
-              style={{ maxWidth: 110 }}
-              placeholder="Max Tokens"
+              placeholder="留空使用模型默认"
               value={extMaxTokensDraft}
               onChange={(e) => setExtMaxTokensDraft(e.currentTarget.value)}
             />
+          </div>
+          <div className="row">
+            <span className="muted" style={{ fontSize: 12, minWidth: 72 }}>思考强度</span>
             <select
               className="input"
-              style={{ maxWidth: 130 }}
               value={cfg.externalApi.reasoningEffort || ''}
               disabled={busy}
               onChange={(e) =>
@@ -367,12 +310,15 @@ export function PeriodicAnalyzerSettings({
                 })
               }
             >
-              <option value="">思考强度：默认</option>
+              <option value="">默认</option>
               <option value="low">low</option>
               <option value="medium">medium</option>
               <option value="high">high</option>
             </select>
-            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12 }}>
+          </div>
+          <div className="row">
+            <span className="muted" style={{ fontSize: 12, minWidth: 72 }}>DeepSeek 思考</span>
+            <label className="st-switch" title="DeepSeek 思考">
               <input
                 type="checkbox"
                 checked={Boolean(cfg.externalApi.thinkingEnabled)}
@@ -383,7 +329,7 @@ export function PeriodicAnalyzerSettings({
                   })
                 }
               />
-              DeepSeek 思考
+              <span className="st-slider" />
             </label>
           </div>
           <div className="row" style={{ justifyContent: 'flex-end' }}>
@@ -397,42 +343,179 @@ export function PeriodicAnalyzerSettings({
           </div>
         </div>
       )}
+    </div>
+  );
+}
 
+export function PeriodicAnalyzerSettings({
+  status,
+  onSaveConfig,
+  onRunTasks,
+  onRollback,
+  onUpdateEntry,
+  onRefresh,
+  onEnableTableDb,
+}: PeriodicAnalyzerSettingsProps) {
+  const cfg = resolvePeriodicAnalyzerConfig(status?.config);
+  const [busy, setBusy] = useState(false);
+  const [runningSpec, setRunningSpec] = useState<string | null>(null);
+
+  const [editingUid, setEditingUid] = useState<string | null>(null);
+  const [editingContent, setEditingContent] = useState('');
+
+  const savePatch = async (patch: Record<string, unknown>) => {
+    setBusy(true);
+    try {
+      await onSaveConfig(patch);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRun = async (spec?: string, runAll = false) => {
+    setRunningSpec(runAll ? '__all__' : spec ?? '__all__');
+    try {
+      await onRunTasks({ taskSpec: spec, runAll });
+    } finally {
+      setRunningSpec(null);
+    }
+  };
+
+  const hasCardConfig = Boolean(status?.hasCardConfig);
+  const entries = status?.entries ?? [];
+  const tasks = status?.tasks ?? [];
+  const logs = status?.logs ?? [];
+
+  return (
+    <div className="card-box">
+      <div className="row">
+        <strong>📊 周期档案分析（兼容 RUBY v3 配置）</strong>
+        <div className="row" style={{ gap: 8 }}>
+          <button
+            className="btn btn-xs"
+            disabled={busy}
+            onClick={() => void onRefresh()}
+            title="刷新分析状态与动态档案条目"
+          >
+            刷新
+          </button>
+          <span className="muted" style={{ fontSize: 12 }}>启用</span>
+          <label className="st-switch" title="启用周期档案分析">
+            <input
+              type="checkbox"
+              checked={cfg.enabled}
+              disabled={busy}
+              onChange={(e) => void savePatch({ enabled: e.currentTarget.checked })}
+            />
+            <span className="st-slider" />
+          </label>
+        </div>
+      </div>
+
+      <div className="muted" style={{ fontSize: 11, marginTop: 4 }}>
+        <strong>结构化数据库的上层动态档案</strong>：按角色卡内嵌的 RUBY v3 周期计划，由共享后台执行器在楼层落笔后生成 / 更新「当前周目动态档案」条目，并自动注入后续楼层的写手上下文；底层数据源（表库 / 小总结）与上方「结构化记忆数据库」共用。
+      </div>
+
+      <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
+        {hasCardConfig ? (
+          <>
+            已识别当前角色卡内嵌配置 · 周期进度：第{' '}
+            <strong>
+              {status?.currentPosition || 0}/{status?.cycleLength || 0}
+            </strong>{' '}
+            位（累计序数 {status?.currentOrdinal || 0}） · 动态档案 {entries.length} 条
+            {(status?.pendingQueueCount ?? 0) > 0 && ` · 待执行队列 ${status?.pendingQueueCount} 项`}
+          </>
+        ) : (
+          <>当前激活角色卡未携带 RUBY 周期分析配置（导入内嵌 RubyAnalyzer 配置的角色卡后自动生效）。</>
+        )}
+      </div>
+
+      {/* Preset selector when card carries multiple analyzer presets */}
+      {hasCardConfig && (status?.presets?.length ?? 0) > 1 && (
+        <div className="row" style={{ marginTop: 8 }}>
+          <span className="muted" style={{ fontSize: 12 }}>分析方案</span>
+          <select
+            className="input"
+            style={{ maxWidth: 240 }}
+            value={status?.activePresetId || ''}
+            disabled={busy}
+            onChange={(e) => void savePatch({ activePresetId: e.currentTarget.value })}
+          >
+            {status?.presets.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.name}（{p.taskCount} 任务）
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
+
+      <div className="muted" style={{ fontSize: 11, marginTop: 8 }}>
+        后台执行器：<strong>{cfg.executor === 'external_api' ? `外部副模型 API（${cfg.externalApi.model || '未填模型'}）` : `AGY 子智能体（${cfg.subagentModel} 档）`}</strong>
+        {' · '}执行器与档位在上方「结构化记忆数据库」卡片的「共享后台执行器」中切换（同时作用于表库与周期档案分析）。
+      </div>
       {/* Common pipeline switches & unified summary data source */}
-      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, marginTop: 8, fontSize: 12, alignItems: 'center' }}>
-        <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+      <div className="row">
+        <div>
+          <strong>分析结果反八股清洗</strong>
+          <div className="muted">写入动态档案前清洗分析输出（去除多余包裹与八股套话）</div>
+        </div>
+        <label className="st-switch" title="分析结果反八股清洗">
           <input
             type="checkbox"
             checked={cfg.enableSanitizer}
             disabled={busy}
             onChange={(e) => void savePatch({ enableSanitizer: e.currentTarget.checked })}
           />
-          分析结果反八股清洗
+          <span className="st-slider" />
         </label>
-        <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+      </div>
+
+      <div className="row">
+        <div>
+          <strong>沿用卡片任务格式指令</strong>
+          <div className="muted">卡片任务启用破甲时，沿用其内嵌的格式 / framing 指令</div>
+        </div>
+        <label className="st-switch" title="沿用卡片任务格式指令">
           <input
             type="checkbox"
             checked={cfg.respectCardFraming}
             disabled={busy}
             onChange={(e) => void savePatch({ respectCardFraming: e.currentTarget.checked })}
           />
-          沿用卡片任务格式指令
+          <span className="st-slider" />
         </label>
-        <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+      </div>
+
+      <div className="row">
+        <div>
+          <strong>无字符上限</strong>
+          <div className="muted">取消增量输入的字数上限，整段交给分析模型</div>
+        </div>
+        <label className="st-switch" title="无字符上限">
           <input
             type="checkbox"
             checked={cfg.unlimitedInputChars}
             disabled={busy}
             onChange={(e) => void savePatch({ unlimitedInputChars: e.currentTarget.checked })}
           />
-          无字符上限
+          <span className="st-slider" />
         </label>
       </div>
 
-      <div className="row" style={{ marginTop: 8, gap: 6, alignItems: 'center' }}>
-        <span className="muted" style={{ fontSize: 12, whiteSpace: 'nowrap' }}>底层总结数据源</span>
+      <div className="row">
+        <div>
+          <strong>底层总结数据源</strong>
+          <div className="muted">
+            {status?.tableDbEnabled
+              ? '结构化数据库已开启：数据源为「自动」或「结构化数据库」且表库有数据时，优先读取表库汇总。'
+              : '结构化数据库未开启时周期档案分析仍可运行：数据源为「自动」或「结构化数据库」时退回卡内静态 TavernDB 汇总条目（若有），再退回逐楼小总结或纯增量原文（20 楼窗口；开启「无字符上限」可不截断）。'}
+          </div>
+        </div>
         <select
           className="input"
+          style={{ width: 320, flexShrink: 0 }}
           value={cfg.summarySource ?? (cfg.useMemorySummary ? 'memory_summary' : 'auto')}
           disabled={busy}
           onChange={(e) => {
@@ -467,7 +550,7 @@ export function PeriodicAnalyzerSettings({
               gap: 8,
             }}
           >
-            <span>⚠ 底层结构化数据库未开启，当前将兼容卡内静态条目或回退原文。</span>
+            <span>⚠ 底层结构化数据库未开启：当前将使用卡内静态 TavernDB 汇总条目（若有），否则回退到逐楼小总结或纯增量原文；周期档案分析本身照常运行。</span>
             {onEnableTableDb && (
               <button
                 className="btn btn-xs btn-primary"

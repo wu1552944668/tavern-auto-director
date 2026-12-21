@@ -2,6 +2,7 @@
 import { stripLiteral } from 'strip-literal';
 import jquerySource from 'jquery/dist/jquery.min.js?raw';
 import jqueryLicense from 'jquery/LICENSE.txt?raw';
+import { extractInitVarFromLorebooks, mergeInitVarDefaults } from '../core/mvu-engine';
 import { withHelperScriptIds } from '../core/helper-scripts';
 import type { TavernHelperScript } from '../core/types';
 import { IFRAME_EVENT_TYPES, ST_EVENT_TYPES } from './st-context';
@@ -9,6 +10,131 @@ import { createChatApiFetch } from './sandbox-api-proxy';
 import { buildSandboxExportBridgeScript } from './export-bridge';
 
 const licensedJQuery = '/*' + jqueryLicense + '*/\n' + jquerySource;
+
+interface HostJQueryLike {
+  (obj: Window | Document): { off(): void };
+  noConflict(deep: boolean): void;
+  valHooks?: {
+    textarea?: {
+      get?: (elem: HTMLTextAreaElement) => unknown;
+      set?: (elem: HTMLTextAreaElement, value: unknown) => unknown;
+    };
+  };
+  __tavernHostOwned?: boolean;
+  __tavernComposerValHookInstalled?: boolean;
+}
+
+function installComposerValHookOnJQuery(jquery: HostJQueryLike | undefined): void {
+  if (!jquery || typeof jquery !== 'function' || !jquery.valHooks || jquery.__tavernComposerValHookInstalled) {
+    return;
+  }
+  const prevHook = jquery.valHooks.textarea;
+  const prevSet = prevHook && typeof prevHook.set === 'function' ? prevHook.set : null;
+  jquery.valHooks.textarea = {
+    ...prevHook,
+    set(elem: HTMLTextAreaElement, value: unknown) {
+      if (!elem || elem.id !== 'send_textarea') {
+        return prevSet ? prevSet.call(this, elem, value) : undefined;
+      }
+      const res = prevSet ? prevSet.call(this, elem, value) : undefined;
+      if (res === undefined) {
+        elem.value = value == null ? '' : String(value);
+      }
+      if (typeof elem.dispatchEvent === 'function') {
+        try {
+          const EventCtor = elem.ownerDocument?.defaultView?.Event ?? Event;
+          elem.dispatchEvent(new EventCtor('input', { bubbles: true }));
+        } catch {
+          // ignore dispatch error in mock environments
+        }
+      }
+      return elem;
+    },
+  };
+  Object.defineProperty(jquery, '__tavernComposerValHookInstalled', {
+    value: true,
+    configurable: true,
+  });
+}
+
+/**
+ * Ensure bundled jQuery is available on the host panel window so same-origin
+ * regex/card widgets without helper scripts can still run parent.$('#send_textarea').
+ */
+export function ensureHostJQuery(): void {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return;
+  const host = window as unknown as Record<string, unknown>;
+  if ('$' in host || 'jQuery' in host) return;
+  const script = document.createElement('script');
+  script.textContent = licensedJQuery;
+  document.head.appendChild(script);
+  script.remove();
+  const jquery = host.jQuery as HostJQueryLike | undefined;
+  if (typeof jquery === 'function') {
+    Object.defineProperty(jquery, '__tavernHostOwned', { value: true, configurable: true });
+    installComposerValHookOnJQuery(jquery);
+  }
+}
+
+/** Only installed for a trusted helper stage. Never replace a host-owned library. */
+export function installPanelBridge(frame: HTMLIFrameElement) {
+  const host = window as unknown as Record<string, unknown>;
+  const cleanup: (() => void)[] = [];
+  if (!('$' in host) && !('jQuery' in host)) {
+    const script = document.createElement('script');
+    script.textContent = licensedJQuery;
+    document.head.appendChild(script);
+    script.remove();
+    const jquery = host.jQuery as HostJQueryLike | undefined;
+    if (typeof jquery === 'function') {
+      installComposerValHookOnJQuery(jquery);
+      cleanup.push(() => {
+        // Only detach listeners from the private jQuery instance installed for this stage.
+        jquery(window).off();
+        jquery(document).off();
+        jquery.noConflict(true);
+        // noConflict restores undefined, but a later mount checks property ownership.
+        for (const key of ['$', 'jQuery']) if (host[key] === undefined) delete host[key];
+      });
+    }
+  } else {
+    const existing = host.jQuery as HostJQueryLike | undefined;
+    if (typeof existing === 'function' && existing.__tavernHostOwned) {
+      installComposerValHookOnJQuery(existing);
+      cleanup.push(() => {
+        // Detach card-attached host listeners on stage teardown while keeping host jQuery mounted.
+        existing(window).off();
+        existing(document).off();
+      });
+    }
+  }
+  for (const name of [
+    'Mvu', 'z', '_', 'YAML',
+    'TavernHelper', 'registerMvuSchema', 'registerVariableSchema', 'initializeGlobal', 'waitGlobalInitialized',
+    'errorCatched', 'tavern_events', 'iframe_events', 'regex_placement', 'toastr',
+    'triggerSlash', 'getVariables', 'getAllVariables', 'getVariable', 'replaceVariables',
+    'insertVariables', 'insertOrAssignVariables', 'deleteVariable', 'updateVariablesWith', 'getChatMessages',
+    'setChatMessages', 'createChatMessages', 'deleteChatMessages', 'rotateChatMessages', 'getCurrentMessageId',
+    'getLastMessageId', 'substitudeMacros', 'substituteMacros', 'eventOn', 'eventOnButton',
+    'eventOnce', 'eventEmit', 'eventEmitAndWait', 'eventMakeLast', 'eventMakeFirst',
+    'eventRemoveListener', 'eventClearEvent', 'eventClearListener', 'eventClearAll', 'injectPrompts',
+    'uninjectPrompts', 'generate', 'generateRaw', 'formatAsTavernRegexedString', 'getWorldbookNames',
+    'getCharWorldbookNames', 'getCharLorebooks', 'getLorebookSettings', 'getTavernHelperVersion', 'getTavernVersion',
+    'getWorldbook', 'replaceWorldbook', 'updateWorldbookWith', 'createWorldbookEntries', 'deleteWorldbookEntries',
+    'getCurrentCharacterName', 'getCharData',
+  ]) {
+    if (name in host) continue;
+    const get = () => {
+      const child = frame.contentWindow as unknown as Record<string, unknown> | null;
+      return child?.[name] ?? (child?.TavernHelper as Record<string, unknown> | undefined)?.[name];
+    };
+    Object.defineProperty(host, name, { configurable: true, get });
+    cleanup.push(() => {
+      if (Object.getOwnPropertyDescriptor(host, name)?.get === get) delete host[name];
+    });
+  }
+  return () => cleanup.forEach(dispose => dispose());
+}
 
 function sandboxJQueryScript(opaque: boolean): string {
   // The Node-side DOM fixture uses the lightweight shim. In a browser every
@@ -30,6 +156,7 @@ function sandboxJQueryScript(opaque: boolean): string {
 
 export interface SandboxWorldbookEntry {
   uid: string | number;
+  entryKey?: string;
   name?: string;
   comment?: string;
   enabled?: boolean;
@@ -55,6 +182,32 @@ export interface SandboxWorldbookEntry {
     keys_secondary?: { logic?: string; keys?: string[] };
     scan_depth?: number | 'same_as_global';
   };
+}
+
+// The iframe passes only the active worldbooks fetched through the existing cache.
+// Reuse the core parser for JSONC/YAML, ordering, macros and safe merge semantics.
+export function reloadSandboxDefaults(
+  books: { name: string; entries: SandboxWorldbookEntry[] }[],
+  user: string, char: string, current: Record<string, unknown>,
+) {
+  const initialized: string[] = [];
+  let defaults: Record<string, unknown> = {};
+  for (const book of books) {
+    const entries = book.entries.map(entry => ({
+      comment: entry.comment || entry.name || '',
+      keys: entry.keys ?? entry.strategy?.keys ?? [],
+      order: entry.order ?? 0,
+      content: entry.content,
+    }));
+    const parsed = extractInitVarFromLorebooks([{ entries }], user, char);
+    if (!parsed) continue;
+    const data = parsed.stat_data;
+    const unwrapped = Object.keys(parsed).length === 1 && data && typeof data === 'object' && !Array.isArray(data)
+      ? data as Record<string, unknown> : parsed;
+    defaults = mergeInitVarDefaults(defaults, unwrapped);
+    initialized.push(book.name);
+  }
+  return { initialized, stat: mergeInitVarDefaults(defaults, current) };
 }
 
 export interface SandboxWorldbookSnapshot {
@@ -156,7 +309,7 @@ export interface SandboxShimOptions {
   greetings?: string[];
   /** Currently active opening greeting index (0-based) */
   activeGreetingIndex?: number;
-  storyTurns?: Array<{ turnId?: string; index: number; userMessage?: string; narrative: string; statData?: Record<string, unknown> }>;
+  storyTurns?: Array<{ turnId?: string; index: number; userMessage?: string; userName?: string; userOnly?: true; narrative: string; statData?: Record<string, unknown> }>;
   customExtensions?: Record<string, unknown>;
   /** Active worldbooks (optional preloaded snapshots for tests/inline widgets) */
   worldbooks?: SandboxWorldbookSnapshot[];
@@ -354,7 +507,7 @@ window.addEventListener('DOMContentLoaded', function(){
 
 type InlineHelperScript = Pick<TavernHelperScript, 'name' | 'content' | 'id' | 'button'>;
 
-type BuiltinHelperModule = 'zod' | 'lodash' | 'jquery' | 'yaml' | 'mvu_zod';
+type BuiltinHelperModule = 'zod' | 'lodash' | 'jquery' | 'yaml' | 'mvu_zod' | 'mvu';
 
 function getBuiltinHelperModule(specifier: string): BuiltinHelperModule | undefined {
   function npmPackage(path: string): BuiltinHelperModule | undefined {
@@ -372,6 +525,7 @@ function getBuiltinHelperModule(specifier: string): BuiltinHelperModule | undefi
   if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password || url.port) return undefined;
   if (['cdn.jsdelivr.net', 'testingcf.jsdelivr.net', 'fastly.jsdelivr.net', 'gcore.jsdelivr.net'].includes(url.hostname)) {
     if (/^\/gh\/StageDog\/tavern_resource(?:@[^/]+)?\/dist\/util\/mvu_zod\.js$/i.test(url.pathname)) return 'mvu_zod';
+    if (/^\/gh\/[\w.-]+\/MagVarUpdate(?:@[^/]+)?\/(?:artifact\/)?(?:bundle|index)(?:\.min)?\.m?js$/i.test(url.pathname)) return 'mvu';
     return url.pathname.startsWith('/npm/') ? npmPackage(url.pathname.slice(5)) : undefined;
   }
   if (url.hostname === 'esm.sh' || url.hostname === 'unpkg.com') return npmPackage(url.pathname.slice(1));
@@ -379,11 +533,11 @@ function getBuiltinHelperModule(specifier: string): BuiltinHelperModule | undefi
 }
 
 /** Uses only declared identifiers from the masked source, never executable text from module URLs. */
-function bindBuiltinHelperImport(clause: string, module: BuiltinHelperModule, resolve: string): string[] | undefined {
+function bindHelperImport(clause: string, expression: (member: string) => string): string[] | undefined {
   const importId = /^[$_\p{ID_Start}][$\p{ID_Continue}\u200c\u200d]*$/u;
   const bindings: string[] = [];
   function bind(local: string, member: string) {
-    bindings.push('const ' + local + ' = ' + resolve + '(' + JSON.stringify(module) + ', ' + JSON.stringify(member) + ');');
+    bindings.push('const ' + local + ' = ' + expression(member) + ';');
   }
   let remaining = clause.trim();
   if (!remaining) return bindings;
@@ -422,6 +576,7 @@ const INLINE_HELPER_MODULE_RESOLVER = `(module, member) => {
   else if (module === 'lodash') { library = window._; extra = { _: library, lodash: library }; }
   else if (module === 'jquery') { library = $; extra = { $: library, jQuery: library }; }
   else if (module === 'yaml') { library = window.YAML; extra = { YAML: library, yaml: library }; }
+  else if (module === 'mvu') { library = window.Mvu; extra = { Mvu: library }; }
   else if (module === 'mvu_zod') { extra = { registerMvuSchema: window.registerMvuSchema }; }
   if (!extra || (module === 'mvu_zod' ? typeof extra.registerMvuSchema !== 'function' : !library)) {
     throw new Error('Tavern Helper: built-in module unavailable: ' + module);
@@ -446,6 +601,7 @@ export function sanitizeHelperScriptForInlineStage(content: string, resolver = '
     // Must also catch `...;import{...}from'...'` inside minified single-line scripts:
     // anchoring on line start silently skipped every import after the first one.
     const tokens = /(?<![\w$.])(?:import|export)\b|[()[\]{}]/gm;
+    const dynamicImport = /import\s*\(\s*(['"])([^'"\r\n]+)\1\s*\)/y;
     const staticImport = /import\s*(?:((?:[$\p{ID_Continue}]+\s*,?\s*)?(?:\{[^}]*\}|\*\s+as\s+[$\p{ID_Continue}]+)?)\s*from\s*)?(['"])([^'"\r\n]*)\2(?:\s*(?:with|assert)\s*\{[^}]*\})?[ \t]*;?/uy;
     const exportPrefix = /export\s*(?:(\{[^}]*\}[ \t]*;?)|(default\b)\s*|(?=(?:const|let|var|function|async\s+function|class)\b))/y;
     const namedDeclaration = /^(?:(?:async\s+)?function\b\s*\*?\s*|class\s+)(?!extends\b)[$_\p{ID_Start}]/u;
@@ -456,6 +612,21 @@ export function sanitizeHelperScriptForInlineStage(content: string, resolver = '
       if (token.length === 1) {
         depth += '([{'.includes(token) ? 1 : -1;
         continue;
+      }
+      // Resolve literal imports of bundled modules, including inside async functions.
+      // Leave expressions, unknown URLs and native blob imports to the browser.
+      if (token === 'import') {
+        dynamicImport.lastIndex = match.index;
+        const literal = dynamicImport.exec(code);
+        if (literal) {
+          const offset = match.index + literal[0].indexOf(literal[1]) + 1;
+          const builtin = getBuiltinHelperModule(content.slice(offset, offset + literal[2].length));
+          if (builtin) {
+            result += content.slice(cursor, match.index) + 'Promise.resolve(' + resolver + '(' + JSON.stringify(builtin) + ', "*"))';
+            cursor = dynamicImport.lastIndex;
+            continue;
+          }
+        }
       }
       if (depth !== 0) continue;
       const index = match.index + match[0].length - token.length;
@@ -470,13 +641,28 @@ export function sanitizeHelperScriptForInlineStage(content: string, resolver = '
         const offset = index + statement[0].indexOf(statement[2]) + 1;
         const specifier = content.slice(offset, offset + statement[3].length);
         const builtin = getBuiltinHelperModule(specifier);
-        const bindings = builtin && bindBuiltinHelperImport(statement[1] ?? '', builtin, resolver);
+        const clause = statement[1] ?? '';
+        const bindings = builtin && bindHelperImport(clause, member =>
+          resolver + '(' + JSON.stringify(builtin) + ', ' + JSON.stringify(member) + ')');
         if (bindings) {
           // Module bindings are available before the script body, including before a later import.
           imports.push(...bindings);
           replacement = '\n';
         } else if (!/^https?:\/\//i.test(specifier)) {
           continue;
+        } else {
+          let url: URL | undefined;
+          try { url = new URL(specifier); } catch { /* report a malformed URL in this script only */ }
+          if (url && url.protocol === 'https:' && !url.username && !url.password) {
+            // Keep default/named/namespace/side-effect forms with validated bindings and a single awaited load.
+            const local = resolver + 'Module' + imports.length;
+            const remote = bindHelperImport(clause, member =>
+              member === '*' ? local : local + '[' + JSON.stringify(member) + ']');
+            if (remote) imports.push('const ' + local + ' = await window.__tavernImportModule(' + safeJsonForInlineScript(url.href) + ');', ...remote);
+            else imports.push("throw new Error('Invalid helper import');");
+          } else if (clause) {
+            imports.push('throw new Error(' + safeJsonForInlineScript('无效的模块来源 ' + specifier) + ');');
+          }
         }
       } else if (statement[1]) {
         replacement = '// [stripped export]\n';
@@ -548,6 +734,41 @@ export function buildHelperScriptsStageHtml(scripts: InlineHelperScript[]): stri
   return `<div id="tavern-helper-stage" style="min-height:1px;position:relative;"></div>\n${buildInlineHelperTags(scripts)}`;
 }
 
+// Keep imports native, including Blob modules (exports, top-level await and URL revocation).
+// Load Vue on demand from jsDelivr when a card widget uses Vue or Blob URLs without bundling Vue itself.
+function buildVueTag(html: string): string {
+  const needsVue = /\bVue\b|\bcreateObjectURL\b/.test(html) &&
+    !/<script\b[^>]*\bsrc\s*=\s*['"][^'"]*\/vue(?:@|[./-])/i.test(html);
+  return needsVue ? '<script src="https://testingcf.jsdelivr.net/npm/vue@3.5.13/dist/vue.global.prod.js"></script>' : '';
+}
+
+const INLINE_MODULE_IMPORTER_SNIPPET = `
+  (function(){
+    const modules = new Map();
+    window.__tavernImportModule = function(specifier) {
+      const url = new URL(specifier);
+      if (url.protocol !== 'https:' || url.username || url.password) {
+        return Promise.reject(new Error('无效的模块来源 ' + specifier));
+      }
+      const target = url.href;
+      if (modules.has(target)) return modules.get(target);
+      const task = import(target).catch(function(error) {
+        // Do not retry an ESM body that has already run and thrown.
+        if (!/failed to fetch dynamically imported module|error loading dynamically imported module|importing a module script failed/i.test(error.message)) throw error;
+        return new Promise(function(resolve, reject) {
+          const tag = document.createElement('script');
+          tag.src = target;
+          tag.onload = function(){ tag.remove(); resolve({ default: window }); };
+          tag.onerror = function(){ tag.remove(); reject(error); };
+          document.head.appendChild(tag);
+        });
+      });
+      modules.set(target, task);
+      task.catch(function(){ modules.delete(target); });
+      return task;
+    };
+  })();`;
+
 /**
  * Builds a self-contained HTML `srcDoc` with a rich, CSP-safe runtime shim supporting
  * `getCurrentMessageId()`, range-aware `getChatMessages(range)`, `getLastMessageId()`,
@@ -559,13 +780,13 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     ? []
     : (opts.storyTurns ?? []).map((t) => ({
         message_id: t.index,
-        name: opts.charName,
-        role: 'assistant',
-        is_user: false,
+        name: t.userOnly ? (t.userName || opts.userName) : opts.charName,
+        role: t.userOnly ? 'user' : 'assistant',
+        is_user: Boolean(t.userOnly),
         is_system: false,
         is_hidden: false,
-        mes: t.narrative,
-        message: t.narrative,
+        mes: t.userOnly ? (t.userMessage ?? '') : t.narrative,
+        message: t.userOnly ? (t.userMessage ?? '') : t.narrative,
         data: t.statData === undefined ? undefined : { stat_data: t.statData },
         extra: {},
       }));
@@ -641,8 +862,10 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     }
   }
 
+  const vueTag = opts.liteProseMode ? '' : buildVueTag(rawHtml);
+  const moduleImporter = opts.liteProseMode ? '' : INLINE_MODULE_IMPORTER_SNIPPET;
   const bridgeScript = sandboxJQueryScript(Boolean(opts.liteProseMode)) + `<script>
-(function(){
+(function(){${moduleImporter}
   const WID = ${safeJsonForInlineScript(opts.widgetId)};
   let STAT = ${safeJsonForInlineScript(opts.statData ?? {})};
   const INITIAL_SCOPED_VARS = ${safeJsonForInlineScript(opts.scopedVariables ?? {})};
@@ -1165,6 +1388,28 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     } catch(e){}
     eventEmit('VARIABLES_UPDATED', STAT);
   }
+  // #19 message-level fields are transient. Scope to this chat, stable turn and swipe,
+  // never to an index alone (rollback can reuse an index for a different turn).
+  const localExtras = new Map();
+  const wrapperKeys = new Set(['stat_data', 'display_data', 'delta_data', 'initialized_lorebooks', 'schema']);
+  function extrasKey(row){
+    const target = parentContext()?.rowTarget?.(row);
+    if (!target) return row;
+    return JSON.stringify([target.kind, target.turnId, row.swipe_id ?? 0]);
+  }
+  function storeExtras(row, value){
+    const extras = parentContext()?.rowExtras ?? localExtras;
+    const key = extrasKey(row);
+    const data = Object.fromEntries(Object.entries(value).filter(([k]) => !reservedKey(k) && !wrapperKeys.has(k)));
+    extras.delete(key);
+    if (Object.keys(data).length) extras.set(key, cloneDeep(data));
+    if (extras.size > 256) extras.delete(extras.keys().next().value);
+  }
+  function saveMessageExtras(option, value){
+    if (option?.type === 'message' && value?.stat_data && typeof value.stat_data === 'object') {
+      storeExtras(resolveMessage(option.message_id).row, value);
+    }
+  }
   function resolveMessage(id){
     const host = helperHostChat();
     const rows = host || CHAT;
@@ -1192,8 +1437,14 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   }
   function readScopeTarget(option){
     if (!isScopeOption(option) || option.type === 'message') {
-      if (isScopeOption(option) && option.type === 'message' && option.message_id !== undefined && option.message_id !== 'latest' && option.message_id !== -1 && option.message_id !== '-1') {
-        const { row, fromHost } = resolveMessage(option.message_id);
+      if (option?.type === 'message') {
+        const { row, rows, fromHost } = resolveMessage(option.message_id);
+        if (row?.is_user && row === rows.findLast(r => !r.is_system)) {
+          return { kind: 'user_message', key: extrasKey(row), data: messageVariables(row, fromHost)[row.swipe_id ?? 0] ?? {} };
+        }
+        if (option.message_id === undefined || option.message_id === 'latest' || option.message_id === -1 || option.message_id === '-1') {
+          return { kind: 'message', data: STAT, hasExplicitMessage: false };
+        }
         const vars = row ? (messageVariables(row, fromHost)[row.swipe_id ?? 0] ?? {}) : {};
         const sd = (vars && typeof vars === 'object' && vars.stat_data && typeof vars.stat_data === 'object') ? vars.stat_data : vars;
         return { kind: 'message', data: sd || {}, hasExplicitMessage: true, rawMessageVars: vars };
@@ -1211,14 +1462,24 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   }
   function writeScopeTarget(target, nextObj, option){
     const cleaned = cloneDeep(nextObj && typeof nextObj === 'object' ? nextObj : {});
+    if (target.kind === 'user_message') {
+      const { row, rows } = resolveMessage(option.message_id);
+      if (!row?.is_user || row !== rows.findLast(r => !r.is_system) || extrasKey(row) !== target.key ||
+          (option.swipe_id != null && option.swipe_id !== 'current' && option.swipe_id !== (row.swipe_id ?? 0))) {
+        throw new Error('User message changed while updating');
+      }
+      storeExtras(row, cleaned);
+      return getVariables(option);
+    }
     if (target.kind === 'message') {
       requireWritableMessage(option);
+      saveMessageExtras(option, cleaned);
       const unwrapped = (cleaned.stat_data && typeof cleaned.stat_data === 'object') ? cleaned.stat_data : cleaned;
       if (Object.prototype.hasOwnProperty.call(unwrapped, 'stat_data')) {
         delete unwrapped.stat_data;
       }
       pushStatUpdate(unwrapped, undefined, option);
-      return getVariables();
+      return getVariables(option);
     }
     if (target.kind === 'script') {
       const resolvedKey = setScriptScopeBucket(target.scriptId, cleaned);
@@ -1398,6 +1659,15 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     return Array.isArray(hostMessages) ? hostMessages : null;
   }
   function messageVariables(row, fromHost){
+    const vars = baseMessageVariables(row, fromHost);
+    const cache = parentContext()?.rowExtras ?? localExtras;
+    if (!cache.size) return vars;
+    const extras = cache.get(extrasKey(row));
+    if (!extras) return vars;
+    const swipe = row.swipe_id ?? 0;
+    return { ...vars, [swipe]: { ...cloneDeep(extras), ...vars[swipe] } };
+  }
+  function baseMessageVariables(row, fromHost){
     if (fromHost) {
       const variables = row.variables ?? row.swipes_data ?? (row.data ? { [row.swipe_id ?? 0]: row.data } : {});
       if (pendingHostWrite?.row === row && pendingHostWrite.swipe === (row.swipe_id ?? 0)) {
@@ -1573,7 +1843,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
           if (supplied && (!data || JSON.stringify(supplied) !== JSON.stringify(before))) data = supplied;
         }
         if (data?.stat_data && typeof data.stat_data === 'object') {
-          replaceVariables(data.stat_data, { type: 'message', message_id: item.message_id, swipe_id: item.swipe_id });
+          replaceVariables(data, { type: 'message', message_id: item.message_id, swipe_id: item.swipe_id });
         }
         if (typeof item.message !== 'string' || item.message_id === undefined || item.message_id === null) continue;
         let current;
@@ -1974,8 +2244,22 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         continue;
       } else if (/^\\/trigger\\b/i.test(part)) {
         // SillyTavern's /trigger sends whatever is currently in the composer. Card scripts almost
-        // always reach here right after createChatMessages() or /setinput, so replay that text.
-        const staged = String(STAGED_INPUT || '');
+        // always reach here right after createChatMessages(), /setinput, or #send_textarea.value = ...
+        let staged = String(STAGED_INPUT || '');
+        if (!staged.trim()) {
+          try {
+            const hostInput =
+              window.parent &&
+              window.parent !== window &&
+              window.parent.document &&
+              typeof window.parent.document.getElementById === 'function'
+                ? window.parent.document.getElementById('send_textarea')
+                : null;
+            if (hostInput && typeof hostInput.value === 'string' && hostInput.value.trim()) {
+              staged = hostInput.value;
+            }
+          } catch {}
+        }
         if (!staged.trim()) {
           console.warn('[TavernSlash] /trigger 需要先用 createChatMessages 或 /setinput 提供输入文本。');
           continue;
@@ -1987,7 +2271,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
           if (/^\\/setinput\\b/i.test(forwarded[f])) forwarded.splice(f, 1);
         }
         forwarded.push('/send ' + staged);
-        STAGED_INPUT = '';
+        clearVirtualComposerInput();
         hasSendCommand = true;
         continue;
       }
@@ -2514,7 +2798,10 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   const eventTypes = ${safeJsonForInlineScript(ST_EVENT_TYPES)};
   const eventSource = { on: eventOn, once: eventOnce, makeFirst: eventMakeFirst, makeLast: eventMakeLast, off: eventRemoveListener, removeListener: eventRemoveListener, emit: eventEmit, emitAndWait: eventEmitAndWait };
   const getRequestHeaders = () => ({ 'Content-Type': 'application/json' });
+  const fallbackSettings = { regexBinding: {}, variables: { global: {} } };
   const SillyTavern = {
+    get extensionSettings(){ return window.parent === window ? fallbackSettings : parentContext()?.extensionSettings ?? fallbackSettings; },
+    saveSettingsDebounced: () => parentContext()?.saveSettingsDebounced?.(),
     name1: USER,
     name2: CHAR,
     characterId: 0,
@@ -2542,6 +2829,8 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         isSendPress: false,
         getCurrentChatId: () => chatId,
         eventSource, eventTypes, getRequestHeaders,
+        extensionSettings: SillyTavern.extensionSettings,
+        saveSettingsDebounced: SillyTavern.saveSettingsDebounced,
         characters: [getCharData()],
         chat: contextChat(),
         chatMetadata: buildChatMetadataSnapshot(),
@@ -2680,6 +2969,19 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
 
   const Mvu = {
     events: MVU_EVENTS,
+    z: window.z,
+    async reloadInitVar(draft){
+      if (!draft || typeof draft !== 'object' || typeof window.parent.__TAVERN_RELOAD_DEFAULTS__ !== 'function') return false;
+      const books = await Promise.all(getWorldbookNames().map(async name => ({ name, entries: await getWorldbook(name) })));
+      const { initialized, stat } = window.parent.__TAVERN_RELOAD_DEFAULTS__(books, USER, CHAR, draft.stat_data || {});
+      if (!initialized.length) return false;
+      draft.stat_data = cloneDeep(stat);
+      draft.initialized_lorebooks ??= {};
+      for (const name of initialized) {
+        if (!reservedKey(name) && !Object.hasOwn(draft.initialized_lorebooks, name)) draft.initialized_lorebooks[name] = [];
+      }
+      return true;
+    },
     registerMvuSchema: registerMvuSchema,
     getMvuData: function(option){
       if (option && typeof option === 'object' && (option.type === 'message' || typeof option.message_id === 'number' || typeof option.message_id === 'string')) {
@@ -2693,6 +2995,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       const prevSnap = makeMvuSnapshot(STAT);
       const unwrapped = (next && typeof next === 'object' && next.stat_data && typeof next.stat_data === 'object') ? next.stat_data : next;
       const derived = runRegisteredSchemas(unwrapped || {}, false);
+      saveMessageExtras(option, next);
       pushStatUpdate(derived, prevSnap, option);
       return makeMvuSnapshot(STAT);
     },
@@ -3075,10 +3378,224 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     return jQ;
   }
 
-  const jQueryShim = typeof window.jQuery === 'function' ? window.jQuery : createJQueryShim();
-  if (jQueryShim.fn?.jquery) {
-    const nativeReady = jQueryShim.fn.ready;
-    jQueryShim.fn.ready = function(fn){
+  // --- Composer DOM bridge (#send_textarea / #send_but) ---
+  // Bridge direct #send_textarea / #send_but lookups (via document or jQuery) to the real
+  // host composer when same-origin, or to an off-DOM proxy backed by STAGED_INPUT + /setinput
+  // + /trigger when running inside an opaque iframe or while off the chat tab.
+  const COMPOSER_TEXTAREA_RE = /^(?:textarea)?#send_textarea$/i;
+  const COMPOSER_SEND_BTN_RE = /^(?:button|div|span)?#send_but(?:_sheld)?$/i;
+  let virtualComposerInput = null;
+  let virtualComposerSendBtn = null;
+
+  function matchComposerBridgeKind(sel) {
+    if (typeof sel !== 'string') return null;
+    const trimmed = sel.trim();
+    if (COMPOSER_TEXTAREA_RE.test(trimmed)) return 'textarea';
+    if (COMPOSER_SEND_BTN_RE.test(trimmed)) return 'button';
+    return null;
+  }
+
+  function clearVirtualComposerInput() {
+    STAGED_INPUT = '';
+    if (!virtualComposerInput) return;
+    if (typeof HTMLTextAreaElement !== 'undefined') {
+      try {
+        const protoDesc = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value');
+        if (protoDesc && protoDesc.set) {
+          protoDesc.set.call(virtualComposerInput, '');
+          return;
+        }
+      } catch {}
+    }
+  }
+
+  function syncStagedInputToHost(text) {
+    const str = String(text == null ? '' : text);
+    STAGED_INPUT = str;
+    if (str.length > 0) {
+      try {
+        window.parent.postMessage({ widgetId: WID, type: 'tavern:slash', cmd: '/setinput ' + str }, '*');
+      } catch {}
+    }
+  }
+
+  function createFallbackListenerTarget(base) {
+    const listeners = new Map();
+    return Object.assign(base, {
+      addEventListener(type, fn) {
+        if (typeof fn !== 'function') return;
+        const key = String(type || '');
+        if (!listeners.has(key)) listeners.set(key, []);
+        listeners.get(key).push(fn);
+      },
+      removeEventListener(type, fn) {
+        const list = listeners.get(String(type || ''));
+        if (!list) return;
+        const idx = list.indexOf(fn);
+        if (idx >= 0) list.splice(idx, 1);
+      },
+      dispatchEvent(evt) {
+        const key = String(evt && evt.type ? evt.type : evt || '');
+        const list = listeners.get(key);
+        if (list) list.slice().forEach((fn) => { try { fn.call(base, evt); } catch {} });
+        return true;
+      },
+      focus() {},
+      setAttribute() {},
+      getAttribute() { return null; },
+    });
+  }
+
+  function getOrCreateVirtualComposerInput() {
+    if (virtualComposerInput) return virtualComposerInput;
+    const hasDomFactory = typeof document !== 'undefined' && typeof document.createElement === 'function';
+    const el = hasDomFactory
+      ? document.createElement('textarea')
+      : createFallbackListenerTarget({ id: 'send_textarea', tagName: 'TEXTAREA', nodeType: 1, disabled: false });
+    el.id = 'send_textarea';
+    if (typeof el.setAttribute === 'function') el.setAttribute('data-tavern-virtual-composer', '1');
+    const protoDesc = typeof HTMLTextAreaElement !== 'undefined'
+      ? Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')
+      : null;
+    const readNative = () => (protoDesc && protoDesc.get && hasDomFactory ? String(protoDesc.get.call(el) ?? '') : String(STAGED_INPUT ?? ''));
+    const writeNative = (v) => {
+      if (protoDesc && protoDesc.set && hasDomFactory) {
+        try { protoDesc.set.call(el, v); } catch {}
+      }
+    };
+    try {
+      Object.defineProperty(el, 'value', {
+        configurable: true,
+        enumerable: true,
+        get() { return STAGED_INPUT; },
+        set(v) {
+          const str = String(v == null ? '' : v);
+          writeNative(str);
+          syncStagedInputToHost(str);
+        },
+      });
+    } catch {}
+    const onInputOrChange = () => {
+      const nativeVal = readNative();
+      if (nativeVal !== STAGED_INPUT) syncStagedInputToHost(nativeVal);
+    };
+    if (typeof el.addEventListener === 'function') {
+      el.addEventListener('input', onInputOrChange);
+      el.addEventListener('change', onInputOrChange);
+    }
+    virtualComposerInput = el;
+    return el;
+  }
+
+  function getOrCreateVirtualComposerSendBtn() {
+    if (virtualComposerSendBtn) return virtualComposerSendBtn;
+    const hasDomFactory = typeof document !== 'undefined' && typeof document.createElement === 'function';
+    const btn = hasDomFactory
+      ? document.createElement('button')
+      : createFallbackListenerTarget({ id: 'send_but', tagName: 'BUTTON', nodeType: 1, disabled: false });
+    btn.id = 'send_but';
+    if ('type' in btn) btn.type = 'button';
+    if (typeof btn.setAttribute === 'function') btn.setAttribute('data-tavern-virtual-send', '1');
+    const triggerComposerSend = () => {
+      if (virtualComposerInput && typeof HTMLTextAreaElement !== 'undefined') {
+        try {
+          const protoDesc = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value');
+          const nativeVal = protoDesc && protoDesc.get ? String(protoDesc.get.call(virtualComposerInput) ?? '') : '';
+          if (nativeVal && nativeVal !== STAGED_INPUT) STAGED_INPUT = nativeVal;
+        } catch {}
+      }
+      if (String(STAGED_INPUT || '').trim()) {
+        void triggerSlash('/trigger');
+        clearVirtualComposerInput();
+      }
+    };
+    btn.click = function() {
+      triggerComposerSend();
+    };
+    if (typeof btn.addEventListener === 'function') {
+      btn.addEventListener('click', triggerComposerSend);
+    }
+    virtualComposerSendBtn = btn;
+    return btn;
+  }
+
+  function resolveHostComposerElement(kind) {
+    const targetId = kind === 'textarea' ? 'send_textarea' : 'send_but';
+    try {
+      if (window.parent && window.parent !== window && window.parent.document && typeof window.parent.document.getElementById === 'function') {
+        const hostEl = window.parent.document.getElementById(targetId);
+        if (hostEl) return hostEl;
+      }
+    } catch {
+      // Opaque iframe cannot inspect parent.document; fall back to off-DOM virtual bridge.
+    }
+    return kind === 'textarea' ? getOrCreateVirtualComposerInput() : getOrCreateVirtualComposerSendBtn();
+  }
+
+  if (typeof document !== 'undefined' && document) {
+    if (typeof document.getElementById === 'function') {
+      const nativeGetById = document.getElementById.bind(document);
+      document.getElementById = function(id) {
+        const found = nativeGetById(id);
+        if (found) return found;
+        const kind = id === 'send_textarea' ? 'textarea' : (id === 'send_but' || id === 'send_but_sheld' ? 'button' : null);
+        return kind ? resolveHostComposerElement(kind) : null;
+      };
+    }
+    if (typeof document.querySelector === 'function') {
+      const nativeQuerySelector = document.querySelector.bind(document);
+      document.querySelector = function(sel) {
+        const found = nativeQuerySelector(sel);
+        if (found) return found;
+        const kind = matchComposerBridgeKind(sel);
+        return kind ? resolveHostComposerElement(kind) : null;
+      };
+    }
+  }
+
+  const baseJQuery = typeof window.jQuery === 'function' ? window.jQuery : createJQueryShim();
+  if (baseJQuery.valHooks) {
+    const prevTextareaHook = baseJQuery.valHooks.textarea;
+    const prevSet = prevTextareaHook && typeof prevTextareaHook.set === 'function' ? prevTextareaHook.set : null;
+    baseJQuery.valHooks.textarea = Object.assign({}, prevTextareaHook, {
+      set(elem, value) {
+        if (!elem || elem.id !== 'send_textarea') {
+          return prevSet ? prevSet.call(this, elem, value) : undefined;
+        }
+        const res = prevSet ? prevSet.call(this, elem, value) : undefined;
+        if (res === undefined) {
+          elem.value = value == null ? '' : String(value);
+        }
+        if (typeof elem.dispatchEvent === 'function') {
+          try {
+            const EventCtor = (elem.ownerDocument && elem.ownerDocument.defaultView && elem.ownerDocument.defaultView.Event) || Event;
+            elem.dispatchEvent(new EventCtor('input', { bubbles: true }));
+          } catch {}
+        }
+        return elem;
+      },
+    });
+  }
+  const jQueryShim = new Proxy(baseJQuery, {
+    apply(target, receiver, args){
+      const result = Reflect.apply(target, receiver, args);
+      if (
+        result &&
+        result.length === 0 &&
+        typeof args[0] === 'string' &&
+        (args.length === 1 || args[1] === undefined || args[1] === document)
+      ) {
+        const kind = matchComposerBridgeKind(args[0]);
+        if (kind) {
+          return Reflect.apply(target, receiver, [resolveHostComposerElement(kind)]);
+        }
+      }
+      return result;
+    },
+  });
+  if (baseJQuery.fn?.jquery) {
+    const nativeReady = baseJQuery.fn.ready;
+    baseJQuery.fn.ready = function(fn){
       const targetDocument = this[0];
       if (typeof fn !== 'function' || targetDocument?.nodeType !== 9 || targetDocument === document) {
         return nativeReady.apply(this, arguments);
@@ -3240,7 +3757,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       if (typeof msg.originWidgetId === 'string' && msg.originWidgetId && msg.originWidgetId === WID) return;
       // Once any floor is sent (by a script or by the user typing), the staged /trigger text is
       // consumed; keeping it would let a later bare /trigger resend an old line.
-      if (msg.event === tavern_events.MESSAGE_SENT) STAGED_INPUT = '';
+      if (msg.event === tavern_events.MESSAGE_SENT) clearVirtualComposerInput();
       const done = emitLocal(msg.event, Array.isArray(msg.args) ? msg.args : []);
       postH();
       if (done && typeof done.then === 'function') done.then(postH, postH);
@@ -3358,6 +3875,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       return;
     }
     if (msg.type === 'tavern:chatChanged') {
+      localExtras.clear();
       SCOPED_VARS.chat = {};
       chatId = msg.chatId || 'default';
       emitLocal(tavern_events.CHAT_CHANGED, [chatId]);
@@ -3404,20 +3922,25 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       let rolledBack = false;
       if (msg.latestTurn && typeof msg.latestTurn === 'object' && typeof msg.latestTurn.index === 'number') {
         const lt = msg.latestTurn;
+        const sameTurn = writeTurnId && writeTurnId === lt.turnId;
         writeTurnId = lt.turnId ?? null;
         const turnObj = {
           message_id: lt.index,
-          name: CHAR,
-          role: 'assistant',
-          is_user: false,
+          name: lt.userOnly ? (lt.userName || USER) : CHAR,
+          role: lt.userOnly ? 'user' : 'assistant',
+          is_user: Boolean(lt.userOnly),
           is_system: false,
           is_hidden: false,
-          mes: typeof lt.narrative === 'string' ? lt.narrative : '',
-          message: typeof lt.narrative === 'string' ? lt.narrative : '',
+          mes: (lt.userOnly ? lt.userMessage : lt.narrative) || '',
+          message: (lt.userOnly ? lt.userMessage : lt.narrative) || '',
           data: { stat_data: cloneDeep(msg.statData) },
           extra: {},
         };
         const existingIdx = CHAT.findIndex(function(m){ return m.message_id === lt.index; });
+        if (existingIdx >= 0 && sameTurn && localExtras.has(CHAT[existingIdx])) {
+          localExtras.set(turnObj, localExtras.get(CHAT[existingIdx]));
+          localExtras.delete(CHAT[existingIdx]);
+        }
         if (existingIdx >= 0) CHAT[existingIdx] = turnObj;
         else {
           CHAT.push(turnObj);
@@ -3449,7 +3972,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       }
 
       const incomingLastId = typeof msg.lastMessageId === 'number' ? msg.lastMessageId : LAST_MESSAGE_ID;
-      const isNewTurn = Boolean(msg.turnCountChanged) && incomingLastId > prevLastId;
+      const isNewTurn = Boolean(msg.turnCountChanged) && incomingLastId > prevLastId && !msg.latestTurn?.userOnly;
 
       // P1-2: Skip duplicate variable events when incoming statData matches current state or local echo
       const curStatJson = canonicalJson(STAT);
@@ -3605,7 +4128,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     schedulePostH();
   });
 })();
-</script>`;
+</script>` + vueTag;
 
   const baseStyle = `<meta name="referrer" content="no-referrer" /><style>
 html,body{margin:0;padding:4px;height:auto!important;min-height:0!important;background:transparent;color:#e5d9c3;font-family:"Noto Serif SC","Source Han Serif SC",system-ui,sans-serif;box-sizing:border-box;}

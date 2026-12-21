@@ -10,6 +10,20 @@ import { buildForgeReferenceDigest, listForgeReferenceFiles } from '../core/forg
 import { CanonShelfStore, formatWorkStyleProfileBlock } from '../core/canon-shelf.js';
 import { buildTableDatabaseLorebook } from '../core/table-db-worldbook.js';
 import { resolveTableDatabaseConfig, type DispatchTicket, type Lorebook } from '../core/types.js';
+import {
+  buildPromotedLorebook,
+  consumePendingPlotPlan,
+  isPlotPlannerEffectivelyEnabled,
+} from './table-db-runner.js';
+import {
+  computeLeaseContentKey,
+  computeLeaseSignature,
+  computeServedFloorsHash,
+  computeStaticPromptDigest,
+  constantEntryToken,
+} from '../core/writer-lease.js';
+import { formatDirectorLedgerText } from '../core/story-director.js';
+import { LORE_SCAN_RECENT_TURNS } from '../core/lorebook-engine.js';
 
 export interface SessionStartInput {
   conversationId?: string;
@@ -373,10 +387,11 @@ export function buildWriterTicketInjection(
     lorebooks.push(chatArchiveBook);
   }
   const dbCfg = resolveTableDatabaseConfig(config.tableDatabase);
+  let tableBook: Lorebook | null = null;
   if (dbCfg.enabled) {
     const dbState = storage.getStoryTableDatabase(activeStoryKeyForMem);
     if (dbState) {
-      const tableBook = buildTableDatabaseLorebook(dbState, dbCfg);
+      tableBook = buildTableDatabaseLorebook(dbState, dbCfg);
       if (tableBook && tableBook.entries.length > 0) {
         lorebooks.push(tableBook);
       }
@@ -502,13 +517,28 @@ export function buildWriterTicketInjection(
     : undefined;
 
   const commitMode = config.writerCommitMode ?? 'plain_text_stop_hook';
-  const usePlainTextStopHook =
-    commitMode === 'plain_text_stop_hook' && !isAdvisor && !isChapterRewrite && !ticket.autoTurnMeta;
+  const isNormalRpTurn = !isAdvisor && !isChapterRewrite && !ticket.autoTurnMeta;
+  const usePlainTextStopHook = commitMode === 'plain_text_stop_hook' && isNormalRpTurn;
+  const plotPlannerActive = isNormalRpTurn && isPlotPlannerEffectivelyEnabled(config);
+  const pendingPlotPlan = plotPlannerActive ? consumePendingPlotPlan(storage, storyKey) : null;
+  const promotedLorebook =
+    pendingPlotPlan?.promotedLore && pendingPlotPlan.promotedLore.length > 0
+      ? buildPromotedLorebook({
+          card,
+          lorebooks,
+          promoted: pendingPlotPlan.promotedLore,
+          scanMessages: recentTurnTexts,
+        })
+      : null;
+  const effectiveLorebooks = promotedLorebook ? [...lorebooks, promotedLorebook] : lorebooks;
+  const directorLedgerText = plotPlannerActive
+    ? formatDirectorLedgerText(storage.getStoryDirectorState(storyKey))
+    : undefined;
   const bundle = assembleSessionStart({
     config,
     card,
     preset,
-    lorebooks,
+    lorebooks: effectiveLorebooks,
     session: writerSession,
     resumedStoryBlock,
     recentTurnTexts,
@@ -518,6 +548,8 @@ export function buildWriterTicketInjection(
     autoTurnMeta: ticket.autoTurnMeta,
     advisorMeta,
     writerCommitMode: usePlainTextStopHook ? 'plain_text_stop_hook' : 'mcp_tool',
+    plotPlanText: pendingPlotPlan?.planText,
+    directorLedgerText,
   });
 
   writerSession.variables = bundle.variables;
@@ -530,6 +562,10 @@ export function buildWriterTicketInjection(
   writerSession.writerUserMessage = ticket.input || undefined;
   writerSession.stopHookTicketId = ticket.ticket;
   writerSession.stopHookCommittedTurnId = undefined;
+  writerSession.writerTurnBinding = {
+    turnId: ticket.ticket,
+    rootConversationId: targetConvId,
+  };
   if (config.enablePostHistoryInjection) {
     writerSession.lastPostHistoryTurn = writerSession.turnCount + 1;
   }
@@ -537,6 +573,46 @@ export function buildWriterTicketInjection(
     writerSession.injectedLorebookTurns[key] = writerSession.turnCount + 1;
   }
   storage.saveSession(writerSession);
+
+  // Register writer lease for normal RP turns so the subagent can be woken up across turns via
+  // send_message until the lease policy retires it (disabled when writerLeaseMaxTurns === 1).
+  if (isNormalRpTurn && config.writerLeaseMaxTurns !== 1 && writerConvId !== targetConvId) {
+    const leaseOwner = storage.getSession(targetConvId);
+    const existingTurns = storyLog.readTurns(storyKey);
+    const servedFloor = existingTurns.length > 0 ? existingTurns[existingTurns.length - 1].index : 0;
+    const dynamicConstKeys: string[] = [];
+    for (const book of [tableBook, chatArchiveBook]) {
+      if (!book) continue;
+      for (const entry of book.entries) {
+        if (!entry.enabled || !entry.constant || !entry.content.trim()) continue;
+        dynamicConstKeys.push(constantEntryToken(book.id, entry));
+      }
+    }
+    leaseOwner.writerLease = {
+      role: 'writer',
+      conversationId: writerConvId,
+      rootConversationId: targetConvId,
+      turnsServed: 0,
+      contextTokens: 0,
+      storyKey,
+      contextSignature: computeLeaseSignature({
+        storyKey,
+        cardId: card.id,
+        personaKey: `${config.userName}|${config.userPersona}`,
+        presetId: preset?.id ?? '',
+        contextEpoch: leaseOwner.storyContextEpoch ?? 0,
+        extra: config.writerModel ?? '',
+        contentKey: computeLeaseContentKey({ card, preset, lorebooks }),
+      }),
+      servedFloorsHash: computeServedFloorsHash(existingTurns, servedFloor),
+      seenLorebookKeys: [...bundle.triggeredLorebookKeys, ...dynamicConstKeys],
+      staticPromptDigest: computeStaticPromptDigest(config),
+      servedFloor,
+      spawnedAt: Date.now(),
+      lastUsedAt: Date.now(),
+    };
+    storage.saveSession(leaseOwner);
+  }
 
   // Sync newly initialized MVU statData (e.g. from external active lorebook [initvar]) back to the
   // parent window's session so story_commit_turn on turn #1 never wipes statData back to {}.
@@ -650,10 +726,11 @@ export function handleSessionStart(
     lorebooks.push(chatArchiveBook);
   }
   const dbCfg = resolveTableDatabaseConfig(config.tableDatabase);
+  let tableBook: Lorebook | null = null;
   if (dbCfg.enabled) {
     const dbState = storage.getStoryTableDatabase(activeStoryKeyForMem);
     if (dbState) {
-      const tableBook = buildTableDatabaseLorebook(dbState, dbCfg);
+      tableBook = buildTableDatabaseLorebook(dbState, dbCfg);
       if (tableBook && tableBook.entries.length > 0) {
         lorebooks.push(tableBook);
       }

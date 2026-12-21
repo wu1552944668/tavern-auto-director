@@ -83,7 +83,7 @@ describe('v0.8.4 Multi-Window Bindings, Card Lorebook Lock & Save Import/Export'
     const cardB = makeCard('card-b', '角色乙');
     storage.saveCard(cardA);
     storage.saveCard(cardB);
-    storage.saveConfig({ enabled: true, directorMode: true, activeCardId: 'card-a' });
+    storage.saveConfig({ enabled: true, directorMode: true, activeCardId: 'card-a', plotPlanner: { enabled: false } as any });
 
     const storyLog = new StoryLogStore(storage.rootDir);
     const slotB = storyLog.createSlot('card-b');
@@ -143,7 +143,7 @@ describe('v0.8.4 Multi-Window Bindings, Card Lorebook Lock & Save Import/Export'
     const cardB = makeCard('card-b', '平泽唯');
     storage.saveCard(cardA);
     storage.saveCard(cardB);
-    storage.saveConfig({ enabled: true, directorMode: true, activeCardId: 'card-a' });
+    storage.saveConfig({ enabled: true, directorMode: true, activeCardId: 'card-a', plotPlanner: { enabled: false } as any });
 
     const storyLog = new StoryLogStore(storage.rootDir);
     storyLog.appendTurn(resolveStoryKey('card-a', 'default'), {
@@ -358,7 +358,7 @@ describe('v0.8.4 Multi-Window Bindings, Card Lorebook Lock & Save Import/Export'
     const cardB = makeCard('card-b', '平泽唯');
     storage.saveCard(cardA);
     storage.saveCard(cardB);
-    storage.saveConfig({ enabled: true, directorMode: true, activeCardId: 'card-a' });
+    storage.saveConfig({ enabled: true, directorMode: true, activeCardId: 'card-a', plotPlanner: { enabled: false } as any });
 
     storage.setWindowBinding('win-A', { cardId: 'card-a', slotId: 'default' });
     storage.setWindowBinding('win-B', { cardId: 'card-b', slotId: 'default' });

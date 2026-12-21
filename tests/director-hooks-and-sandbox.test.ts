@@ -30,6 +30,8 @@ describe('Director Mode multi-agent hook lifecycle', () => {
         enabled: true,
         directorMode: true,
         activeCardId: 'card-1',
+        writerLeaseMaxTurns: 1,
+        plotPlanner: { enabled: false } as any,
       });
 
       // 0. Normal AGY coding window (never ran `/rp`) MUST stay 100% untouched even when config.enabled=true

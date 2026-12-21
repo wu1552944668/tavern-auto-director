@@ -5,6 +5,9 @@ import { StoryLogStore, resolveStoryKey } from '../core/story-log.js';
 import { applyMvuUpdates, computeMvuBlockSignature } from '../core/mvu-engine.js';
 import { extractMemorySummary } from '../core/memory-engine.js';
 import { closeDanglingCotTags } from '../core/regex-engine.js';
+import { computeServedFloorsHash } from '../core/writer-lease.js';
+import { evaluatePostCommitBackgroundWork } from './analyzer-runner.js';
+import { resolveDirectorSubagentTypes } from '../core/types.js';
 
 export interface StopHookInput {
   conversationId?: string;
@@ -134,6 +137,17 @@ export async function handleStopHook(
     options: parsedOptions.length > 0 ? parsedOptions : undefined,
   });
 
+  const allTurnsAfterCommit = storyLog.readTurns(storyKey);
+  parentSession.turnCount = allTurnsAfterCommit.length;
+  if (parentSession.writerLease) {
+    parentSession.writerLease.turnsServed = (parentSession.writerLease.turnsServed ?? 0) + 1;
+    parentSession.writerLease.servedFloor = committedTurn.index;
+    parentSession.writerLease.servedFloorsHash = computeServedFloorsHash(
+      allTurnsAfterCommit,
+      committedTurn.index,
+    );
+    parentSession.writerLease.lastUsedAt = Date.now();
+  }
   parentSession.statData = nextStatData;
   parentSession.lastUserInputForCommit = undefined;
   parentSession.latestOptions = parsedOptions;
@@ -154,7 +168,19 @@ export async function handleStopHook(
   writerSession.stopHookCommittedTurnId = boundTicketId ?? committedTurn.turnId;
   storage.saveSession(writerSession);
 
-  const floorReceipt = `✦ 第 #${committedTurn.index} 楼已落笔至侧边栏`;
+  const activeCard = storage.getCard(cardId);
+  const analyzerEval = evaluatePostCommitBackgroundWork(storage, {
+    card: activeCard,
+    storyKey,
+    turns: allTurnsAfterCommit,
+  });
+  const { analyzerType } = resolveDirectorSubagentTypes(config.directorSubagentType);
+  const pendingTag =
+    analyzerEval.queuedCount > 0 && analyzerEval.subagentModel
+      ? ` [PENDING_ANALYSIS:${analyzerEval.queuedCount} model=${analyzerEval.subagentModel} type=${analyzerType}]`
+      : '';
+
+  const floorReceipt = `✦ 第 #${committedTurn.index} 楼已落笔至侧边栏${pendingTag}`;
   return {
     decision: 'continue',
     reason:

@@ -10,12 +10,44 @@ import { applyMvuUpdates, computeMvuBlockSignature } from '../core/mvu-engine.js
 import { StoryLogStore, resolveStoryKey } from '../core/story-log.js';
 import {
   extractWaveOptions,
+  hasConversationTranscriptLayout,
+  measureConversationContextTokens,
   readLastUserInputStamp,
   readRecentTranscriptTexts,
   readSubagentInitialMessage,
+  resolveConversationTranscriptPath,
 } from './transcript-reader.js';
-import type { Lorebook } from '../core/types.js';
+import {
+  resolveDirectorSubagentTypes,
+  resolveDirectorWriterModel,
+  resolvePeriodicAnalyzerConfig,
+  resolvePlotPlannerConfig,
+  resolveTableDatabaseConfig,
+  type Lorebook,
+} from '../core/types.js';
 import { buildWriterTicketInjection, type HookOutput } from './hook-session-start.js';
+import {
+  ANALYZER_PROMPT_MARKER,
+  PLOT_PROMPT_MARKER,
+  getFreshAnalyzerQueueInfo,
+  popAndBuildNextSubagentJob,
+} from './analyzer-runner.js';
+import {
+  enqueuePlotPlanSubagentJob,
+  isPlotPlannerEffectivelyEnabled,
+} from './table-db-runner.js';
+import {
+  clearAllLeases,
+  computeLeaseContentKey,
+  computeLeaseSignature,
+  computeServedFloorsHash,
+  evaluateLease,
+  formatLeaseRetire,
+  formatLeaseWakeUp,
+  resolveLeasePolicy,
+} from '../core/writer-lease.js';
+import { ensureDirectorState, isDirectorDue } from '../core/story-director.js';
+import { buildTurnDelta, markTurnDeltaDelivered } from './turn-delta.js';
 
 export interface PreInvocationInput {
   conversationId?: string;
@@ -60,7 +92,49 @@ export function handlePreInvocation(
   // so `payload.lastUserInput` is empty on a subagent's first PreInvocation.
   if (config.enabled && config.directorMode) {
     const earlySession = storage.getSession(convId);
+    const injectChunks = (text: string): HookOutput => {
+      const chunks = splitIntoInjectChunks(text, 20480);
+      if (chunks.length === 0) return {};
+      return { injectSteps: chunks.map((chunk) => ({ systemMessage: { systemMessage: chunk } })) };
+    };
     if (earlySession.isWriterSubagent) {
+      // Check if this is a leased planner woken up for a new scheduled director run
+      const globalShared = storage.getSession('default');
+      if (
+        globalShared.plannerLease?.conversationId === convId &&
+        getFreshAnalyzerQueueInfo(storage).count > 0
+      ) {
+        const rescued = popAndBuildNextSubagentJob(storage, { conversationId: convId });
+        return rescued ? injectChunks(rescued.systemMessage) : {};
+      }
+      // Check if this is a leased writer woken up for a new RP turn via send_message
+      const parentConvId = earlySession.parentConversationId || 'default';
+      const parentSess = storage.getSession(parentConvId);
+      const boundTurnId = earlySession.writerTurnBinding?.turnId;
+      if (
+        earlySession.writerTurnBinding?.requiresDelta === true &&
+        parentSess.writerLease?.conversationId === convId &&
+        parentSess.directorTurnState === 'dispatched' &&
+        boundTurnId &&
+        parentSess.lastDeltaPullTurnId !== boundTurnId
+      ) {
+        const leaseCardId = earlySession.writerCardId || config.activeCardId;
+        const leaseSlotId = earlySession.writerSlotId || (leaseCardId ? config.activeChatSlots?.[leaseCardId] : undefined) || 'default';
+        const leaseStoryKey = leaseCardId ? resolveStoryKey(leaseCardId, leaseSlotId) : parentSess.writerLease.storyKey;
+        const delta = buildTurnDelta({
+          storage,
+          storyKey: leaseStoryKey,
+          seenLorebookKeys: parentSess.writerLease.seenLorebookKeys ?? [],
+          sessionConversationId: parentConvId,
+          turnId: boundTurnId,
+          userInput: earlySession.writerUserMessage ?? parentSess.lastUserInputForCommit,
+          cardId: leaseCardId ?? undefined,
+        });
+        if (delta) {
+          markTurnDeltaDelivered(storage, delta, parentConvId);
+          return injectChunks(delta.text);
+        }
+      }
       return {};
     }
     // CRITICAL GUARD: Main `/rp` Gatekeeper windows have `rpModeActive === true` and MUST NEVER
@@ -68,6 +142,51 @@ export function handlePreInvocation(
     if (!earlySession.rpModeActive) {
       const subagentInit = !lastUserInput ? readSubagentInitialMessage(payload.transcriptPath) : null;
       const candidatePrompt = lastUserInput || subagentInit?.content || '';
+      // Freshly spawned Scheduled Story Director (plot_plan) or Periodic Analyzer subagent
+      if (
+        candidatePrompt &&
+        (candidatePrompt.includes(PLOT_PROMPT_MARKER) || candidatePrompt.includes(ANALYZER_PROMPT_MARKER))
+      ) {
+        const analyzerJob = popAndBuildNextSubagentJob(storage, { conversationId: convId });
+        if (analyzerJob) {
+          earlySession.isAnalyzerSubagent = true;
+          earlySession.isWriterSubagent = true;
+          storage.saveSession(earlySession);
+          if (analyzerJob.job.kind === 'plot_plan' && config.plannerLeaseMaxTurns !== 1) {
+            const leaseSession = storage.getSession('default');
+            const cardForLease = config.activeCardId ? storage.getCard(config.activeCardId) : null;
+            if (cardForLease) {
+              const leasePreset = config.activePresetId ? storage.getPreset(config.activePresetId) : null;
+              const leaseLorebooks = storage.resolveEffectiveLorebooks(cardForLease, config);
+              const leaseStoryKey = resolveStoryKey(cardForLease.id, config.activeChatSlots?.[cardForLease.id]);
+              leaseSession.plannerLease = {
+                role: 'planner',
+                conversationId: convId,
+                rootConversationId: subagentInit?.senderConversationId,
+                turnsServed: 0,
+                contextTokens: 0,
+                storyKey: leaseStoryKey,
+                contextSignature: computeLeaseSignature({
+                  storyKey: leaseStoryKey,
+                  cardId: cardForLease.id,
+                  personaKey: `${config.userName}|${config.userPersona}`,
+                  presetId: leasePreset?.id ?? '',
+                  contextEpoch: leaseSession.storyContextEpoch ?? 0,
+                  extra: resolvePlotPlannerConfig(config.plotPlanner).subagentModel ?? 'inherit',
+                  contentKey: computeLeaseContentKey({ card: cardForLease, preset: leasePreset, lorebooks: leaseLorebooks }),
+                }),
+                servedFloorsHash: computeServedFloorsHash([], 0),
+                servedFloor: 0,
+                spawnedAt: Date.now(),
+                lastUsedAt: Date.now(),
+              };
+              storage.saveSession(leaseSession);
+            }
+          }
+          return injectChunks(analyzerJob.systemMessage);
+        }
+        return {};
+      }
       const explicitTicketId = candidatePrompt ? extractDispatchTicketId(candidatePrompt) : null;
       const senderConvId = subagentInit?.senderConversationId;
       const isFallbackWriterTrigger =
@@ -109,6 +228,7 @@ export function handlePreInvocation(
     const session = storage.getSession(convId);
     if (arg === 'off' || arg === 'stop' || arg === 'exit' || arg === 'close') {
       session.rpModeActive = false;
+      clearAllLeases(session);
       storage.saveSession(session);
       if (convId !== 'default') {
         storage.removeWindowBinding(convId);
@@ -475,10 +595,19 @@ export function handlePreInvocation(
     }
 
     // Issue a one-time per-turn dispatch ticket (`dispatches/<ticket>.json`) — zero shared `default.json` mutation!
+    const activeSlotForTurn = activeCtx.slotId || 'default';
+    const leaseStoryKey = resolveStoryKey(card.id, activeSlotForTurn);
+    const storyTurnsForLease = (() => {
+      try {
+        return new StoryLogStore(storage.rootDir).readTurns(leaseStoryKey);
+      } catch {
+        return [];
+      }
+    })();
     const ticket = storage.createDispatchTicket({
       conversationId: convId,
       cardId: card.id,
-      slotId: activeCtx.slotId || 'default',
+      slotId: activeSlotForTurn,
       presetId: activeCtx.presetId ?? null,
       input: dispatchedInput,
       dispatchedAt,
@@ -486,6 +615,8 @@ export function handlePreInvocation(
 
     // Persist per-window commit & dedup metadata strictly on this window's own session
     session.lastUserInputForCommit = dispatchedInput;
+    session.lastIssuedCommitId = ticket.ticket;
+    session.turnCount = storyTurnsForLease.length;
     session.directorTurnState = 'dispatched';
     session.directorCommittedAt = undefined;
     session.turnCancelledAt = undefined;
@@ -499,19 +630,176 @@ export function handlePreInvocation(
     session.lastUserInputHash = inputHash;
     session.lastDispatchedUserStep = currentUserStepStamp ?? undefined;
     session.lastDispatchedStagedAt = hasFreshStagedInput ? stagedSource.stagedSidePaneInputAt : undefined;
-    storage.saveSession(session);
 
-    const writerType = config.directorSubagentType === 'self' ? 'self' : 'story-writer';
+    const { writerType, analyzerType, plannerType } = resolveDirectorSubagentTypes(config.directorSubagentType);
+    const writerModel = writerType === 'self' ? undefined : resolveDirectorWriterModel(config.writerModel);
+    const writerModelArg = writerModel ? `, Model="${writerModel}"` : '';
     const useStopHook = (config.writerCommitMode ?? 'plain_text_stop_hook') === 'plain_text_stop_hook';
     const writerPrompt = useStopHook
       ? `开始 [turn:${ticket.ticket}]，请直接以纯文本输出本轮完整剧情正文与所有预设标签，严禁调用任何工具（包括 story_commit_turn），输出完成后本地 Stop 钩子会自动落盘至侧边栏。`
       : `开始 [turn:${ticket.ticket}]，本轮所有输出内容均通过调用 story_commit_turn 完整包裹并提交至侧边栏。`;
+
+    // ---- Writer lease evaluation (cross-turn subagent reuse) ----
+    const leasePreset = activeCtx.presetId ? storage.getPreset(activeCtx.presetId) : null;
+    const leaseLorebooks = storage.resolveEffectiveLorebooks(card, config);
+    const leaseContentKey = computeLeaseContentKey({ card, preset: leasePreset, lorebooks: leaseLorebooks });
+    const existingLease = session.writerLease;
+    const measuredContextTokens = existingLease
+      ? measureConversationContextTokens(existingLease.conversationId)
+      : 0;
+    const transcriptLayoutKnown = hasConversationTranscriptLayout();
+    const isConversationAlive = (lease: { turnsServed: number; conversationId: string }): boolean =>
+      lease.turnsServed === 0 ||
+      !transcriptLayoutKnown ||
+      Boolean(resolveConversationTranscriptPath(lease.conversationId));
+    const leasePolicy = resolveLeasePolicy(config, 'writer');
+    const leaseVerdict = evaluateLease({
+      lease: existingLease,
+      policy: leasePolicy,
+      storyKey: leaseStoryKey,
+      contextSignature: computeLeaseSignature({
+        storyKey: leaseStoryKey,
+        cardId: card.id,
+        personaKey: `${config.userName}|${config.userPersona}`,
+        presetId: leasePreset?.id ?? '',
+        contextEpoch: session.storyContextEpoch ?? 0,
+        extra: config.writerModel ?? '',
+        contentKey: leaseContentKey,
+      }),
+      servedFloorsHash: computeServedFloorsHash(storyTurnsForLease, existingLease?.servedFloor ?? 0),
+      measuredContextTokens,
+      conversationAlive: existingLease ? isConversationAlive(existingLease) : true,
+    });
+    const reuseWriter = config.writerLeaseMaxTurns !== 1 && leaseVerdict.usable && Boolean(existingLease);
+    if (reuseWriter && existingLease) {
+      const writerSession = storage.getSession(existingLease.conversationId);
+      writerSession.writerTurnBinding = {
+        turnId: ticket.ticket,
+        rootConversationId: existingLease.rootConversationId ?? convId,
+        requiresDelta: true,
+      };
+      writerSession.stopHookTicketId = ticket.ticket;
+      writerSession.stopHookCommittedTurnId = undefined;
+      writerSession.writerUserMessage = dispatchedInput;
+      storage.saveSession(writerSession);
+      session.writerLease = {
+        ...existingLease,
+        contextTokens: Math.max(existingLease.contextTokens ?? 0, measuredContextTokens),
+        lastUsedAt: Date.now(),
+      };
+    } else if (existingLease) {
+      session.writerLease = undefined;
+    }
+    storage.saveSession(session);
+
+    // ---- Scheduled Story Director evaluation ----
+    const analyzerCfg = resolvePeriodicAnalyzerConfig(config.periodicAnalyzer);
+    const analyzerEnabled = analyzerCfg.enabled;
+    const tableDbEnabled = resolveTableDatabaseConfig(config.tableDatabase).enabled;
+    const plotPlannerActive = isPlotPlannerEffectivelyEnabled(config);
+    const directorFloors = storyTurnsForLease.length;
+    const directorState = ensureDirectorState(storage.getStoryDirectorState(leaseStoryKey), directorFloors);
+    const directorDue = plotPlannerActive && isDirectorDue(directorState, directorFloors);
+
+    const plannerSubagentActive = plotPlannerActive && analyzerCfg.executor !== 'external_api';
+    const existingPlannerLease = shared.plannerLease;
+    const plannerMeasured = existingPlannerLease
+      ? measureConversationContextTokens(existingPlannerLease.conversationId)
+      : 0;
+    const plannerVerdict = evaluateLease({
+      lease: existingPlannerLease,
+      policy: resolveLeasePolicy(config, 'planner'),
+      storyKey: leaseStoryKey,
+      contextSignature: computeLeaseSignature({
+        storyKey: leaseStoryKey,
+        cardId: card.id,
+        personaKey: `${config.userName}|${config.userPersona}`,
+        presetId: leasePreset?.id ?? '',
+        contextEpoch: shared.storyContextEpoch ?? 0,
+        extra: resolvePlotPlannerConfig(config.plotPlanner).subagentModel ?? 'inherit',
+        contentKey: leaseContentKey,
+      }),
+      servedFloorsHash: computeServedFloorsHash([], 0),
+      measuredContextTokens: plannerMeasured,
+      conversationAlive: existingPlannerLease ? isConversationAlive(existingPlannerLease) : true,
+    });
+    const reusePlanner =
+      config.plannerLeaseMaxTurns !== 1 &&
+      plannerSubagentActive &&
+      plannerVerdict.usable &&
+      Boolean(existingPlannerLease);
+    let plannerRetireNote = '';
+    if (!reusePlanner && existingPlannerLease) {
+      shared.plannerLease = undefined;
+      storage.saveSession(shared);
+      if (!plannerSubagentActive || !dispatchedInput || !directorDue) {
+        plannerRetireNote = ` First retire the spent story-plot-planner subagent: ${formatLeaseRetire('planner', existingPlannerLease.conversationId)}.`;
+      }
+    }
+
+    const disableReuse = config.writerLeaseMaxTurns === 1;
+    const writerStep = reuseWriter && existingLease
+      ? `Reuse the running story-writer subagent for this turn: send_message(Recipient="${existingLease.conversationId}", Message=${JSON.stringify(formatLeaseWakeUp('writer', ticket.ticket))}), wait for its reply, and reply with only the 1-line floor index. Do NOT kill it — the plugin retires it automatically when its lease expires.`
+      : existingLease
+        ? `The previous story-writer subagent is spent: first ${formatLeaseRetire('writer', existingLease.conversationId)}, then delegate this story turn to \`${writerType}\` via invoke_subagent(TypeName="${writerType}", Role="Story Turn Writer"${writerModelArg}, Prompt=${JSON.stringify(writerPrompt)}), wait for completion${disableReuse ? ', clean up the subagent,' : ''}, and reply with only the 1-line floor index.`
+        : disableReuse
+          ? `Delegate this story turn to \`${writerType}\` via invoke_subagent(TypeName="${writerType}", Role="Story Turn Writer"${writerModelArg}, Prompt=${JSON.stringify(writerPrompt)}), wait for completion, clean up the subagent, and reply with only the 1-line floor index.`
+          : `Delegate this story turn to \`${writerType}\` via invoke_subagent(TypeName="${writerType}", Role="Story Turn Writer"${writerModelArg}, Prompt=${JSON.stringify(writerPrompt)}), wait for completion, and reply with only the 1-line floor index. Keep this writer alive for the following turns; the plugin retires it automatically.`;
+
+    const routerHeader = reuseWriter
+      ? '[Story Director · Turn Router · Reuse]'
+      : existingLease
+        ? '[Story Director · Turn Router · Replace]'
+        : '[Story Director · Turn Router]';
+
+    const postCommitAnalysisNote =
+      (analyzerEnabled || tableDbEnabled) && analyzerCfg.executor === 'subagent'
+        ? ` If the writer reply includes [PENDING_ANALYSIS:<count> model=<tier>...] (optional type=<agent>), dispatch \`${analyzerType}\` (or the specified type) via invoke_subagent(TypeName="${analyzerType}", Role="Story Background Analyzer", Model="<tier>", Prompt="${ANALYZER_PROMPT_MARKER} 执行当前待处理的后台档案分析任务，并通过 story_update_state 提交结果。"), wait for completion, kill it, repeat while [REMAINING:N] > 0 and the reply does not carry [BUDGET_EXHAUSTED], then strip the tag and reply with only the 1-line floor index.`
+        : '';
+
+    if (directorDue && dispatchedInput) {
+      const plotModel = resolvePlotPlannerConfig(config.plotPlanner).subagentModel ?? 'inherit';
+      if (analyzerCfg.executor === 'external_api') {
+        return {
+          injectSteps: [
+            {
+              systemMessage: {
+                systemMessage:
+                  `[Story Director · Two-Stage Plot + Turn Router] Step 1: Run pre-generation plot planning via call_mcp_tool(ServerName="tavern-in-agy_tavern-in-agy", ToolName="story_get_state", Arguments={"runPlotPlan": true}). Step 2: ${writerStep}${plannerRetireNote}${postCommitAnalysisNote}`,
+              },
+            },
+          ],
+        };
+      }
+      enqueuePlotPlanSubagentJob(storage, {
+        storyKey: leaseStoryKey,
+        cardId: card.id,
+        userInput: dispatchedInput,
+        inputHash: hashText(dispatchedInput),
+        runFloor: directorFloors,
+      });
+      const plannerStep = reusePlanner && existingPlannerLease
+        ? `Reuse the running story-plot-planner subagent: send_message(Recipient="${existingPlannerLease.conversationId}", Message=${JSON.stringify(formatLeaseWakeUp('planner', ticket.ticket))}), wait for its reply, and do NOT kill it — the plugin retires it automatically.`
+        : existingPlannerLease
+          ? `The previous story-plot-planner subagent is spent: first ${formatLeaseRetire('planner', existingPlannerLease.conversationId)}, then dispatch \`${plannerType}\` via invoke_subagent(TypeName="${plannerType}", Role="Story Plot Planner", Model="${plotModel}", Prompt="${PLOT_PROMPT_MARKER} 执行前置剧情规划并通过 story_update_state 提交结果。"), and wait for completion.`
+          : `Dispatch \`${plannerType}\` via invoke_subagent(TypeName="${plannerType}", Role="Story Plot Planner", Model="${plotModel}", Prompt="${PLOT_PROMPT_MARKER} 执行前置剧情规划并通过 story_update_state 提交结果。"), wait for completion, and keep it alive for the following turns; the plugin retires it automatically.`;
+      return {
+        injectSteps: [
+          {
+            systemMessage: {
+              systemMessage:
+                `[Story Director · Two-Stage Plot + Turn Router] Step 1: ${plannerStep} Step 2: ${writerStep}${postCommitAnalysisNote}`,
+            },
+          },
+        ],
+      };
+    }
+
     return {
       injectSteps: [
         {
           systemMessage: {
-            systemMessage:
-              `[Story Director · Turn Router] Delegate this story turn to \`${writerType}\` via invoke_subagent(TypeName="${writerType}", Role="Story Turn Writer", Prompt=${JSON.stringify(writerPrompt)}), wait for completion, clean up the subagent, and reply with only the 1-line floor index.`,
+            systemMessage: `${routerHeader} ${writerStep}${plannerRetireNote}${postCommitAnalysisNote}`,
           },
         },
       ],

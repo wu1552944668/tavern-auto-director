@@ -27,6 +27,7 @@ export interface LorebookEntry {
   preventRecursion?: boolean;
   delayUntilRecursion?: boolean;
   scanDepth?: number;
+  recallCodes?: string[];
 }
 
 export interface Lorebook {
@@ -72,6 +73,7 @@ export interface CharacterCard {
   postHistoryInstructions: string;
   creatorNotes: string;
   tags: string[];
+  avatar?: string;
   avatarDataUrl?: string;
   embeddedLorebook?: Lorebook;
   /** When true, ignore global config.activeLorebookIds and only use embeddedLorebook + boundLorebookIds */
@@ -516,6 +518,45 @@ export interface PeriodicAnalyzerSecrets {
 
 export type BackgroundAnalyzerJobKind = 'ruby_archive' | 'table_db' | 'plot_plan';
 
+export type LeaseRole = 'writer' | 'planner';
+
+export interface AgentLease {
+  role: LeaseRole;
+  conversationId: string;
+  rootConversationId?: string;
+  turnsServed: number;
+  contextTokens: number;
+  storyKey: string;
+  contextSignature: string;
+  servedFloorsHash: string;
+  seenLorebookKeys?: string[];
+  staticPromptDigest?: string;
+  plannerPromptDigests?: Record<string, string>;
+  servedFloor: number;
+  spawnedAt: number;
+  lastUsedAt: number;
+}
+
+export interface DirectorGoalSet {
+  long: string;
+  mid: string;
+  short: string;
+  next: string;
+}
+
+export interface StoryDirectorState {
+  anchor: number;
+  nextDirectorFloor: number;
+  lastDirectorFloor: number;
+  goals?: DirectorGoalSet;
+  goalSetFloor?: number;
+  directive?: string;
+  directiveFloor?: number;
+  receipts?: Array<{ floor: number; note: string }>;
+  history: Array<{ floor: number; ok: boolean; reason?: string; nextRefresh?: number; warnings?: string[] }>;
+  updatedAt: string;
+}
+
 export interface PendingAnalyzerTaskJob {
   jobId: string;
   kind?: BackgroundAnalyzerJobKind;
@@ -542,6 +583,14 @@ export interface PendingAnalyzerTaskJob {
   plotRequest?: {
     userInput: string;
     inputHash: string;
+  };
+  loreSnapshot?: Array<{ id: string; bookId: string; uid: string; comment: string }>;
+  runFloor?: number;
+  directorAttempts?: number;
+  plannerContext?: {
+    digests: Record<string, string>;
+    seenEntries: string[];
+    lastTurnIndex: number;
   };
 }
 
@@ -664,7 +713,13 @@ export interface SessionRuntime {
   isAnalyzerSubagent?: boolean;
   pendingAnalyzerQueue?: PendingAnalyzerTaskJob[];
   activeAnalyzerJob?: PendingAnalyzerTaskJob;
+  activeAnalyzerJobParts?: string[];
+  analyzerDispatchCount?: number;
   pendingPlotPlan?: PendingPlotPlan;
+  writerLease?: AgentLease;
+  plannerLease?: AgentLease;
+  lastIssuedCommitId?: string;
+  lastDeltaPullTurnId?: string;
   pendingDirectorScriptPrompts?: Array<{ id?: string; position?: string; depth?: number; role?: string; content: string }>;
   /** Tracks whether [Memory Summary Contract] has already been injected in this session */
   memoryContractInjected?: boolean;
@@ -712,6 +767,10 @@ export interface SessionRuntime {
   /** Ticket/turn ID already committed by Stop hook so second-round receipt stop exits cleanly */
   stopHookCommittedTurnId?: string;
   stopHookTicketId?: string;
+  /** Host-verified writer subagent turn binding for leased writer reuse */
+  writerTurnBinding?: { turnId: string; rootConversationId?: string; requiresDelta?: boolean };
+  /** Monotonic epoch incremented on slot/card switch or rollback to invalidate stale leases */
+  storyContextEpoch?: number;
   /** Interactive Director Console conversation history (strictly isolated from story floors & main chat) */
   directorChat?: DirectorChatMessage[];
   /** Per-window selected story tone chips (inspired by ST-Director-Planner) */
@@ -794,6 +853,8 @@ export interface TavernConfig {
   directorMode?: boolean;
   /** Writer subagent type dispatched by Director Mode per turn ('story-writer' isolated or built-in 'self') */
   directorSubagentType?: 'story-writer' | 'self';
+  /** Optional model tier override for standard story-writer subagent dispatches */
+  writerModel?: PeriodicAnalyzerSubagentModel;
   /** Preferred model tier for Auto-Director writer subagent dispatches */
   autoDirectorModel?: AutoWriterModel;
   /** Default Auto-Director preferences persisted across sessions */
@@ -834,6 +895,14 @@ export interface TavernConfig {
   memoryPlugin?: MemoryPluginConfig;
   /** Writer subagent commit mode: default 'plain_text_stop_hook' (zero-tool plain text auto-committed by Stop hook) or legacy 'mcp_tool' */
   writerCommitMode?: WriterCommitMode;
+  /** Turns one story-writer subagent may serve before it is retired and respawned (default 8, 1 = no reuse, 0 = unlimited) */
+  writerLeaseMaxTurns?: number;
+  /** Context size (tokens) one story-writer subagent may reach before it is retired and respawned (default 100000, 0 = unlimited) */
+  writerLeaseMaxContextTokens?: number;
+  /** Turns one story-plot-planner subagent may serve before it is retired and respawned (default 8, 0 = unlimited) */
+  plannerLeaseMaxTurns?: number;
+  /** Context size (tokens) one story-plot-planner subagent may reach before it is retired and respawned (default 100000, 0 = unlimited) */
+  plannerLeaseMaxContextTokens?: number;
   /** Pre-prompt sensitive-word to Taiwan Bopomofo (注音符号) filter configuration */
   sensitiveWordFilter?: SensitiveWordFilterConfig;
   /** Optional random prefix calibration corpus injection configuration */
@@ -844,6 +913,27 @@ export interface TavernConfig {
   periodicAnalyzer?: PeriodicAnalyzerConfig;
   /** Pre-generation QRF plot planner configuration */
   plotPlanner?: PlotPlannerConfig;
+}
+
+export function resolveDirectorSubagentTypes(
+  raw?: string | null,
+): { writerType: string; analyzerType: string; plannerType: string } {
+  if (raw === 'self') {
+    return { writerType: 'self', analyzerType: 'story-analyzer', plannerType: 'story-plot-planner' };
+  }
+  return {
+    writerType: 'story-writer',
+    analyzerType: 'story-analyzer',
+    plannerType: 'story-plot-planner',
+  };
+}
+
+export function resolveDirectorWriterModel(
+  raw?: unknown,
+): PeriodicAnalyzerSubagentModel | undefined {
+  return raw === 'flash' || raw === 'flash_lite' || raw === 'pro' || raw === 'inherit'
+    ? raw
+    : undefined;
 }
 
 export function createDefaultState(): LiveCharacterState {

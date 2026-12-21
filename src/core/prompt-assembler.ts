@@ -154,6 +154,10 @@ export function assembleSessionStart(params: {
   };
   /** Controls whether Story Panel Delivery instructs zero-tool plain-text Stop-hook output or legacy story_commit_turn MCP tool */
   writerCommitMode?: 'plain_text_stop_hook' | 'mcp_tool';
+  /** Optional scheduled story director directive for this turn */
+  plotPlanText?: string;
+  /** The story director's goal ledger (long / mid / short term + next step), sent every turn */
+  directorLedgerText?: string;
 }): SessionStartBundle {
   const {
     config,
@@ -169,6 +173,8 @@ export function assembleSessionStart(params: {
     autoTurnMeta,
     advisorMeta,
     writerCommitMode,
+    plotPlanText,
+    directorLedgerText,
   } = params;
   const allBooks = card.embeddedLorebook ? [card.embeddedLorebook, ...lorebooks] : lorebooks;
   const userName = config.userName || 'User';
@@ -346,6 +352,14 @@ export function assembleSessionStart(params: {
   // SillyTavern-style Author's Note (short-term steering without editing card/preset)
   if (config.authorsNoteEnabled && config.authorsNote?.trim()) {
     parts.push(`[Author's Note]\n${renderText(config.authorsNote.trim())}`);
+  }
+
+  // Story director: the goal ledger is sent every turn; the directive only on a run's turn.
+  if (!advisorMeta && directorLedgerText && directorLedgerText.trim()) {
+    parts.push(directorLedgerText.trim());
+  }
+  if (!advisorMeta && plotPlanText && plotPlanText.trim()) {
+    parts.push(`[Director Plot Guidance]\n${plotPlanText.trim()}`);
   }
 
   // 3. [Current Turn User Input] — strictly BEFORE Depth=0 injections and Post-History Instructions

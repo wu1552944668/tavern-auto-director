@@ -89,8 +89,8 @@ export function getOrderedSheets(state: StoryTableDatabaseState): TableSheet[] {
 }
 
 /**
- * Computes the effective processed AI floor ordinal of the database for
- * sliding-window takeover and RUBY summaryProvider boundary replacement.
+ * Computes the effective processed AI floor ordinal of the database, used for the RUBY
+ * summaryProvider boundary replacement.
  * Prioritizes chronicle/summary sheet frontier when > 0, else max frontier across all sheets.
  */
 export function getEffectiveDbBoundaryOrdinal(state: StoryTableDatabaseState | null | undefined): number {
@@ -446,8 +446,8 @@ export function buildTableUpdatePrompt(params: {
   });
 
   const systemPrompt = [
-    '你是结构化剧情记忆数据库整理助手。你的唯一职责是根据最新剧情增量，输出精确的表格编辑指令以更新下方数据表。',
-    '严格遵循以下输出协议：',
+    '[System Rule]',
+    '根据最新剧情增量，输出精确的表格编辑指令以更新下方数据表，严格遵循以下输出协议：',
     '1. 仅输出一个 `<tableEdit><!-- ... --></tableEdit>` 块，不要输出任何剧情续写、闲聊或多余解释。',
     '2. 每条指令独占一行，只允许使用以下三种原生指令：',
     '   - `insertRow(tableIdx, {"0": "值0", "1": "值1", ...})` — 新增行（tableIdx 为下方表格编号 [0..N]，键为 0 基列号字符串）',

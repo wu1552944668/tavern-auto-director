@@ -62,6 +62,8 @@ import {
 } from '../core/auto-director.js';
 import {
   createDefaultState,
+  resolveDirectorSubagentTypes,
+  resolveDirectorWriterModel,
   resolvePeriodicAnalyzerConfig,
   resolvePlotPlannerConfig,
   resolveTableDatabaseConfig,
@@ -76,7 +78,9 @@ import {
   buildAnalyzerStatusSnapshot,
   clearPendingAnalyzerQueue,
   commitSubagentAnalysisResult,
+  evaluatePostCommitBackgroundWork,
   fetchAnalyzerExternalModels,
+  getBackgroundDispatchBudget,
   popAndBuildNextSubagentJob,
   rollbackAnalyzerOutput,
   runManualAnalyzerTasks,
@@ -86,8 +90,13 @@ import {
   exportActiveTableDbTemplateJson,
   getTableDatabaseStatusSnapshot,
   mutateStoryTableDbRow,
+  runExternalApiPlotPlan,
   runManualTableDbUpdate,
 } from './table-db-runner.js';
+import { buildTurnDelta, markTurnDeltaDelivered } from './turn-delta.js';
+import { appendDirectorReceipt, ensureDirectorState } from '../core/story-director.js';
+import { splitIntoInjectChunks } from '../core/prompt-assembler.js';
+import { clearAllLeases, computeServedFloorsHash } from '../core/writer-lease.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -186,6 +195,22 @@ function collectDynamicResourceDomains(): string[] {
     'https://fonts.gstatic.com',
     'https://fonts.loli.net',
     'https://gstatic.loli.net',
+    'https://*.r2.dev',
+    'https://*.r2.cloudflarestorage.com',
+    'https://*.workers.dev',
+    'https://tupian.li',
+    'https://esm.run',
+    'https://cdn.skypack.dev',
+    'https://ga.jspm.io',
+    'https://cdn.tailwindcss.com',
+    'https://cdn.staticfile.net',
+    'https://s4.zstatic.net',
+    'https://at.alicdn.com',
+    'https://fontsapi.zeoseven.com',
+    'https://*.imgckr.com',
+    'https://*.xieka.icu',
+    'https://*.jurieo.com',
+    'blob:',
   ]);
   for (const card of storage.listCards()) {
     for (const o of card.resourceOrigins ?? []) {
@@ -616,6 +641,7 @@ server.resource(
         prefersBorder: false,
         csp: {
           resourceDomains: collectDynamicResourceDomains(),
+          connectDomains: collectDynamicResourceDomains().filter((d) => d.startsWith('https://')),
         },
       },
     },
@@ -732,6 +758,7 @@ server.registerTool(
       inventory: z.array(z.union([z.string(), z.number()])).nullish(),
       activeGoals: z.array(z.union([z.string(), z.number()])).nullish(),
       summary: z.string().nullish(),
+      plotAdvance: z.string().nullish(),
       customFields: z.record(z.unknown()).nullish(),
       options: z
         .array(
@@ -999,6 +1026,45 @@ server.registerTool(
       storage.saveSession(session);
     }
 
+    // Update turn counter, writer lease bookkeeping, and optional story director receipt
+    const allTurnsAfterCommit = storyLog.readTurns(storyKey);
+    session.turnCount = allTurnsAfterCommit.length;
+    if (session.writerLease && !pendingAutoMeta) {
+      session.writerLease.turnsServed = (session.writerLease.turnsServed ?? 0) + 1;
+      session.writerLease.servedFloor = turn.index;
+      session.writerLease.servedFloorsHash = computeServedFloorsHash(allTurnsAfterCommit, turn.index);
+      session.writerLease.lastUsedAt = Date.now();
+    }
+    storage.saveSession(session);
+
+    const plotAdvanceNote = typeof args.plotAdvance === 'string' ? args.plotAdvance.trim() : '';
+    if (plotAdvanceNote) {
+      const existingDirector = storage.getStoryDirectorState(storyKey);
+      if (existingDirector || resolvePlotPlannerConfig(config.plotPlanner).enabled) {
+        storage.saveStoryDirectorState(
+          storyKey,
+          appendDirectorReceipt(ensureDirectorState(existingDirector, turn.index), {
+            floor: turn.index,
+            note: plotAdvanceNote,
+          }),
+        );
+      }
+    }
+
+    let pendingAnalysisTag = '';
+    if (!pendingAutoMeta) {
+      const activeCardForBg = activeCtx.cardId ? storage.getCard(activeCtx.cardId) : null;
+      const analyzerEval = evaluatePostCommitBackgroundWork(storage, {
+        card: activeCardForBg,
+        storyKey,
+        turns: allTurnsAfterCommit,
+      });
+      const { analyzerType } = resolveDirectorSubagentTypes(config.directorSubagentType);
+      if (analyzerEval.queuedCount > 0 && analyzerEval.subagentModel) {
+        pendingAnalysisTag = ` [PENDING_ANALYSIS:${analyzerEval.queuedCount} model=${analyzerEval.subagentModel} type=${analyzerType}]`;
+      }
+    }
+
     // Return a slim delta payload (~1 KB instead of full bootstrap) to keep conversation trajectory lean;
     // include window & storyKey identity so other open side-pane windows strictly ignore foreign deltas.
     const { statData: _omitTurnStat, ...slimCommittedTurn } = turn;
@@ -1006,7 +1072,7 @@ server.registerTool(
       content: [
         {
           type: 'text',
-          text: `Committed turn #${turn.index} (${turn.turnId}). MVU patches applied: ${mvuRes.appliedCount}.${autoRunBrakeLine}`,
+          text: `Committed turn #${turn.index} (${turn.turnId}). MVU patches applied: ${mvuRes.appliedCount}.${autoRunBrakeLine}${pendingAnalysisTag}`,
         },
       ],
       structuredContent: {
@@ -1025,27 +1091,138 @@ server.registerTool(
   },
 );
 
+const JOB_PROMPT_PART_BYTES = 20000;
+
+function formatJobPartText(chunk: string, part: number, total: number): string {
+  if (total <= 1) return chunk;
+  const footer =
+    part < total
+      ? `[Task instructions · Part ${part}/${total} — more parts follow. Fetch the next part now with story_get_state {"pullAnalyzerJob": true, "jobPart": ${part + 1}}; act on the task only after the final part.]`
+      : `[Task instructions · Part ${part}/${total} — final part. The complete task instructions are now in your context; proceed.]`;
+  return `${chunk}\n\n---\n${footer}`;
+}
+
 server.registerTool(
   'story_get_state',
   {
     title: 'Get Live RP State & MVU stat_data',
     description:
-      'Read the active character card summary, current live RP state, MVU `stat_data`, and active preset name.',
+      'Read the active character card summary, current live RP state, MVU `stat_data`, and active preset name. Supports `pullAnalyzerJob` (with optional `jobPart`), `runPlotPlan`, and `pullTurnContext` for leased writers.',
     inputSchema: {
       conversationId: z.string().optional(),
       pullAnalyzerJob: z.boolean().optional(),
+      jobPart: z.number().int().min(1).optional(),
+      runPlotPlan: z.boolean().optional(),
+      pullTurnContext: z.boolean().optional(),
     },
   },
-  async ({ conversationId, pullAnalyzerJob }) => {
-    if (pullAnalyzerJob) {
-      const popped = popAndBuildNextSubagentJob(storage);
-      if (!popped) {
+  async ({ conversationId, pullAnalyzerJob, jobPart, runPlotPlan, pullTurnContext }, { signal }) => {
+    if (runPlotPlan) {
+      const plotRes = await runExternalApiPlotPlan(storage, { signal });
+      return {
+        content: [
+          {
+            type: 'text',
+            text: plotRes.ok
+              ? `Plot plan generated: ${plotRes.summary} [PLOT_READY]`
+              : `Plot plan skipped/failed: ${plotRes.summary} [PLOT_READY]`,
+          },
+        ],
+        structuredContent: { plotPlan: plotRes },
+      };
+    }
+    if (pullTurnContext) {
+      const config = storage.getConfig();
+      const targetConvId = (conversationId && conversationId.trim()) || DEFAULT_SESSION_ID;
+      const activeCtx = storage.resolveActiveContext(targetConvId, config);
+      const card = activeCtx.cardId ? storage.getCard(activeCtx.cardId) : null;
+      const storyKey = card
+        ? resolveStoryKey(card.id, activeCtx.slotId || 'default')
+        : 'default';
+      const ownerSessionId =
+        activeCtx.isWindowBound && targetConvId !== DEFAULT_SESSION_ID ? targetConvId : DEFAULT_SESSION_ID;
+      const ownerSession = storage.getSession(ownerSessionId);
+      const delta = buildTurnDelta({
+        storage,
+        storyKey,
+        seenLorebookKeys: ownerSession.writerLease?.seenLorebookKeys ?? [],
+        sessionConversationId: ownerSessionId,
+        cardId: card?.id,
+        presetId: activeCtx.presetId,
+      });
+      if (!delta) {
         return {
-          content: [{ type: 'text', text: 'No pending background archive analysis job in queue. [REMAINING:0]' }],
+          content: [{ type: 'text', text: 'No active story turn. Do not write prose; report that the turn is not ready.' }],
+          structuredContent: { turnDelta: null },
         };
       }
+      markTurnDeltaDelivered(storage, delta, ownerSessionId);
       return {
-        content: [{ type: 'text', text: popped.systemMessage }],
+        content: [{ type: 'text', text: delta.text }],
+        structuredContent: { turnDelta: delta },
+      };
+    }
+    if (pullAnalyzerJob) {
+      const requestedPart =
+        typeof jobPart === 'number' && Number.isFinite(jobPart) ? Math.max(1, Math.floor(jobPart)) : 1;
+      if (requestedPart > 1) {
+        const shared = storage.getSession(DEFAULT_SESSION_ID);
+        const parts = shared.activeAnalyzerJobParts ?? [];
+        const active = shared.activeAnalyzerJob;
+        const budget = getBackgroundDispatchBudget(storage);
+        if (!active || parts.length === 0 || requestedPart > parts.length) {
+          const text =
+            active && parts.length > 0
+              ? `No part ${requestedPart} for the current task (it has ${parts.length} part(s)).`
+              : 'No chunked task is in progress. Call story_get_state with {"pullAnalyzerJob": true} (no jobPart) to pull a job.';
+          return {
+            content: [{ type: 'text', text }],
+            structuredContent: { analyzerJob: null, jobPart: requestedPart, jobParts: parts.length, dispatchBudget: budget },
+          };
+        }
+        return {
+          content: [{ type: 'text', text: formatJobPartText(parts[requestedPart - 1], requestedPart, parts.length) }],
+          structuredContent: {
+            analyzerJob: { jobId: active.jobId, taskKey: active.taskKey, displayName: active.displayName },
+            jobPart: requestedPart,
+            jobParts: parts.length,
+            dispatchBudget: budget,
+          },
+        };
+      }
+      const popped = popAndBuildNextSubagentJob(storage);
+      if (!popped) {
+        const budget = getBackgroundDispatchBudget(storage);
+        const text =
+          budget.exhausted && budget.queued > 0
+            ? `This turn's background dispatch budget is spent (${budget.used}/${budget.limit}); ${budget.queued} job(s) stay queued for the next turn. [REMAINING:${budget.queued}] [BUDGET_EXHAUSTED]`
+            : 'No pending background archive analysis job in queue. [REMAINING:0]';
+        return {
+          content: [{ type: 'text', text }],
+          structuredContent: {
+            analyzerJob: null,
+            remainingAfterPop: budget.exhausted ? budget.queued : 0,
+            dispatchBudget: budget,
+          },
+        };
+      }
+      const parts = splitIntoInjectChunks(popped.systemMessage, JOB_PROMPT_PART_BYTES);
+      const jobSession = storage.getSession(DEFAULT_SESSION_ID);
+      jobSession.activeAnalyzerJobParts = parts.length > 1 ? parts : undefined;
+      storage.saveSession(jobSession);
+      return {
+        content: [{ type: 'text', text: formatJobPartText(parts[0] ?? popped.systemMessage, 1, parts.length) }],
+        structuredContent: {
+          analyzerJob: {
+            jobId: popped.job.jobId,
+            taskKey: popped.job.taskKey,
+            displayName: popped.job.displayName,
+            remainingAfterPop: popped.remainingAfterPop,
+          },
+          jobPart: 1,
+          jobParts: parts.length,
+          dispatchBudget: getBackgroundDispatchBudget(storage),
+        },
       };
     }
     const config = storage.getConfig();
@@ -1103,17 +1280,46 @@ server.registerTool(
   },
   async (args) => {
     if (args.analysisCommit) {
+      const activeJobBeforeCommit = storage.getSession(DEFAULT_SESSION_ID).activeAnalyzerJob;
       const committed = commitSubagentAnalysisResult(storage, args.analysisCommit);
+      const isPlotCommit = committed.jobKind === 'plot_plan';
+      const afterCommit = storage.getSession(DEFAULT_SESSION_ID);
+      if (afterCommit.activeAnalyzerJobParts) {
+        afterCommit.activeAnalyzerJobParts = undefined;
+        storage.saveSession(afterCommit);
+      }
+      if (isPlotCommit && committed.ok) {
+        const leaseSession = storage.getSession(DEFAULT_SESSION_ID);
+        if (leaseSession.plannerLease) {
+          leaseSession.plannerLease.turnsServed = (leaseSession.plannerLease.turnsServed ?? 0) + 1;
+          leaseSession.plannerLease.lastUsedAt = Date.now();
+          const ctx = activeJobBeforeCommit?.plannerContext;
+          if (ctx) {
+            leaseSession.plannerLease.seenLorebookKeys = ctx.seenEntries;
+            leaseSession.plannerLease.plannerPromptDigests = ctx.digests;
+            leaseSession.plannerLease.servedFloor = ctx.lastTurnIndex;
+          }
+          storage.saveSession(leaseSession);
+        }
+      }
+      const budget = getBackgroundDispatchBudget(storage);
+      const budgetTag = !isPlotCommit && budget.exhausted && budget.queued > 0 ? ' [BUDGET_EXHAUSTED]' : '';
       return {
         content: [
           {
             type: 'text',
-            text: committed.ok
-              ? `✓ 已提交后台任务 ${args.analysisCommit.jobId} [REMAINING:${committed.remainingCount}]`
-              : `✗ 后台任务提交失败：${committed.reason ?? 'unknown'}`,
+            text: isPlotCommit
+              ? committed.ok
+                ? `Plot plan saved: ${committed.displayName ?? '剧情导演'} [PLOT_READY]`
+                : committed.retryable
+                  ? `Plot plan failed: ${committed.reason ?? 'unknown error'}. Fix the problem (one valid <director>...</director> block with 本轮推进; a stalled 短期目标 must be rewritten, not repeated) and submit the same jobId again; do not reply [PLOT_READY] until it is saved.`
+                  : `Plot plan failed: ${committed.reason ?? 'unknown error'} [PLOT_READY]`
+              : committed.ok
+                ? `Archive analysis saved: ${committed.displayName ?? committed.outputKey ?? 'done'} [REMAINING:${committed.remainingCount}]${budgetTag}`
+                : `Archive analysis failed: ${committed.reason ?? 'unknown error'} [REMAINING:${committed.remainingCount}]${budgetTag}`,
           },
         ],
-        structuredContent: { analysisCommit: committed },
+        structuredContent: { analysisCommit: committed, dispatchBudget: budget },
         ...(committed.ok ? {} : { isError: true }),
       };
     }
@@ -3568,6 +3774,11 @@ registerAppAction(
       statelessPerTurn: z.boolean().optional(),
       directorMode: z.boolean().optional(),
       directorSubagentType: z.enum(['story-writer', 'self']).optional(),
+      writerModel: z.enum(['flash', 'flash_lite', 'pro', 'inherit']).optional(),
+      writerLeaseMaxTurns: z.number().int().min(0).max(200).optional(),
+      writerLeaseMaxContextTokens: z.number().int().min(0).max(1_000_000).optional(),
+      plannerLeaseMaxTurns: z.number().int().min(0).max(200).optional(),
+      plannerLeaseMaxContextTokens: z.number().int().min(0).max(1_000_000).optional(),
       autoDirectorModel: z.enum(['inherit', 'flash_lite', 'flash', 'pro']).optional(),
       autoDirectorDefaults: z
         .object({
@@ -3655,6 +3866,19 @@ registerAppAction(
         ...prev.promptPadding,
         ...patch.promptPadding,
       });
+    }
+    if (patch.writerModel !== undefined) {
+      mergedPatch.writerModel = resolveDirectorWriterModel(patch.writerModel);
+    }
+    if (patch.directorMode === false) {
+      const sharedForLease = storage.getSession(DEFAULT_SESSION_ID);
+      clearAllLeases(sharedForLease);
+      storage.saveSession(sharedForLease);
+      if (isPerWindow && convId) {
+        const winForLease = storage.getSession(convId);
+        clearAllLeases(winForLease);
+        storage.saveSession(winForLease);
+      }
     }
     if (patch.autoDirectorDefaults) {
       mergedPatch.autoDirectorDefaults = {
@@ -5411,20 +5635,23 @@ registerAppAction(
 registerAppAction(
   'story_app_get_table_db_status',
   {
-    title: 'Get Structured Memory Database & QRF Plot Planner Status',
+    title: 'Get Structured Memory Database, Story Director & Periodic Analyzer Status',
     inputSchema: {},
     _meta: APP_ONLY_META,
   },
   async () => ({
     content: [{ type: 'text', text: 'table db status loaded' }],
-    structuredContent: { tableDbStatus: getTableDatabaseStatusSnapshot(storage) },
+    structuredContent: {
+      tableDbStatus: getTableDatabaseStatusSnapshot(storage),
+      analyzerStatus: buildAnalyzerStatusSnapshot(storage),
+    },
   }),
 );
 
 registerAppAction(
   'story_app_update_table_db_config',
   {
-    title: 'Update Structured Memory Database & QRF Plot Planner Config',
+    title: 'Update Structured Memory Database & Story Director Config',
     inputSchema: {
       tableDatabase: z
         .object({
@@ -5446,7 +5673,14 @@ registerAppAction(
           includeTableDbContext: z.boolean().optional(),
           enableChronicleRecall: z.boolean().optional(),
           customPrompt: z.string().optional(),
+          subagentModel: z.enum(['flash', 'flash_lite', 'pro', 'inherit']).optional(),
           externalModelOverride: z.string().optional(),
+          interval: z.number().int().min(1).max(200).optional(),
+          adaptive: z.boolean().optional(),
+          maxInterval: z.number().int().min(2).max(60).optional(),
+          retryLimit: z.number().int().min(0).max(5).optional(),
+          minSpacing: z.number().int().min(0).max(60).optional(),
+          stallFloors: z.number().int().min(0).max(200).optional(),
         })
         .optional(),
       enableDirectorMode: z.boolean().optional(),

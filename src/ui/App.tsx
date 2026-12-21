@@ -242,6 +242,7 @@ interface TavernConfig {
   visibleFloorLimit?: number;
   memoryPlugin?: MemoryPluginConfig;
   writerCommitMode?: WriterCommitMode;
+  writerLeaseMaxTurns?: number;
   sensitiveWordFilter?: SensitiveWordFilterConfig;
   promptPadding?: PromptPaddingConfig;
 }
@@ -4775,7 +4776,7 @@ export function AppView() {
                       className={`btn btn-xs ${memorySubTab === 'plot_planner' ? 'btn-primary' : ''}`}
                       onClick={() => setMemorySubTab('plot_planner')}
                     >
-                      🧭 剧情预规划{data.tableDbStatus?.plotPlanner?.enabled ? ' ●' : ''}
+                      🎬 定时剧情导演{data.tableDbStatus?.plotPlanner?.enabled ? ' ●' : ''}
                     </button>
                     <button
                       className={`btn btn-xs ${memorySubTab === 'analyzer' ? 'btn-primary' : ''}`}
@@ -5555,6 +5556,29 @@ export function AppView() {
                   >
                     <option value="plain_text_stop_hook">零工具纯文本（推荐）</option>
                     <option value="mcp_tool">传统 MCP 工具提交</option>
+                  </select>
+                </div>
+                <div className="row" style={{ alignItems: 'center', gap: 8 }}>
+                  <div style={{ flex: 1 }}>
+                    <div style={{ fontSize: 12 }}>♻️ 写手子智能体跨轮复用（租约上限）</div>
+                    <div className="muted" style={{ fontSize: 11 }}>
+                      普通 RP 写手跨轮复用可大幅节省输入 Token 并加快响应；满轮数、上下文超 100k、或切卡/改档/回滚时自动销毁换新
+                    </div>
+                  </div>
+                  <select
+                    className="input"
+                    style={{ width: 150, flexShrink: 0 }}
+                    value={String(data.config.writerLeaseMaxTurns ?? 8)}
+                    onChange={(e) =>
+                      callTool('story_app_update_config', {
+                        writerLeaseMaxTurns: Number(e.target.value),
+                      })
+                    }
+                  >
+                    <option value="8">每 8 轮换新（默认）</option>
+                    <option value="15">每 15 轮换新</option>
+                    <option value="0">不限轮数（按上下文）</option>
+                    <option value="1">关闭（每轮新建）</option>
                   </select>
                 </div>
                 <SensitiveFilterSettings
