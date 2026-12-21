@@ -429,6 +429,7 @@ export function AppView() {
   const [editingSummaryTurnId, setEditingSummaryTurnId] = useState<string | null>(null);
   const [editingSummaryDraft, setEditingSummaryDraft] = useState<string>('');
   const [showAutoDirector, setShowAutoDirector] = useState<boolean>(false);
+  const [cardDragActive, setCardDragActive] = useState<boolean>(false);
   const [memorySubTab, setMemorySubTab] = useState<'summary' | 'table_db' | 'plot_planner' | 'analyzer'>('summary');
   const [liveTask, setLiveTask] = useState<BackgroundTaskStatus | null>(null);
   const [nowTick, setNowTick] = useState<number>(() => Date.now());
@@ -967,37 +968,59 @@ export function AppView() {
     }
   }
 
+  async function importCardFiles(files: File[]) {
+    const valid = files.filter((f) => /\.(png|json)$/i.test(f.name));
+    if (valid.length === 0) {
+      setStatusMsg('请拖入或选择 .png / .json 格式的角色卡文件');
+      return;
+    }
+    let importedCount = 0;
+    const errors: string[] = [];
+    for (let i = 0; i < valid.length; i++) {
+      const file = valid[i];
+      const prefix = valid.length > 1 ? `[${i + 1}/${valid.length}] ` : '';
+      setStatusMsg(`${prefix}正在解析角色卡 ${file.name}...`);
+      try {
+        const isPng = file.name.toLowerCase().endsWith('.png');
+        let jsonText: string;
+        let avatarDataUrl: string | undefined;
+        if (isPng) {
+          const unpacked = await unpackCharacterCardPng(file);
+          jsonText = unpacked.jsonText;
+          avatarDataUrl = unpacked.avatarDataUrl;
+        } else {
+          jsonText = await file.text();
+          JSON.parse(jsonText);
+        }
+        const staged = await stageUploadText(jsonText, `角色卡 ${file.name}`);
+        if (!staged) continue;
+        setStatusMsg(`${prefix}正在保存角色卡 ${file.name}...`);
+        const ok = await callTool('story_app_import_card', {
+          filename: file.name,
+          ...staged,
+          avatarDataUrl,
+          isPng: false,
+          setActive: i === valid.length - 1,
+        });
+        if (ok) importedCount += 1;
+      } catch (err) {
+        errors.push(`${file.name}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    if (errors.length > 0) {
+      setStatusMsg(`已导入 ${importedCount} 张，失败 ${errors.length} 张：${errors[0]}`);
+    } else if (importedCount === 1) {
+      setStatusMsg(`已导入并启用角色卡: ${valid[0].name}`);
+    } else if (importedCount > 1) {
+      setStatusMsg(`已批量导入 ${importedCount} 张角色卡（当前激活：${valid[valid.length - 1].name}）`);
+    }
+  }
+
   async function handleCardUpload(e: React.ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    setStatusMsg(`正在解析角色卡 ${file.name}...`);
+    const list = e.target.files ? Array.from(e.target.files) : [];
+    if (list.length === 0) return;
     try {
-      const isPng = file.name.toLowerCase().endsWith('.png');
-      let jsonText: string;
-      let avatarDataUrl: string | undefined;
-      if (isPng) {
-        const unpacked = await unpackCharacterCardPng(file);
-        jsonText = unpacked.jsonText;
-        avatarDataUrl = unpacked.avatarDataUrl;
-      } else {
-        jsonText = await file.text();
-        JSON.parse(jsonText);
-      }
-      const staged = await stageUploadText(jsonText, `角色卡 ${file.name}`);
-      if (!staged) return;
-      setStatusMsg(`正在保存角色卡 ${file.name}...`);
-      const ok = await callTool('story_app_import_card', {
-        filename: file.name,
-        ...staged,
-        avatarDataUrl,
-        isPng: false,
-        setActive: true,
-      });
-      if (ok) {
-        setStatusMsg(`已导入并启用角色卡: ${file.name}`);
-      }
-    } catch (err) {
-      setStatusMsg(`导入角色卡失败: ${err instanceof Error ? err.message : String(err)}`);
+      await importCardFiles(list);
     } finally {
       e.target.value = '';
     }
@@ -3456,13 +3479,65 @@ export function AppView() {
             />
           )}
           {tab === 'cards' && (
-            <div className="card-box">
+            <div
+              className="card-box"
+              style={
+                cardDragActive
+                  ? {
+                      borderColor: 'rgba(201, 168, 108, 0.85)',
+                      boxShadow: 'inset 0 0 0 2px rgba(201, 168, 108, 0.35)',
+                    }
+                  : undefined
+              }
+              onDragEnter={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                setCardDragActive(true);
+              }}
+              onDragOver={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                if (!cardDragActive) setCardDragActive(true);
+              }}
+              onDragLeave={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                  setCardDragActive(false);
+                }
+              }}
+              onDrop={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                setCardDragActive(false);
+                const dropped = Array.from(e.dataTransfer?.files ?? []);
+                if (dropped.length > 0) {
+                  void importCardFiles(dropped);
+                }
+              }}
+            >
               <div className="row">
                 <strong>角色卡库（PNG V2/V3 & JSON）</strong>
-                <label className="btn btn-primary">
+                <label className="btn btn-primary" title="点击选择（支持多选）或直接将 .png / .json 角色卡拖入下方区域">
                   + 导入
-                  <input type="file" accept=".png,.json" hidden onChange={handleCardUpload} />
+                  <input type="file" accept=".png,.json" multiple hidden onChange={handleCardUpload} />
                 </label>
+              </div>
+              <div
+                style={{
+                  border: `1px dashed ${cardDragActive ? 'rgba(201, 168, 108, 0.85)' : 'var(--ink-border)'}`,
+                  borderRadius: 4,
+                  padding: '6px 10px',
+                  textAlign: 'center',
+                  fontSize: 11.5,
+                  color: cardDragActive ? '#f3e2bc' : 'var(--ink-text-muted)',
+                  background: cardDragActive ? 'rgba(201, 168, 108, 0.14)' : 'rgba(255, 255, 255, 0.02)',
+                  transition: 'all 0.15s ease',
+                }}
+              >
+                {cardDragActive
+                  ? '📥 松开鼠标即可导入角色卡（支持多张 .png / .json）'
+                  : '📥 支持直接将本地 .png / .json 角色卡拖入此页导入（可一次拖入多张）'}
               </div>
               <div className="muted">
                 💡 新建对话时在输入框下方的 Agent 选择器中切换至{' '}
