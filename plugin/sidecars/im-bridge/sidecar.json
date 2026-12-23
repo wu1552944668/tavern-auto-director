@@ -1,0 +1,7 @@
+{
+  "display_name": "TavernInAGY IM Bridge",
+  "description": "Background bidirectional bridge between Telegram/Feishu/Discord/Matrix and TavernInAGY RP sessions via agentapi.",
+  "command": "node",
+  "args": ["../../dist/agy/im-bridge-sidecar.js"],
+  "restart_policy": "on-failure"
+}

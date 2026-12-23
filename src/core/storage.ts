@@ -11,6 +11,8 @@ import {
   createDefaultState,
   type CharacterCard,
   type DispatchTicket,
+  type ImBridgeRuntimeState,
+  type ImBridgeSecrets,
   type Lorebook,
   type PendingForkContext,
   type PeriodicAnalyzerSecrets,
@@ -776,6 +778,59 @@ export class TavernStorage {
       }
     }
     return removed;
+  }
+
+  // --- External IM Secrets (isolated from config.json & UI bootstrap payloads) ---
+  getImSecrets(): ImBridgeSecrets {
+    const saved = readJsonSafe<ImBridgeSecrets>(this.subPath('im-secrets.json'));
+    return saved && typeof saved === 'object' ? saved : {};
+  }
+
+  saveImSecrets(patch: Partial<ImBridgeSecrets>): ImBridgeSecrets {
+    const current = this.getImSecrets();
+    const merged: ImBridgeSecrets = { ...current };
+    if ('telegramBotToken' in patch) {
+      const v = (patch.telegramBotToken ?? '').trim();
+      if (v) merged.telegramBotToken = v;
+      else delete merged.telegramBotToken;
+    }
+    if ('feishuAppSecret' in patch) {
+      const v = (patch.feishuAppSecret ?? '').trim();
+      if (v) merged.feishuAppSecret = v;
+      else delete merged.feishuAppSecret;
+    }
+    if ('discordBotToken' in patch) {
+      const v = (patch.discordBotToken ?? '').trim();
+      if (v) merged.discordBotToken = v;
+      else delete merged.discordBotToken;
+    }
+    if ('matrixAccessToken' in patch) {
+      const v = (patch.matrixAccessToken ?? '').trim();
+      if (v) merged.matrixAccessToken = v;
+      else delete merged.matrixAccessToken;
+    }
+    const target = this.subPath('im-secrets.json');
+    writeJsonAtomic(target, merged);
+    try {
+      fs.chmodSync(target, 0o600);
+    } catch {
+      // chmod is best-effort on Windows
+    }
+    return merged;
+  }
+
+  // --- External IM Runtime State (heartbeats, dedupe, queue, delivery receipts) ---
+  getImRuntime(): ImBridgeRuntimeState {
+    const saved = readJsonSafe<ImBridgeRuntimeState>(this.subPath('im-runtime.json'));
+    return saved && typeof saved === 'object' ? saved : {};
+  }
+
+  updateImRuntime(
+    updater: (current: ImBridgeRuntimeState) => ImBridgeRuntimeState,
+  ): ImBridgeRuntimeState {
+    const next = updater(this.getImRuntime());
+    writeJsonAtomic(this.subPath('im-runtime.json'), next);
+    return next;
   }
 
   // --- Session Runtime ---

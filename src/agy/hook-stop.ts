@@ -8,6 +8,7 @@ import { closeDanglingCotTags } from '../core/regex-engine.js';
 import { computeServedFloorsHash } from '../core/writer-lease.js';
 import { evaluatePostCommitBackgroundWork } from './analyzer-runner.js';
 import { resolveDirectorSubagentTypes } from '../core/types.js';
+import { dispatchImTurnOutput } from './im-dispatcher.js';
 
 export interface StopHookInput {
   conversationId?: string;
@@ -174,6 +175,35 @@ export async function handleStopHook(
     storyKey,
     turns: allTurnsAfterCommit,
   });
+  const backgroundPending =
+    analyzerEval.queuedCount > 0 && analyzerEval.tableDbCount + analyzerEval.rubyCount > 0
+      ? { tableDb: analyzerEval.tableDbCount, ruby: analyzerEval.rubyCount }
+      : undefined;
+  const globalSharedForIm = targetConvId === 'default' ? parentSession : storage.getSession('default');
+  const turnSource = parentSession.lastTurnSource ?? globalSharedForIm.lastTurnSource ?? 'ui';
+  const turnImTarget = parentSession.lastTurnImTarget ?? globalSharedForIm.lastTurnImTarget;
+  // Clear one-shot IM turn origin after capturing
+  if (parentSession.lastTurnSource || parentSession.lastTurnImTarget) {
+    parentSession.lastTurnSource = undefined;
+    parentSession.lastTurnImTarget = undefined;
+    storage.saveSession(parentSession);
+  }
+  if (targetConvId !== 'default' && (globalSharedForIm.lastTurnSource || globalSharedForIm.lastTurnImTarget)) {
+    globalSharedForIm.lastTurnSource = undefined;
+    globalSharedForIm.lastTurnImTarget = undefined;
+    storage.saveSession(globalSharedForIm);
+  }
+  // Fire outbound IM push (await best-effort with short timeout so hook process exits cleanly after delivery)
+  await dispatchImTurnOutput(storage, {
+    turn: committedTurn,
+    charName: activeCard?.name,
+    userName: config.userName,
+    avatarDataUrl: activeCard?.avatarDataUrl,
+    turnSource,
+    turnImTarget,
+    ...(backgroundPending ? { backgroundPending } : {}),
+  }).catch(() => undefined);
+
   const { analyzerType } = resolveDirectorSubagentTypes(config.directorSubagentType);
   const pendingTag =
     analyzerEval.queuedCount > 0 && analyzerEval.subagentModel

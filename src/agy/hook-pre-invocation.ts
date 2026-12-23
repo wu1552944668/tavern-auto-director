@@ -232,6 +232,11 @@ export function handlePreInvocation(
       storage.saveSession(session);
       if (convId !== 'default') {
         storage.removeWindowBinding(convId);
+        const sharedOnUnbind = storage.getSession('default');
+        if (sharedOnUnbind.activeRpConversationId === convId) {
+          sharedOnUnbind.activeRpConversationId = undefined;
+          storage.saveSession(sharedOnUnbind);
+        }
       }
     } else {
       session.rpModeActive = true;
@@ -244,12 +249,13 @@ export function handlePreInvocation(
           slotId: config.activeChatSlots?.[config.activeCardId] || 'default',
         });
       }
-      // Record most recently /rp-activated window for auto-binding story_open_panel,
+      // Record most recently /rp-activated window for auto-binding story_open_panel and IM Sidecar,
       // and clear any orphaned side-pane staged input left behind from an unbound window
       const sharedOnBind = convId === 'default' ? session : storage.getSession('default');
       if (convId !== 'default') {
         sharedOnBind.lastRpActivatedConversationId = convId;
         sharedOnBind.lastRpActivatedAt = Date.now();
+        sharedOnBind.activeRpConversationId = convId;
       }
       if (sharedOnBind.stagedSidePaneInput || sharedOnBind.stagedSidePaneInputAt) {
         sharedOnBind.stagedSidePaneInput = undefined;

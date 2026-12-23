@@ -291,6 +291,8 @@ export interface StoryTurn {
   /** Speaker at the time of the turn. Older logs use the pre-migration name. */
   userName?: string;
   narrative: string;
+  /** Optional regex-beautified display narrative */
+  displayNarrative?: string;
   thought?: string;
   /** Per-turn concise plot summary (~200 chars) used when this floor falls outside the full-prose window */
   memorySummary?: string;
@@ -303,6 +305,7 @@ export interface StoryTurn {
   };
   /** Per-floor MVU stat_data snapshot for exact rollback on Swipe/Re-roll */
   statData?: Record<string, unknown>;
+  statDataReplaced?: boolean;
   options?: Array<{ label: string; category: string; text: string }>;
   /** Auto-Director metadata (displayed as side-pane badges; never echoed with prose in main chat) */
   isAutoTurn?: boolean;
@@ -706,6 +709,7 @@ export interface SessionRuntime {
   /** Real user input staged by the side-pane reader so the main chat only receives a minimal floor-trigger signal */
   stagedSidePaneInput?: string;
   stagedSidePaneInputAt?: number;
+  stagedSubmissionId?: string;
   /** Fallback user message captured by PreInvocation in case story_commit_turn omits userMessage */
   lastUserInputForCommit?: string;
   lastTurnPersona?: { storyKey: string; userName: string; userPersona: string; startedAt: number };
@@ -771,6 +775,12 @@ export interface SessionRuntime {
   writerTurnBinding?: { turnId: string; rootConversationId?: string; requiresDelta?: boolean };
   /** Monotonic epoch incremented on slot/card switch or rollback to invalidate stale leases */
   storyContextEpoch?: number;
+  /** Most recently `/rp`-bound Antigravity conversationId so external IM Sidecar can invoke `agentapi send-message` */
+  activeRpConversationId?: string;
+  /** Origin of the currently staged/dispatched turn ('im' | 'ui' | 'chat') */
+  lastTurnSource?: 'im' | 'ui' | 'chat';
+  /** IM target that triggered the current/pending turn (for reply-to-origin routing & onlyReplyToImTurns) */
+  lastTurnImTarget?: ImTargetRef;
   /** Interactive Director Console conversation history (strictly isolated from story floors & main chat) */
   directorChat?: DirectorChatMessage[];
   /** Per-window selected story tone chips (inspired by ST-Director-Planner) */
@@ -913,6 +923,333 @@ export interface TavernConfig {
   periodicAnalyzer?: PeriodicAnalyzerConfig;
   /** Pre-generation QRF plot planner configuration */
   plotPlanner?: PlotPlannerConfig;
+  /** External IM two-way bridge configuration (non-secret settings; secrets live in im-secrets.json) */
+  imBridge?: ImBridgeConfig;
+}
+
+export type ImProvider = 'telegram' | 'feishu' | 'discord' | 'matrix';
+export type ImInboundMode = 'auto' | 'sidecar' | 'relay' | 'outbound_only';
+export type ImOutputContentMode = 'clean' | 'raw' | 'summary';
+export type ImStatsDetailLevel = 'mvu' | 'basic';
+export type ImDiscordDisplayStyle = 'prose' | 'embed' | 'plain';
+
+export interface ImOutputFormatConfig {
+  mode: ImOutputContentMode;
+  includeThinking: boolean;
+  includeHeader: boolean;
+  includeStats: boolean;
+  statsDetail?: ImStatsDetailLevel;
+  includeOptions: boolean;
+  includeSummary: boolean;
+  stripHtmlWidgets: boolean;
+  stripCustomTags: boolean;
+  maxChunkChars: number;
+}
+
+export interface ImTelegramConfig {
+  apiBaseUrl: string;
+  defaultChatId: string;
+  allowedChatIds: string[];
+  pollTimeoutSec?: number;
+}
+
+export interface ImFeishuConfig {
+  domain: 'feishu' | 'lark';
+  appId: string;
+  defaultChatId: string;
+  defaultReceiveIdType?: 'chat_id' | 'open_id';
+  allowedChatIds: string[];
+}
+
+export interface ImDiscordConfig {
+  apiBaseUrl: string;
+  gatewayUrl?: string;
+  defaultChannelId: string;
+  allowedChannelIds: string[];
+  allowedUserIds: string[];
+  displayStyle?: ImDiscordDisplayStyle;
+  useEmbeds?: boolean;
+  quoteDialogue?: boolean;
+  spoilerThinking?: boolean;
+  attachAvatar?: boolean;
+  enableButtons?: boolean;
+  enableTypingFeedback?: boolean;
+  embedColor?: number;
+}
+
+export interface ImMatrixConfig {
+  homeserverUrl: string;
+  botUserId?: string;
+  defaultRoomId: string;
+  allowedRoomIds: string[];
+  allowedSenderIds: string[];
+  syncTimeoutMs?: number;
+}
+
+export interface ImBridgeConfig {
+  enabled: boolean;
+  provider: ImProvider;
+  inboundMode: ImInboundMode;
+  inboundEnabled: boolean;
+  outboundEnabled: boolean;
+  onlyReplyToImTurns: boolean;
+  processOutput?: boolean;
+  outputFormat: ImOutputFormatConfig;
+  telegram: ImTelegramConfig;
+  feishu: ImFeishuConfig;
+  discord: ImDiscordConfig;
+  matrix: ImMatrixConfig;
+}
+
+export interface ImBridgeSecrets {
+  telegramBotToken?: string;
+  feishuAppSecret?: string;
+  discordBotToken?: string;
+  matrixAccessToken?: string;
+}
+
+export interface ImTargetRef {
+  provider: ImProvider;
+  chatId: string;
+  receiveIdType?: 'chat_id' | 'open_id';
+  replyToMessageId?: string;
+}
+
+export interface ImInboundAttachment {
+  fileId: string;
+  fileName: string;
+  mimeType?: string;
+  fileSize?: number;
+}
+
+export interface ImQueuedInboundMessage {
+  id: string;
+  provider: ImProvider;
+  chatId: string;
+  receiveIdType?: 'chat_id' | 'open_id';
+  senderId?: string;
+  senderName?: string;
+  messageId: string;
+  text: string;
+  attachment?: ImInboundAttachment;
+  receivedAt: number;
+}
+
+export interface ImProcessProgressState {
+  provider: ImProvider;
+  chatId: string;
+  receiveIdType?: 'chat_id' | 'open_id';
+  messageId?: string;
+  editable: boolean;
+  stage: 'started' | 'planning' | 'background' | 'background_done';
+  text: string;
+  noteText?: string;
+  floor?: number;
+  background?: { tableDb: number; ruby: number };
+  updatedAt: number;
+}
+
+export interface ImBridgeRuntimeState {
+  sidecarHeartbeatAt?: number;
+  sidecarPid?: number;
+  relayHeartbeatAt?: number;
+  activeInboundOwner?: 'sidecar' | 'relay' | 'none';
+  connectionState?: 'idle' | 'connecting' | 'connected' | 'error';
+  connectionError?: string;
+  telegramLastUpdateId?: number;
+  matrixNextBatch?: string;
+  processedMessageIds?: string[];
+  pendingQueue?: ImQueuedInboundMessage[];
+  lastInboundAt?: number;
+  lastInboundPreview?: string;
+  lastOutboundAt?: number;
+  lastOutboundStatus?: 'ok' | 'error' | 'skipped';
+  lastOutboundDetail?: string;
+  lastOutboundTurnId?: string;
+  lastOutboundChunks?: number;
+  progress?: ImProcessProgressState;
+  progressBackgroundDoneAt?: number;
+}
+
+export function createDefaultImOutputFormat(): ImOutputFormatConfig {
+  return {
+    mode: 'clean',
+    includeThinking: false,
+    includeHeader: true,
+    includeStats: false,
+    statsDetail: 'mvu',
+    includeOptions: true,
+    includeSummary: false,
+    stripHtmlWidgets: true,
+    stripCustomTags: true,
+    maxChunkChars: 3800,
+  };
+}
+
+export function createDefaultImBridgeConfig(): ImBridgeConfig {
+  return {
+    enabled: false,
+    provider: 'telegram',
+    inboundMode: 'auto',
+    inboundEnabled: true,
+    outboundEnabled: true,
+    onlyReplyToImTurns: false,
+    processOutput: true,
+    outputFormat: createDefaultImOutputFormat(),
+    telegram: {
+      apiBaseUrl: 'https://api.telegram.org',
+      defaultChatId: '',
+      allowedChatIds: [],
+      pollTimeoutSec: 25,
+    },
+    feishu: {
+      domain: 'feishu',
+      appId: '',
+      defaultChatId: '',
+      defaultReceiveIdType: 'chat_id',
+      allowedChatIds: [],
+    },
+    discord: {
+      apiBaseUrl: 'https://discord.com/api/v10',
+      gatewayUrl: '',
+      defaultChannelId: '',
+      allowedChannelIds: [],
+      allowedUserIds: [],
+      displayStyle: 'prose',
+      useEmbeds: false,
+      quoteDialogue: true,
+      spoilerThinking: true,
+      attachAvatar: true,
+      enableButtons: true,
+      enableTypingFeedback: true,
+      embedColor: 0xc9a26b,
+    },
+    matrix: {
+      homeserverUrl: 'https://matrix.org',
+      botUserId: '',
+      defaultRoomId: '',
+      allowedRoomIds: [],
+      allowedSenderIds: [],
+      syncTimeoutMs: 25_000,
+    },
+  };
+}
+
+export function resolveImBridgeConfig(partial?: Partial<ImBridgeConfig>): ImBridgeConfig {
+  const def = createDefaultImBridgeConfig();
+  if (!partial) return def;
+  const rawMaxChunk = partial.outputFormat?.maxChunkChars;
+  const maxChunkChars =
+    typeof rawMaxChunk === 'number' && Number.isFinite(rawMaxChunk)
+      ? Math.max(500, Math.min(4096, Math.round(rawMaxChunk)))
+      : def.outputFormat.maxChunkChars;
+  const rawPollTimeout = partial.telegram?.pollTimeoutSec;
+  const pollTimeoutSec =
+    typeof rawPollTimeout === 'number' && Number.isFinite(rawPollTimeout)
+      ? Math.max(5, Math.min(50, Math.round(rawPollTimeout)))
+      : def.telegram.pollTimeoutSec;
+  const rawSyncTimeout = partial.matrix?.syncTimeoutMs;
+  const syncTimeoutMs =
+    typeof rawSyncTimeout === 'number' && Number.isFinite(rawSyncTimeout)
+      ? Math.max(5_000, Math.min(50_000, Math.round(rawSyncTimeout)))
+      : def.matrix.syncTimeoutMs;
+  const provider: ImProvider =
+    partial.provider === 'feishu' ||
+    partial.provider === 'discord' ||
+    partial.provider === 'matrix'
+      ? partial.provider
+      : 'telegram';
+  return {
+    enabled: Boolean(partial.enabled),
+    provider,
+    inboundMode:
+      partial.inboundMode === 'sidecar' ||
+      partial.inboundMode === 'relay' ||
+      partial.inboundMode === 'outbound_only'
+        ? partial.inboundMode
+        : 'auto',
+    inboundEnabled: partial.inboundEnabled ?? def.inboundEnabled,
+    outboundEnabled: partial.outboundEnabled ?? def.outboundEnabled,
+    onlyReplyToImTurns: Boolean(partial.onlyReplyToImTurns),
+    processOutput: partial.processOutput ?? def.processOutput,
+    outputFormat: {
+      mode:
+        partial.outputFormat?.mode === 'raw' || partial.outputFormat?.mode === 'summary'
+          ? partial.outputFormat.mode
+          : 'clean',
+      includeThinking: Boolean(partial.outputFormat?.includeThinking),
+      includeHeader: partial.outputFormat?.includeHeader ?? def.outputFormat.includeHeader,
+      includeStats: Boolean(partial.outputFormat?.includeStats),
+      statsDetail: partial.outputFormat?.statsDetail === 'basic' ? 'basic' : 'mvu',
+      includeOptions: partial.outputFormat?.includeOptions ?? def.outputFormat.includeOptions,
+      includeSummary: Boolean(partial.outputFormat?.includeSummary),
+      stripHtmlWidgets: partial.outputFormat?.stripHtmlWidgets ?? def.outputFormat.stripHtmlWidgets,
+      stripCustomTags: partial.outputFormat?.stripCustomTags ?? def.outputFormat.stripCustomTags,
+      maxChunkChars,
+    },
+    telegram: {
+      apiBaseUrl: (partial.telegram?.apiBaseUrl || def.telegram.apiBaseUrl).trim().replace(/\/+$/, ''),
+      defaultChatId: (partial.telegram?.defaultChatId ?? '').trim(),
+      allowedChatIds: Array.isArray(partial.telegram?.allowedChatIds)
+        ? partial.telegram.allowedChatIds.map((id) => String(id).trim()).filter(Boolean)
+        : [],
+      pollTimeoutSec,
+    },
+    feishu: {
+      domain: partial.feishu?.domain === 'lark' ? 'lark' : 'feishu',
+      appId: (partial.feishu?.appId ?? '').trim(),
+      defaultChatId: (partial.feishu?.defaultChatId ?? '').trim(),
+      defaultReceiveIdType: partial.feishu?.defaultReceiveIdType === 'open_id' ? 'open_id' : 'chat_id',
+      allowedChatIds: Array.isArray(partial.feishu?.allowedChatIds)
+        ? partial.feishu.allowedChatIds.map((id) => String(id).trim()).filter(Boolean)
+        : [],
+    },
+    discord: (() => {
+      const explicitStyle = partial.discord?.displayStyle;
+      const displayStyle: ImDiscordDisplayStyle =
+        explicitStyle === 'prose' || explicitStyle === 'embed' || explicitStyle === 'plain'
+          ? explicitStyle
+          : partial.discord?.useEmbeds === true
+            ? 'embed'
+            : partial.discord?.useEmbeds === false
+              ? 'plain'
+              : def.discord.displayStyle!;
+      return {
+        apiBaseUrl: (partial.discord?.apiBaseUrl || def.discord.apiBaseUrl).trim().replace(/\/+$/, ''),
+        gatewayUrl: (partial.discord?.gatewayUrl ?? '').trim(),
+        defaultChannelId: (partial.discord?.defaultChannelId ?? '').trim(),
+        allowedChannelIds: Array.isArray(partial.discord?.allowedChannelIds)
+          ? partial.discord.allowedChannelIds.map((id) => String(id).trim()).filter(Boolean)
+          : [],
+        allowedUserIds: Array.isArray(partial.discord?.allowedUserIds)
+          ? partial.discord.allowedUserIds.map((id) => String(id).trim()).filter(Boolean)
+          : [],
+        displayStyle,
+        useEmbeds: displayStyle === 'embed',
+        quoteDialogue: partial.discord?.quoteDialogue ?? def.discord.quoteDialogue,
+        spoilerThinking: partial.discord?.spoilerThinking ?? def.discord.spoilerThinking,
+        attachAvatar: partial.discord?.attachAvatar ?? def.discord.attachAvatar,
+        enableButtons: partial.discord?.enableButtons ?? def.discord.enableButtons,
+        enableTypingFeedback: partial.discord?.enableTypingFeedback ?? def.discord.enableTypingFeedback,
+        embedColor:
+          typeof partial.discord?.embedColor === 'number' && Number.isFinite(partial.discord.embedColor)
+            ? Math.max(0, Math.min(0xffffff, Math.round(partial.discord.embedColor)))
+            : def.discord.embedColor,
+      };
+    })(),
+    matrix: {
+      homeserverUrl: (partial.matrix?.homeserverUrl || def.matrix.homeserverUrl).trim().replace(/\/+$/, ''),
+      botUserId: (partial.matrix?.botUserId ?? '').trim(),
+      defaultRoomId: (partial.matrix?.defaultRoomId ?? '').trim(),
+      allowedRoomIds: Array.isArray(partial.matrix?.allowedRoomIds)
+        ? partial.matrix.allowedRoomIds.map((id) => String(id).trim()).filter(Boolean)
+        : [],
+      allowedSenderIds: Array.isArray(partial.matrix?.allowedSenderIds)
+        ? partial.matrix.allowedSenderIds.map((id) => String(id).trim()).filter(Boolean)
+        : [],
+      syncTimeoutMs,
+    },
+  };
 }
 
 export function resolveDirectorSubagentTypes(

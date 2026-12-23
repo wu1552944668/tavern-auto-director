@@ -64,15 +64,25 @@ import {
   createDefaultState,
   resolveDirectorSubagentTypes,
   resolveDirectorWriterModel,
+  resolveImBridgeConfig,
   resolvePeriodicAnalyzerConfig,
   resolvePlotPlannerConfig,
   resolveTableDatabaseConfig,
   type AutoBrakeReason,
   type BackgroundTaskStatus,
   type CharacterCard,
+  type ImBridgeConfig,
   type Lorebook,
   type TavernConfig,
 } from '../core/types.js';
+import {
+  ImRelayManager,
+  buildSanitizedImBridgeStatus,
+  dispatchImTurnOutput,
+  popNextReadyInboundMessage,
+  sendImTestMessage,
+} from './im-dispatcher.js';
+import { emitImProcessStage, syncImProgressFromTranscript } from './im-progress.js';
 import { createEmptyChatAnalysisLorebook } from '../core/analyzer-engine.js';
 import {
   buildAnalyzerStatusSnapshot,
@@ -108,6 +118,7 @@ const storage = new TavernStorage();
 const storyLog = new StoryLogStore(storage.rootDir);
 const forgeStore = new ForgeStore(storage.rootDir);
 const canonShelf = new CanonShelfStore(storage.rootDir);
+const imRelayManager = new ImRelayManager(storage);
 
 function loadAppHtml(): string {
   const envPath = process.env.TAVERN_APP_HTML;
@@ -620,6 +631,7 @@ function buildBootstrapPayload(opts?: {
     storyTurns: storyTurns.slice(-200).map(({ statData: _omitStat, ...slimTurn }) => slimTurn),
     chatSlots,
     activeChatSlot,
+    imBridgeStatus: buildSanitizedImBridgeStatus(storage),
     dataDir: storage.rootDir,
   };
 }
@@ -1059,6 +1071,33 @@ server.registerTool(
         storyKey,
         turns: allTurnsAfterCommit,
       });
+      const backgroundPending =
+        analyzerEval.queuedCount > 0 && analyzerEval.tableDbCount + analyzerEval.rubyCount > 0
+          ? { tableDb: analyzerEval.tableDbCount, ruby: analyzerEval.rubyCount }
+          : undefined;
+      const globalSharedForIm = targetConvId === DEFAULT_SESSION_ID ? session : storage.getSession(DEFAULT_SESSION_ID);
+      const turnSource = session.lastTurnSource ?? globalSharedForIm.lastTurnSource ?? 'ui';
+      const turnImTarget = session.lastTurnImTarget ?? globalSharedForIm.lastTurnImTarget;
+      if (session.lastTurnSource || session.lastTurnImTarget) {
+        session.lastTurnSource = undefined;
+        session.lastTurnImTarget = undefined;
+        storage.saveSession(session);
+      }
+      if (targetConvId !== DEFAULT_SESSION_ID && (globalSharedForIm.lastTurnSource || globalSharedForIm.lastTurnImTarget)) {
+        globalSharedForIm.lastTurnSource = undefined;
+        globalSharedForIm.lastTurnImTarget = undefined;
+        storage.saveSession(globalSharedForIm);
+      }
+      void dispatchImTurnOutput(storage, {
+        turn,
+        charName: activeCardForBg?.name,
+        userName: config.userName,
+        avatarDataUrl: activeCardForBg?.avatarDataUrl,
+        turnSource,
+        turnImTarget,
+        ...(backgroundPending ? { backgroundPending } : {}),
+      }).catch(() => undefined);
+
       const { analyzerType } = resolveDirectorSubagentTypes(config.directorSubagentType);
       if (analyzerEval.queuedCount > 0 && analyzerEval.subagentModel) {
         pendingAnalysisTag = ` [PENDING_ANALYSIS:${analyzerEval.queuedCount} model=${analyzerEval.subagentModel} type=${analyzerType}]`;
@@ -1301,6 +1340,9 @@ server.registerTool(
           }
           storage.saveSession(leaseSession);
         }
+      }
+      if (!isPlotCommit && committed.ok && committed.remainingCount === 0) {
+        void emitImProcessStage(storage, 'background_done').catch(() => undefined);
       }
       const budget = getBackgroundDispatchBudget(storage);
       const budgetTag = !isPlotCommit && budget.exhausted && budget.queued > 0 ? ' [BUDGET_EXHAUSTED]' : '';
@@ -4767,10 +4809,19 @@ registerAppAction(
     inputSchema: {
       text: z.string(),
       conversationId: z.string().optional(),
+      source: z.enum(['im', 'ui', 'chat']).optional(),
+      imTarget: z
+        .object({
+          provider: z.enum(['telegram', 'feishu', 'discord', 'matrix']),
+          chatId: z.string(),
+          receiveIdType: z.enum(['chat_id', 'open_id']).optional(),
+          replyToMessageId: z.string().optional(),
+        })
+        .optional(),
     },
     _meta: APP_ONLY_META,
   },
-  async ({ text, conversationId }) => {
+  async ({ text, conversationId, source, imTarget }) => {
     const trimmed = text.trim();
     const now = Date.now();
     const targetConvId =
@@ -4782,10 +4833,214 @@ registerAppAction(
     // can never hijack unrelated sessions or subagents; PreInvocation promotes it only after verifying rpModeActive.
     session.stagedSidePaneInput = trimmed || undefined;
     session.stagedSidePaneInputAt = trimmed ? now : undefined;
+    session.lastTurnSource = source ?? 'ui';
+    session.lastTurnImTarget = imTarget;
     storage.saveSession(session);
+    if (source === 'im' && imTarget && trimmed) {
+      const cfg = storage.getConfig();
+      const activeCtx = storage.resolveActiveContext(targetConvId, cfg);
+      const nextFloor = activeCtx.cardId
+        ? storyLog.countTurns(resolveStoryKey(activeCtx.cardId, activeCtx.slotId || 'default')) + 1
+        : undefined;
+      void emitImProcessStage(storage, 'started', {
+        target: imTarget,
+        ...(nextFloor ? { floor: nextFloor } : {}),
+      }).catch(() => undefined);
+    }
     return {
       content: [{ type: 'text', text: 'staged' }],
       structuredContent: { ok: true },
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_update_im_bridge',
+  {
+    title: 'Update External IM Bridge Config & Secrets',
+    description:
+      'Persist external IM two-way bridge settings (Telegram/Feishu/Discord/Matrix) in config.json and isolate tokens/secrets in im-secrets.json.',
+    inputSchema: {
+      imBridge: z
+        .object({
+          enabled: z.boolean().optional(),
+          provider: z.enum(['telegram', 'feishu', 'discord', 'matrix']).optional(),
+          inboundMode: z.enum(['auto', 'sidecar', 'relay', 'outbound_only']).optional(),
+          inboundEnabled: z.boolean().optional(),
+          outboundEnabled: z.boolean().optional(),
+          onlyReplyToImTurns: z.boolean().optional(),
+          processOutput: z.boolean().optional(),
+          outputFormat: z
+            .object({
+              mode: z.enum(['clean', 'raw', 'summary']).optional(),
+              includeThinking: z.boolean().optional(),
+              includeHeader: z.boolean().optional(),
+              includeStats: z.boolean().optional(),
+              statsDetail: z.enum(['mvu', 'basic']).optional(),
+              includeOptions: z.boolean().optional(),
+              includeSummary: z.boolean().optional(),
+              stripHtmlWidgets: z.boolean().optional(),
+              stripCustomTags: z.boolean().optional(),
+              maxChunkChars: z.number().int().min(500).max(4096).optional(),
+            })
+            .optional(),
+          telegram: z
+            .object({
+              apiBaseUrl: z.string().optional(),
+              defaultChatId: z.string().optional(),
+              allowedChatIds: z.array(z.string()).optional(),
+              pollTimeoutSec: z.number().int().min(5).max(50).optional(),
+            })
+            .optional(),
+          feishu: z
+            .object({
+              domain: z.enum(['feishu', 'lark']).optional(),
+              appId: z.string().optional(),
+              defaultChatId: z.string().optional(),
+              defaultReceiveIdType: z.enum(['chat_id', 'open_id']).optional(),
+              allowedChatIds: z.array(z.string()).optional(),
+            })
+            .optional(),
+          discord: z
+            .object({
+              apiBaseUrl: z.string().optional(),
+              gatewayUrl: z.string().optional(),
+              defaultChannelId: z.string().optional(),
+              allowedChannelIds: z.array(z.string()).optional(),
+              allowedUserIds: z.array(z.string()).optional(),
+              displayStyle: z.enum(['prose', 'embed', 'plain']).optional(),
+              useEmbeds: z.boolean().optional(),
+              quoteDialogue: z.boolean().optional(),
+              spoilerThinking: z.boolean().optional(),
+              attachAvatar: z.boolean().optional(),
+              enableButtons: z.boolean().optional(),
+              enableTypingFeedback: z.boolean().optional(),
+              embedColor: z.number().int().min(0).max(0xffffff).optional(),
+            })
+            .optional(),
+          matrix: z
+            .object({
+              homeserverUrl: z.string().optional(),
+              botUserId: z.string().optional(),
+              defaultRoomId: z.string().optional(),
+              allowedRoomIds: z.array(z.string()).optional(),
+              allowedSenderIds: z.array(z.string()).optional(),
+              syncTimeoutMs: z.number().int().min(5000).max(50000).optional(),
+            })
+            .optional(),
+        })
+        .optional(),
+      telegramBotToken: z.string().optional(),
+      clearTelegramBotToken: z.boolean().optional(),
+      feishuAppSecret: z.string().optional(),
+      clearFeishuAppSecret: z.boolean().optional(),
+      discordBotToken: z.string().optional(),
+      clearDiscordBotToken: z.boolean().optional(),
+      matrixAccessToken: z.string().optional(),
+      clearMatrixAccessToken: z.boolean().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({
+    imBridge,
+    telegramBotToken,
+    clearTelegramBotToken,
+    feishuAppSecret,
+    clearFeishuAppSecret,
+    discordBotToken,
+    clearDiscordBotToken,
+    matrixAccessToken,
+    clearMatrixAccessToken,
+  }) => {
+    if (imBridge) {
+      const current = resolveImBridgeConfig(storage.getConfig().imBridge);
+      const merged: ImBridgeConfig = resolveImBridgeConfig({
+        ...current,
+        ...imBridge,
+        outputFormat: { ...current.outputFormat, ...(imBridge.outputFormat ?? {}) },
+        telegram: { ...current.telegram, ...(imBridge.telegram ?? {}) },
+        feishu: { ...current.feishu, ...(imBridge.feishu ?? {}) },
+        discord: { ...current.discord, ...(imBridge.discord ?? {}) },
+        matrix: { ...current.matrix, ...(imBridge.matrix ?? {}) },
+      });
+      storage.saveConfig({ imBridge: merged });
+    }
+    if (clearTelegramBotToken) {
+      storage.saveImSecrets({ telegramBotToken: '' });
+    } else if (telegramBotToken !== undefined && telegramBotToken.trim().length > 0) {
+      storage.saveImSecrets({ telegramBotToken: telegramBotToken.trim() });
+    }
+    if (clearFeishuAppSecret) {
+      storage.saveImSecrets({ feishuAppSecret: '' });
+    } else if (feishuAppSecret !== undefined && feishuAppSecret.trim().length > 0) {
+      storage.saveImSecrets({ feishuAppSecret: feishuAppSecret.trim() });
+    }
+    if (clearDiscordBotToken) {
+      storage.saveImSecrets({ discordBotToken: '' });
+    } else if (discordBotToken !== undefined && discordBotToken.trim().length > 0) {
+      storage.saveImSecrets({ discordBotToken: discordBotToken.trim() });
+    }
+    if (clearMatrixAccessToken) {
+      storage.saveImSecrets({ matrixAccessToken: '' });
+    } else if (matrixAccessToken !== undefined && matrixAccessToken.trim().length > 0) {
+      storage.saveImSecrets({ matrixAccessToken: matrixAccessToken.trim() });
+    }
+    imRelayManager.syncNow();
+    return {
+      content: [{ type: 'text', text: 'im bridge updated' }],
+      structuredContent: buildBootstrapPayload(),
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_im_test_send',
+  {
+    title: 'Send External IM Connectivity Test',
+    description: 'Send a test message to the configured Telegram/Feishu/Discord/Matrix target and return the delivery result.',
+    inputSchema: {},
+    _meta: APP_ONLY_META,
+  },
+  async () => {
+    const result = await sendImTestMessage(storage);
+    return {
+      content: [{ type: 'text', text: result.detail }],
+      structuredContent: {
+        ok: result.ok,
+        detail: result.detail,
+        chunksSent: result.chunksSent,
+        imBridgeStatus: buildSanitizedImBridgeStatus(storage),
+      },
+      ...(result.ok ? {} : { isError: true }),
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_im_poll_inbox',
+  {
+    title: 'Poll External IM Inbound Relay Queue',
+    description:
+      'Refreshes sidebar relay heartbeat; pops the next queued inbound only when the sidebar is ready.',
+    inputSchema: { takeMessage: z.boolean().default(false) },
+    _meta: APP_ONLY_META,
+  },
+  async ({ takeMessage }) => {
+    storage.updateImRuntime((cur) => ({
+      ...cur,
+      relayHeartbeatAt: Date.now(),
+    }));
+    imRelayManager.syncNow();
+    await syncImProgressFromTranscript(storage).catch(() => undefined);
+    const status = buildSanitizedImBridgeStatus(storage);
+    const shouldPopForRelay = takeMessage && status.effectiveOwner === 'relay';
+    const message = shouldPopForRelay ? popNextReadyInboundMessage(storage) : null;
+    return {
+      content: [{ type: 'text', text: message ? 'message' : 'empty' }],
+      structuredContent: {
+        message,
+        imBridgeStatus: buildSanitizedImBridgeStatus(storage),
+      },
     };
   },
 );
@@ -6473,6 +6728,7 @@ registerAppAction(
 );
 
 async function main() {
+  imRelayManager.startWatchLoop();
   const transport = new StdioServerTransport();
   await server.connect(transport);
 }

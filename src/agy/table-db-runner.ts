@@ -69,9 +69,7 @@ import {
   enqueueStoryWork,
   extractAssistantTextFromProxyBody,
 } from './background-api-utils.js';
-const emitImProcessStage = async (..._args: unknown[]): Promise<void> => {
-  // IM Bridge intentionally not enabled in this build.
-};
+import { emitImProcessStage } from './im-progress.js';
 
 const DEFAULT_SESSION_ID = 'default';
 const JOB_TTL_MS = 1_800_000;

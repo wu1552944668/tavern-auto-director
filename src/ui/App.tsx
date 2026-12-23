@@ -6,6 +6,9 @@ import type {
   BackgroundTaskStatus,
   ForgeConsoleMessage,
   ForgeStagedPatch,
+  ImBridgeConfig,
+  ImQueuedInboundMessage,
+  ImTargetRef,
   MemoryPluginConfig,
   PromptPaddingConfig,
   RegexScript,
@@ -40,6 +43,7 @@ import { UserPersonas, type PersonaSnapshot } from './UserPersonas';
 import { GlobalHelperManager, prepareGlobalHelperImport } from './GlobalHelperManager';
 import { TableDatabaseSettings, type TableDatabaseStatusSummary } from './TableDatabaseSettings';
 import { PeriodicAnalyzerSettings, type AnalyzerStatusSummary } from './PeriodicAnalyzerSettings';
+import { ImBridgeSettings, type ImBridgeStatusSummary } from './ImBridgeSettings';
 
 if (typeof window !== 'undefined') {
   const w = window as unknown as Record<string, unknown>;
@@ -245,6 +249,7 @@ interface TavernConfig {
   writerLeaseMaxTurns?: number;
   sensitiveWordFilter?: SensitiveWordFilterConfig;
   promptPadding?: PromptPaddingConfig;
+  imBridge?: ImBridgeConfig;
 }
 
 interface WindowBindingSummary {
@@ -318,6 +323,7 @@ interface BootstrapData {
   globalHelperScripts?: Array<{ id: string; index: number; name: string; enabled: boolean; contentHash: string }>;
   analyzerStatus?: AnalyzerStatusSummary;
   tableDbStatus?: TableDatabaseStatusSummary;
+  imBridgeStatus?: ImBridgeStatusSummary;
   activeTask?: BackgroundTaskStatus | null;
   canonSeries?: CanonSeriesSummaryItem[];
   activeCardDetail?: ActiveCardDetail | null;
@@ -906,7 +912,15 @@ export function AppView() {
     return { uploadId };
   }
 
-  async function sendTextToChat(rawText: string) {
+  const imPendingRef = useRef<boolean>(false);
+  const sendTextToChatRef = useRef<
+    ((rawText: string, opts?: { source?: 'im' | 'ui' | 'chat'; imTarget?: ImTargetRef }) => Promise<void>) | null
+  >(null);
+
+  async function sendTextToChat(
+    rawText: string,
+    opts?: { source?: 'im' | 'ui' | 'chat'; imTarget?: ImTargetRef },
+  ) {
     const text = rawText.trim();
     if (!text || sendingRef.current) return;
     const app = appRef.current;
@@ -936,9 +950,12 @@ export function AppView() {
           const stageRes = await callAppTool(
             app,
             'story_app_stage_director_input',
-            windowConvIdRef.current
-              ? { text, conversationId: windowConvIdRef.current }
-              : { text },
+            {
+              text,
+              ...(windowConvIdRef.current ? { conversationId: windowConvIdRef.current } : {}),
+              ...(opts?.source ? { source: opts.source } : {}),
+              ...(opts?.imTarget ? { imTarget: opts.imTarget } : {}),
+            },
           );
           if (!stageRes?.isError) {
             const nextFloor = currentTurns.length + 1;
@@ -968,6 +985,55 @@ export function AppView() {
       sendingRef.current = false;
     }
   }
+
+  sendTextToChatRef.current = sendTextToChat;
+  imPendingRef.current = Boolean(pendingSend);
+
+  const imEnabled = Boolean(data?.config.imBridge?.enabled);
+  const imInboundMode = data?.config.imBridge?.inboundMode ?? 'auto';
+  useEffect(() => {
+    if (!imEnabled || imInboundMode === 'outbound_only') return;
+    let cancelled = false;
+    const tick = async () => {
+      const app = appRef.current;
+      if (!app || cancelled) return;
+      try {
+        const res = await callAppTool(app, 'story_app_im_poll_inbox', {
+          takeMessage: !imPendingRef.current,
+        });
+        const sc = res?.structuredContent as
+          | { message?: ImQueuedInboundMessage | null; imBridgeStatus?: ImBridgeStatusSummary }
+          | undefined;
+        if (!cancelled && sc) {
+          if (sc.imBridgeStatus) {
+            setData((prev) => (prev ? { ...prev, imBridgeStatus: sc.imBridgeStatus } : prev));
+          }
+          if (sc.message && !imPendingRef.current && !sendingRef.current && sendTextToChatRef.current) {
+            setStatusMsg(`收到外部 IM 指令（${sc.message.provider}），正在触发演绎...`);
+            void sendTextToChatRef.current(sc.message.text, {
+              source: 'im',
+              imTarget: {
+                provider: sc.message.provider,
+                chatId: sc.message.chatId,
+                receiveIdType: sc.message.receiveIdType,
+                replyToMessageId: sc.message.messageId,
+              },
+            });
+          }
+        }
+      } catch {
+        // Non-fatal relay poll error
+      }
+    };
+    void tick();
+    const timer = window.setInterval(() => {
+      void tick();
+    }, 3000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [imEnabled, imInboundMode]);
 
   async function importCardFiles(files: File[]) {
     const valid = files.filter((f) => /\.(png|json)$/i.test(f.name));
@@ -5610,6 +5676,28 @@ export function AppView() {
                       config: draftConfig,
                     });
                     return (res?.structuredContent as PromptPaddingPreviewResult | undefined) ?? null;
+                  }}
+                />
+                <ImBridgeSettings
+                  config={data.config.imBridge}
+                  status={data.imBridgeStatus}
+                  onSave={async (payload) => {
+                    const ok = await callTool('story_app_update_im_bridge', payload as Record<string, unknown>);
+                    if (ok) {
+                      setStatusMsg('外部 IM 双向通道配置已保存');
+                    }
+                  }}
+                  onTestSend={async () => {
+                    const app = appRef.current;
+                    if (!app) return;
+                    const res = await callAppTool(app, 'story_app_im_test_send', {});
+                    const sc = res?.structuredContent as
+                      | { ok?: boolean; detail?: string; imBridgeStatus?: ImBridgeStatusSummary }
+                      | undefined;
+                    if (sc?.imBridgeStatus) {
+                      setData((prev) => (prev ? { ...prev, imBridgeStatus: sc.imBridgeStatus } : prev));
+                    }
+                    setStatusMsg(sc?.detail ? `IM 测试：${sc.detail}` : res?.isError ? 'IM 测试发送失败' : 'IM 测试发送成功');
                   }}
                 />
                 <div className="row">
