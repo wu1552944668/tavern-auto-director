@@ -9,7 +9,11 @@ import {
   parseCharacterCardJson,
 } from '../src/core/card-parser';
 import { TavernStorage } from '../src/core/storage';
-import { buildSandboxedSrcDoc, installPanelBridge } from '../src/ui/sandbox-shim';
+import {
+  buildSandboxedSrcDoc,
+  installPanelBridge,
+  sanitizeHelperScriptForInlineStage,
+} from '../src/ui/sandbox-shim';
 
 function extractMainShimScript(doc: string): string {
   const start = doc.indexOf('<script>');
@@ -367,5 +371,30 @@ describe('sandbox #send_textarea and #send_but DOM/jQuery bridge', () => {
     expect(host.$).toBe(fakeHostJQ);
     expect(host.jQuery).toBe(fakeHostJQ);
     vi.unstubAllGlobals();
+  });
+
+  it('auto-heals raw unescaped newlines inside helper script regex and string literals while keeping template literals and multiline division intact', () => {
+    const brokenCardScript = [
+      'eventOn(tavern_events.MESSAGE_RECEIVED, async message_id => {',
+      "  let msg = 'hello';",
+      '  const tpl = `line1',
+      "${msg ? 'a' : 'b'}",
+      'line2`;',
+      '  const ratio = (10 + 20) /',
+      '    5;',
+      '  // 插入状态栏 (broken raw LF inside regex literal AND single-quoted string)',
+      "  msg = msg.replace(/\n<StatusPlaceHolderImpl\\/>|$/s, '\n<StatusPlaceHolderImpl/>');",
+      '});',
+    ].join('\n');
+
+    const healed = sanitizeHelperScriptForInlineStage(brokenCardScript);
+    expect(healed).toContain(
+      "msg = msg.replace(/\\n<StatusPlaceHolderImpl\\/>|$/s, '\\n<StatusPlaceHolderImpl/>');",
+    );
+    // Multiline template literal & multiline division remain untouched
+    expect(healed).toContain('const tpl = `line1\n');
+    expect(healed).toContain('const ratio = (10 + 20) /\n    5;');
+    // Compiles cleanly in V8 without `Invalid regular expression: missing /`
+    expect(() => new vm.Script(`(async function(){\n${healed}\n})()`)).not.toThrow();
   });
 });

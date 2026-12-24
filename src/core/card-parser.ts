@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import type { CharacterCard, Lorebook, RegexScript, TavernHelperScript } from './types.js';
 import { parseLorebookJson } from './lorebook-engine.js';
-import { normalizeScriptButtons } from './helper-scripts.js';
+import { healRawNewlinesInJsLiterals, normalizeScriptButtons } from './helper-scripts.js';
 import { parseRegexPlacement } from './tavern-helper-compat.js';
 
 export function extractOriginsFromText(text: string, out: Set<string>): void {
@@ -100,7 +100,7 @@ export function extractTavernHelperScripts(
         if (!payload.content) continue;
       }
 
-      const content = String(payload.content ?? '');
+      const content = healRawNewlinesInJsLiterals(String(payload.content ?? ''));
       if (!content && !payload.name) continue;
       if (origins) extractOriginsFromText(content, origins);
       const id = [payload.id, rec.id].find((v): v is string => typeof v === 'string' && !!v.trim());

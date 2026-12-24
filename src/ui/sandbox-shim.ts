@@ -3,7 +3,7 @@ import { stripLiteral } from 'strip-literal';
 import jquerySource from 'jquery/dist/jquery.min.js?raw';
 import jqueryLicense from 'jquery/LICENSE.txt?raw';
 import { extractInitVarFromLorebooks, mergeInitVarDefaults } from '../core/mvu-engine';
-import { withHelperScriptIds } from '../core/helper-scripts';
+import { healRawNewlinesInJsLiterals, withHelperScriptIds } from '../core/helper-scripts';
 import type { TavernHelperScript } from '../core/types';
 import { IFRAME_EVENT_TYPES, ST_EVENT_TYPES } from './st-context';
 import { createChatApiFetch } from './sandbox-api-proxy';
@@ -592,7 +592,8 @@ const INLINE_HELPER_MODULE_RESOLVER = `(module, member) => {
 }`;
 
 /** Only rewrite module declarations. Cards often embed example scripts in template strings. */
-export function sanitizeHelperScriptForInlineStage(content: string, resolver = '__tavernImport'): string {
+export function sanitizeHelperScriptForInlineStage(rawContent: string, resolver = '__tavernImport'): string {
+  const content = healRawNewlinesInJsLiterals(rawContent);
   const imports: string[] = [];
   let result = '';
   let cursor = 0;
