@@ -22,7 +22,10 @@ import {
   computeStaticPromptDigest,
   constantEntryToken,
 } from '../core/writer-lease.js';
-import { formatDirectorLedgerText } from '../core/story-director.js';
+import {
+  computeDirectorLedgerDeliveryDigests,
+  formatDirectorLedgerText,
+} from '../core/story-director.js';
 import { LORE_SCAN_RECENT_TURNS } from '../core/lorebook-engine.js';
 
 export interface SessionStartInput {
@@ -553,17 +556,17 @@ export function buildWriterTicketInjection(
     selectedGreetingRaw,
     ...matrixContextTurns.flatMap((t) => [t.userMessage, t.narrative, t.memorySummary, t.focusRole]),
   ];
+  const writerMatrixOpts = {
+    audience: 'writer' as const,
+    activeScanTexts,
+    historyScanTexts,
+    primaryCardName: card.name,
+    currentFloor: matrixContextTurns.length,
+  };
   const directorLedgerText = !isChapterRewrite
     ? formatDirectorLedgerText(
         dirState,
-        isAdvisor
-          ? { audience: 'director' }
-          : {
-              audience: 'writer',
-              activeScanTexts,
-              historyScanTexts,
-              primaryCardName: card.name,
-            },
+        isAdvisor ? { audience: 'director', currentFloor: matrixContextTurns.length } : writerMatrixOpts,
       )
     : undefined;
   const bundle = assembleSessionStart({
@@ -639,6 +642,7 @@ export function buildWriterTicketInjection(
       servedFloorsHash: computeServedFloorsHash(existingTurns, servedFloor),
       seenLorebookKeys: [...bundle.triggeredLorebookKeys, ...dynamicConstKeys],
       staticPromptDigest: computeStaticPromptDigest(config),
+      deliveredMatrixDigests: computeDirectorLedgerDeliveryDigests(dirState, writerMatrixOpts),
       servedFloor,
       spawnedAt: Date.now(),
       lastUsedAt: Date.now(),
@@ -866,6 +870,7 @@ export function handleSessionStart(
         ...nonDirectorTurns.flatMap((t) => [t.userMessage, t.narrative, t.memorySummary, t.focusRole]),
       ],
       primaryCardName: card.name,
+      currentFloor: nonDirectorTurns.length,
     }),
   });
 

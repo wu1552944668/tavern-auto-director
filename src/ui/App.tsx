@@ -334,6 +334,7 @@ interface BootstrapData {
   chatSlots?: ChatSlotSummary[];
   activeChatSlot?: string;
   characterMatrix?: CharacterNodeState[];
+  matrixGreetingStale?: boolean;
   phasedPlan?: StoryPhasedPlan | null;
   activeDisplayRegexScripts?: RegexScript[];
   dataDir: string;
@@ -2917,10 +2918,13 @@ export function AppView() {
                     app={appRef.current}
                     windowConvId={windowConvIdRef.current}
                     characterMatrix={data.characterMatrix ?? []}
+                    matrixGreetingStale={Boolean(data.matrixGreetingStale)}
                     canDispatchDirector={canMessage}
                     directorSending={directorSending}
                     onMatrixUpdated={(next) =>
-                      setData((prev) => (prev ? { ...prev, characterMatrix: next } : prev))
+                      setData((prev) =>
+                        prev ? { ...prev, characterMatrix: next, matrixGreetingStale: false } : prev,
+                      )
                     }
                     onDispatchDirectorPrompt={dispatchDirectorAdvisorPrompt}
                     onStatusMsg={setStatusMsg}
@@ -2931,6 +2935,7 @@ export function AppView() {
                     windowConvId={windowConvIdRef.current}
                     canonSeries={data.canonSeries ?? []}
                     characterMatrix={data.characterMatrix ?? []}
+                    matrixGreetingStale={Boolean(data.matrixGreetingStale)}
                     phasedPlan={data.phasedPlan ?? null}
                     canDispatchDirector={canMessage}
                     directorSending={directorSending}
@@ -2946,7 +2951,9 @@ export function AppView() {
                     writerModel={autoWriterModel}
                     setWriterModel={setAutoWriterModel}
                     onMatrixUpdated={(next) =>
-                      setData((prev) => (prev ? { ...prev, characterMatrix: next } : prev))
+                      setData((prev) =>
+                        prev ? { ...prev, characterMatrix: next, matrixGreetingStale: false } : prev,
+                      )
                     }
                     onPhasedPlanUpdated={(next) =>
                       setData((prev) => (prev ? { ...prev, phasedPlan: next } : prev))

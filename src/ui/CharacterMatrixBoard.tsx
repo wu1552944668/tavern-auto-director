@@ -7,6 +7,7 @@ interface CharacterMatrixBoardProps {
   app: App | null;
   windowConvId: string | null;
   characterMatrix: CharacterNodeState[];
+  matrixGreetingStale?: boolean;
   canDispatchDirector?: boolean;
   directorSending?: boolean;
   forkContextHint?: string;
@@ -24,6 +25,7 @@ const EMPTY_DRAFT: CharacterNodeState = {
   immediateWorryAndGrudge: '',
   dailyNeedsAndCircle: '',
   knowledgeAndBlindSpots: '',
+  relationalStance: '',
   unexpectedVariable: '',
 };
 
@@ -31,6 +33,7 @@ export function CharacterMatrixBoard({
   app,
   windowConvId,
   characterMatrix,
+  matrixGreetingStale = false,
   canDispatchDirector = true,
   directorSending = false,
   forkContextHint,
@@ -106,19 +109,32 @@ export function CharacterMatrixBoard({
     onStatusMsg(`已移除「${name}」的状态卡`);
   }
 
+  async function handleClearAll() {
+    if (!app) return;
+    const res = await callAppTool(app, 'story_app_update_character_matrix', {
+      ...(windowConvId ? { conversationId: windowConvId } : {}),
+      replaceAll: true,
+      characters: [],
+    });
+    const sc = res?.structuredContent as { characterMatrix?: CharacterNodeState[] } | undefined;
+    onMatrixUpdated(sc?.characterMatrix ?? []);
+    onStatusMsg('🗑️ 已清空旧开场白的人物状态卡');
+  }
+
   function handleInferMatrixViaDirector() {
     if (!onDispatchDirectorPrompt) return;
     const forkLine = forkContextHint ? `\n基准起点：${forkContextHint}` : '';
     const prompt = [
-      `【第一步：推演/结算当前节点全员 6 层状态矩阵（底层全局生效）】${forkLine}`,
-      '请严格紧扣当前最新定格现场（或开场白/原著分叉点）与世界书真实设定，梳理当前在场及场外关联的所有核心人物（去 {{user}} 中心化！每个角色必须以自身生活、长线执念、朋友圈与日常日程为圆心，严禁写成围着 {{user}} 转的工具人）：',
-      '1. 为每位核心角色逐一推演 6 层状态：',
+      `【第一步：推演/结算当前节点全员分层状态矩阵（底层全局生效）】${forkLine}`,
+      '请严格紧扣当前最新定格现场（或最新 #0 楼开场白/原著分叉点）与世界书真实设定，梳理当前在场及场外关联的所有核心人物（去 {{user}} 中心化！每个角色必须以自身生活、长线执念、朋友圈与日常日程为圆心，严禁写成围着 {{user}} 转的工具人；若有久未出场的已登场角色，同步结合时间流逝推进其场外进度）：',
+      '1. 为每位核心角色逐一推演分层状态：',
       '   - 🏔️ 长线追求（longTermPursuit）：构成主线脊梁的个人理想、核心执念或底线；',
       '   - 🎯 短期目的（shortTermGoal）：眼下/本阶段她自己主动在筹划推进的具体行动；',
       '   - 🌧️ 眼下烦恼与情绪疙瘩（immediateWorryAndGrudge）：正卡着她的难题或未消化的委屈/吃醋/不满（未解开绝不自动清零）；',
       '   - ☕ 日常需求与自有圈子（dailyNeedsAndCircle）：她的日常作息、私密需求/喘息习惯，以及独立于 {{user}} 的闺蜜/同僚/家人社交约定；',
       '   - 🔒 认知视角与盲区（knowledgeAndBlindSpots）：她此刻知道什么、不知道什么、误会了什么（硬切断全知视角）；',
-      '   - 🎲 突遭意外/变数（unexpectedVariable，如有）；',
+      '   - 🤝 人际张力与对人态度（relationalStance）：对其他核心角色及对 {{user}} 的双向真实态度、暗地较劲或利用/护短关系；',
+      '   - 🎲 突遭意外/变数（unexpectedVariable，如有；已过去的临时插曲写 [已消解]）；',
       '2. 在 reply 中简要说明各角色当前的利益交集与潜在摩擦点，并将完整的全员状态卡填入 `director_commit_reply` 的 `suggestedCharacterMatrix` 参数直接同步到底层引擎！最后询问我是否需要微调某个角色的状态，以便进入第二步推导剧情。',
     ].join('\n');
     void onDispatchDirectorPrompt(prompt);
@@ -193,7 +209,14 @@ export function CharacterMatrixBoard({
         <input
           className="input"
           style={{ fontSize: 11, padding: '3px 6px' }}
-          placeholder="🎲 突遭意外/命运变数（可选，跑团骰子或突发插曲）"
+          placeholder="🤝 人际张力与对人态度（对其他角色及对 user 的真实态度、较劲或护短/利用关系）"
+          value={draft.relationalStance ?? ''}
+          onChange={(e) => setDraft({ ...draft, relationalStance: e.target.value })}
+        />
+        <input
+          className="input"
+          style={{ fontSize: 11, padding: '3px 6px' }}
+          placeholder="🎲 突遭意外/命运变数（可选，默认3楼自动消解，填 [已消解] 立即清除）"
           value={draft.unexpectedVariable ?? ''}
           onChange={(e) => setDraft({ ...draft, unexpectedVariable: e.target.value })}
         />
@@ -262,6 +285,42 @@ export function CharacterMatrixBoard({
           </button>
         </div>
       </div>
+
+      {matrixGreetingStale && characterMatrix.length > 0 && (
+        <div
+          style={{
+            padding: '6px 8px',
+            borderRadius: 6,
+            background: 'rgba(245, 158, 11, 0.14)',
+            border: '1px solid rgba(245, 158, 11, 0.45)',
+            fontSize: 11,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            flexWrap: 'wrap',
+            gap: 6,
+          }}
+        >
+          <span style={{ color: '#fcd34d' }}>
+            ⚠️ 第 #0 楼已切换为新开场白！当前状态卡建于旧开场白，认知盲区或处境可能穿帮：
+          </span>
+          <div style={{ display: 'flex', gap: 4 }}>
+            {onDispatchDirectorPrompt && (
+              <button
+                type="button"
+                className="btn btn-xs btn-primary"
+                disabled={!canDispatchDirector || directorSending}
+                onClick={handleInferMatrixViaDirector}
+              >
+                🔄 按新开场白重推
+              </button>
+            )}
+            <button type="button" className="btn btn-xs" onClick={handleClearAll}>
+              🗑️ 清空旧卡
+            </button>
+          </div>
+        </div>
+      )}
 
       {addingNew && renderEditor(true)}
 
@@ -358,6 +417,9 @@ export function CharacterMatrixBoard({
                 <div>🌧️ <strong>烦恼与疙瘩</strong>：{c.immediateWorryAndGrudge}</div>
                 <div>☕ <strong>日常与圈子</strong>：{c.dailyNeedsAndCircle}</div>
                 <div>🔒 <strong>认知与盲区</strong>：{c.knowledgeAndBlindSpots}</div>
+                {c.relationalStance && (
+                  <div>🤝 <strong>人际张力</strong>：{c.relationalStance}</div>
+                )}
                 {c.unexpectedVariable && (
                   <div style={{ color: '#fde68a' }}>🎲 <strong>突遭变数</strong>：{c.unexpectedVariable}</div>
                 )}

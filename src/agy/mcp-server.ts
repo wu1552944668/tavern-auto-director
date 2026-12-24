@@ -77,6 +77,7 @@ import {
 } from '../core/auto-director.js';
 import {
   cloneCharacterMatrix,
+  expireStaleCharacterVariables,
   extractAndStripCharacterStateUpdates,
   mergeCharacterMatrix,
   normalizePhasedStages,
@@ -118,6 +119,7 @@ import {
   popAndBuildNextSubagentJob,
   rollbackAnalyzerOutput,
   runManualAnalyzerTasks,
+  syncAnalyzerOnHistoryMutation,
 } from './analyzer-runner.js';
 import {
   applyCustomTemplateToTableDb,
@@ -126,6 +128,7 @@ import {
   mutateStoryTableDbRow,
   runExternalApiPlotPlan,
   runManualTableDbUpdate,
+  syncTableDbAfterRollback,
 } from './table-db-runner.js';
 import { buildTurnDelta, markTurnDeltaDelivered } from './turn-delta.js';
 import {
@@ -367,12 +370,16 @@ function rollbackStoryDirectorForTurns(
   storyKey: string,
   previousFloorCount: number,
   remainingTurns: ReadonlyArray<import('../core/types.js').StoryTurn>,
+  card?: CharacterCard | null,
 ): void {
   const existingDir = storage.getStoryDirectorState(storyKey);
   const reconciled = reconcileDirectorStateOnRollback(existingDir, previousFloorCount, remainingTurns);
   if (reconciled) {
     storage.saveStoryDirectorState(storyKey, reconciled);
   }
+  const resolvedCard = card ?? null;
+  syncTableDbAfterRollback(storage, storyKey, remainingTurns, resolvedCard);
+  syncAnalyzerOnHistoryMutation(storage, resolvedCard, storyKey, [...remainingTurns]);
 }
 
 function resolvePanelConversationId(explicitConvId?: string): string | undefined {
@@ -673,10 +680,24 @@ function buildBootstrapPayload(opts?: {
         : null,
     storyTurns: storyTurns
       .slice(-200)
-      .map(({ statData: _omitStat, characterMatrixSnapshot: _omitMatrix, ...slimTurn }) => slimTurn),
+      .map(
+        ({
+          statData: _omitStat,
+          characterMatrixSnapshot: _omitMatrix,
+          previousCharacterMatrixSnapshot: _omitPrevMatrix,
+          ...slimTurn
+        }) => slimTurn,
+      ),
     chatSlots,
     activeChatSlot,
     characterMatrix: directorStateForBootstrap?.characterMatrix ?? [],
+    matrixGreetingStale: Boolean(
+      storyTurns.length === 0 &&
+        directorStateForBootstrap?.characterMatrix?.length &&
+        directorStateForBootstrap.matrixGreetingIndex !== undefined &&
+        directorStateForBootstrap.matrixGreetingIndex !==
+          (config.activeGreetingIndices?.[storyKey] ?? 0),
+    ),
     phasedPlan: directorStateForBootstrap?.phasedPlan ?? null,
     imBridgeStatus: buildSanitizedImBridgeStatus(storage),
     dataDir: storage.rootDir,
@@ -841,11 +862,13 @@ server.registerTool(
           z.object({
             name: z.string().min(1),
             roleTag: z.string().optional(),
+            aliases: z.array(z.string()).optional(),
             longTermPursuit: z.string().optional(),
             shortTermGoal: z.string().optional(),
             immediateWorryAndGrudge: z.string().optional(),
             dailyNeedsAndCircle: z.string().optional(),
             knowledgeAndBlindSpots: z.string().optional(),
+            relationalStance: z.string().optional(),
             unexpectedVariable: z.string().optional(),
           }),
         )
@@ -987,17 +1010,44 @@ server.registerTool(
     }
 
     if (args.rewriteTurnId && args.rewriteTurnId.trim()) {
+      const targetRwId = args.rewriteTurnId.trim();
+      const turnsBeforeRw = storyLog.readTurns(storyKey);
+      const targetTurnBefore = turnsBeforeRw.find((t) => t.turnId === targetRwId);
+      const combinedRwUpdates = [...tagCharUpdates, ...(args.characterUpdates ?? [])];
+      const existingDirForRw = storage.getStoryDirectorState(storyKey);
+      const baseMatrixForRw =
+        targetTurnBefore?.characterMatrixSnapshot ?? existingDirForRw?.characterMatrix;
+      const nextRwMatrixSnapshot: CharacterNodeState[] | undefined =
+        combinedRwUpdates.length > 0
+          ? mergeCharacterMatrix(baseMatrixForRw, combinedRwUpdates, targetTurnBefore?.index)
+          : undefined;
+
       const rewritten = storyLog.rewriteTurnWithBackup(
         storyKey,
-        args.rewriteTurnId.trim(),
+        targetRwId,
         persistedNarrative,
         args.rewriteNote ?? undefined,
+        nextRwMatrixSnapshot,
       );
       if (!rewritten) {
         return {
           content: [{ type: 'text', text: `未找到待重写的楼层 ${args.rewriteTurnId}` }],
           isError: true,
         };
+      }
+      let latestRwDirState = existingDirForRw;
+      if (
+        nextRwMatrixSnapshot &&
+        (rewritten.index === turnsBeforeRw.length || !existingDirForRw?.characterMatrix?.length)
+      ) {
+        const dirBase = ensureDirectorState(existingDirForRw, turnsBeforeRw.length);
+        if (dirBase.initialCharacterMatrix === undefined) {
+          dirBase.initialCharacterMatrix =
+            cloneCharacterMatrix(existingDirForRw?.characterMatrix ?? []) ?? [];
+        }
+        dirBase.characterMatrix = cloneCharacterMatrix(nextRwMatrixSnapshot);
+        dirBase.updatedAt = new Date().toISOString();
+        latestRwDirState = storage.saveStoryDirectorState(storyKey, dirBase);
       }
       return {
         content: [
@@ -1012,13 +1062,19 @@ server.registerTool(
           cardId: activeCtx.cardId ?? undefined,
           storyKey,
           committedTurn: (() => {
-            const { statData: _omit, ...slim } = rewritten;
+            const {
+              statData: _omit,
+              characterMatrixSnapshot: _omitM,
+              previousCharacterMatrixSnapshot: _omitPM,
+              ...slim
+            } = rewritten;
             return slim;
           })(),
           sessionState: session.state,
           statData: session.statData ?? {},
           latestOptions: session.latestOptions,
           autoRun: session.autoRun ?? null,
+          ...(latestRwDirState?.characterMatrix ? { characterMatrix: latestRwDirState.characterMatrix } : {}),
         },
       };
     }
@@ -1186,13 +1242,19 @@ server.registerTool(
     }
 
     let latestDirectorState = storage.getStoryDirectorState(storyKey);
-    if (combinedCharUpdates.length > 0 || (isPhasedStageRun && session.autoRun)) {
+    const expiredCheck =
+      combinedCharUpdates.length === 0 && latestDirectorState?.characterMatrix?.length
+        ? expireStaleCharacterVariables(latestDirectorState.characterMatrix, turn.index)
+        : null;
+    if (combinedCharUpdates.length > 0 || expiredCheck?.expiredAny || (isPhasedStageRun && session.autoRun)) {
       const dirBase = ensureDirectorState(latestDirectorState, allTurnsAfterCommit.length);
       if (dirBase.initialCharacterMatrix === undefined) {
         dirBase.initialCharacterMatrix = cloneCharacterMatrix(dirBase.characterMatrix ?? []) ?? [];
       }
       if (combinedCharUpdates.length > 0) {
         dirBase.characterMatrix = mergeCharacterMatrix(dirBase.characterMatrix, combinedCharUpdates, turn.index);
+      } else if (expiredCheck?.expiredAny) {
+        dirBase.characterMatrix = expiredCheck.matrix;
       }
       if (isPhasedStageRun && session.autoRun && dirBase.phasedPlan?.stages?.length) {
         const activeRun = session.autoRun;
@@ -2087,11 +2149,13 @@ server.registerTool(
           z.object({
             name: z.string().min(1),
             roleTag: z.string().optional(),
+            aliases: z.array(z.string()).optional(),
             longTermPursuit: z.string().optional(),
             shortTermGoal: z.string().optional(),
             immediateWorryAndGrudge: z.string().optional(),
             dailyNeedsAndCircle: z.string().optional(),
             knowledgeAndBlindSpots: z.string().optional(),
+            relationalStance: z.string().optional(),
             unexpectedVariable: z.string().optional(),
           }),
         )
@@ -2164,6 +2228,7 @@ server.registerTool(
         );
         if (currentFloors === 0) {
           dirBase.initialCharacterMatrix = cloneCharacterMatrix(dirBase.characterMatrix) ?? [];
+          dirBase.matrixGreetingIndex = config.activeGreetingIndices?.[storyKey] ?? 0;
         } else {
           if (dirBase.initialCharacterMatrix === undefined) {
             dirBase.initialCharacterMatrix = [];
@@ -2259,7 +2324,8 @@ server.registerTool(
       const storyKey = getActiveStoryKey(config, targetConvId);
       const prevFloorCount = storyLog.countTurns(storyKey);
       const remaining = storyLog.truncateToCount(storyKey, run.startFloorIndex);
-      rollbackStoryDirectorForTurns(storyKey, prevFloorCount, remaining);
+      const activeCard = activeCtx.cardId ? storage.getCard(activeCtx.cardId) : null;
+      rollbackStoryDirectorForTurns(storyKey, prevFloorCount, remaining, activeCard);
       const latestTurn = remaining[remaining.length - 1];
       if (run.preRunSnapshotId) {
         const snap = storage.listSnapshots().find((s) => s.id === run.preRunSnapshotId);
@@ -4400,6 +4466,10 @@ registerAppAction(
     }
     const storyKey = resolveStoryKey(ctx.cardId, slotId);
     storyLog.deleteSlot(storyKey);
+    storage.deleteStoryDirectorState(storyKey);
+    storage.deleteStoryTableDatabase(storyKey);
+    storage.deleteStoryAnalyzerState(storyKey);
+    storage.deleteChatAnalysisLorebook(storyKey);
     const convId = (conversationId ?? '').trim();
     if (convId && convId !== DEFAULT_SESSION_ID) {
       if (ctx.slotId === slotId) {
@@ -4507,6 +4577,7 @@ registerAppAction(
         slotId: targetSlot,
         slotLabel,
         greetingIndex,
+        directorState: storage.getStoryDirectorState(storyKey) ?? undefined,
       });
       filename = `${safeName}_${targetSlot}_${stamp}.tavern.json`;
       mimeType = 'application/json;charset=utf-8';
@@ -4567,6 +4638,21 @@ registerAppAction(
 
     const parsed = parseImportedSlot(content);
     const { slotId, storyKey, turns } = storyLog.importSlot(ctx.cardId, parsed.turns);
+    if (parsed.directorState) {
+      storage.saveStoryDirectorState(storyKey, {
+        ...parsed.directorState,
+        updatedAt: new Date().toISOString(),
+      });
+    } else {
+      const latestTurnWithMatrix = [...turns]
+        .reverse()
+        .find((t) => Array.isArray(t.characterMatrixSnapshot) && t.characterMatrixSnapshot.length > 0);
+      if (latestTurnWithMatrix?.characterMatrixSnapshot) {
+        const restoredDir = ensureDirectorState(null, turns.length);
+        restoredDir.characterMatrix = cloneCharacterMatrix(latestTurnWithMatrix.characterMatrixSnapshot);
+        storage.saveStoryDirectorState(storyKey, restoredDir);
+      }
+    }
     const nextConfigPatch: Partial<TavernConfig> = {
       activeChatSlots: {
         ...(config.activeChatSlots ?? {}),
@@ -4815,10 +4901,12 @@ registerAppAction(
   },
   async ({ turnId, inclusive, conversationId }) => {
     const config = storage.getConfig();
+    const activeCtx = storage.resolveActiveContext(conversationId, config);
+    const activeCard = activeCtx.cardId ? storage.getCard(activeCtx.cardId) : null;
     const storyKey = getActiveStoryKey(config, conversationId);
     const prevFloorCount = storyLog.countTurns(storyKey);
     const remaining = storyLog.rollbackToTurn(storyKey, turnId, inclusive);
-    rollbackStoryDirectorForTurns(storyKey, prevFloorCount, remaining);
+    rollbackStoryDirectorForTurns(storyKey, prevFloorCount, remaining, activeCard);
 
     // Restore MVU stat_data (including alternate greeting index), live state, and latestOptions atomically
     syncSessionToStoryKey(config, storyKey, conversationId);
@@ -5663,7 +5751,8 @@ registerAppAction(
       const storyKey = getActiveStoryKey(config, targetConvId);
       const prevFloorCount = storyLog.countTurns(storyKey);
       const remaining = storyLog.truncateToCount(storyKey, run.startFloorIndex);
-      rollbackStoryDirectorForTurns(storyKey, prevFloorCount, remaining);
+      const activeCard = activeCtx.cardId ? storage.getCard(activeCtx.cardId) : null;
+      rollbackStoryDirectorForTurns(storyKey, prevFloorCount, remaining, activeCard);
       const latestTurn = remaining[remaining.length - 1];
       if (run.preRunSnapshotId) {
         const snap = storage.listSnapshots().find((s) => s.id === run.preRunSnapshotId);
@@ -7268,6 +7357,17 @@ registerAppAction(
     if (!restored) {
       return { content: [{ type: 'text', text: '没有可撤回的旧版本' }], isError: true };
     }
+    const totalFloors = storyLog.countTurns(storyKey);
+    if (restored.index === totalFloors) {
+      const existingDir = storage.getStoryDirectorState(storyKey);
+      if (existingDir) {
+        existingDir.characterMatrix = restored.characterMatrixSnapshot
+          ? cloneCharacterMatrix(restored.characterMatrixSnapshot)
+          : cloneCharacterMatrix(existingDir.initialCharacterMatrix);
+        existingDir.updatedAt = new Date().toISOString();
+        storage.saveStoryDirectorState(storyKey, existingDir);
+      }
+    }
     return {
       content: [{ type: 'text', text: 'restored' }],
       structuredContent: buildBootstrapPayload({ conversationId: targetConvId }),
@@ -7405,11 +7505,13 @@ registerAppAction(
           z.object({
             name: z.string().min(1),
             roleTag: z.string().optional(),
+            aliases: z.array(z.string()).optional(),
             longTermPursuit: z.string().optional(),
             shortTermGoal: z.string().optional(),
             immediateWorryAndGrudge: z.string().optional(),
             dailyNeedsAndCircle: z.string().optional(),
             knowledgeAndBlindSpots: z.string().optional(),
+            relationalStance: z.string().optional(),
             unexpectedVariable: z.string().optional(),
             locked: z.boolean().optional(),
             presenceMode: z.enum(['auto', 'pinned', 'dormant']).optional(),
@@ -7439,6 +7541,7 @@ registerAppAction(
     }
     if (floors === 0) {
       dirBase.initialCharacterMatrix = cloneCharacterMatrix(dirBase.characterMatrix ?? []) ?? [];
+      dirBase.matrixGreetingIndex = config.activeGreetingIndices?.[storyKey] ?? 0;
     } else {
       if (dirBase.initialCharacterMatrix === undefined) {
         dirBase.initialCharacterMatrix = [];

@@ -14,6 +14,7 @@ interface NovelSimSetupPanelProps {
   windowConvId: string | null;
   canonSeries: CanonSeriesSummaryItem[];
   characterMatrix: CharacterNodeState[];
+  matrixGreetingStale?: boolean;
   phasedPlan: StoryPhasedPlan | null;
   canDispatchDirector?: boolean;
   directorSending?: boolean;
@@ -42,6 +43,7 @@ export function NovelSimSetupPanel({
   windowConvId,
   canonSeries,
   characterMatrix,
+  matrixGreetingStale = false,
   phasedPlan,
   canDispatchDirector = true,
   directorSending = false,
@@ -152,7 +154,7 @@ export function NovelSimSetupPanel({
       `【阶段停靠复盘 → 动态展开第 ${stage.stageIndex} 幕《${stage.title}》碰撞细纲】`,
       `- 全卷主轴：${phasedPlan.masterObjective}`,
       `- 上一阶段刚刚跑完，请结合最新楼层里**跑团骰子实际引发的蝴蝶效应**与各角色的自主行动：`,
-      `1. 先检查并更新全员 6 层状态卡（谁的短期目的受阻或推进了？谁攒了新的小脾气/情绪疙瘩？谁的认知盲区被打破了？），填入 \`suggestedCharacterMatrix\`；`,
+      `1. 先检查并更新全员分层状态卡（谁的短期目的受阻或推进了？谁攒了新的小脾气或解开了旧疙瘩？谁的认知盲区被打破了？人际张力有何新摩擦？**对本幕未登场的已建档角色，同步按流逝时间把她们的场外生活时钟往前推进一格**），填入 \`suggestedCharacterMatrix\`；`,
       `2. 基于最新人物状态，动态修正后续阶段走向（如有必要可调整远期目标），并为当前激活的 **第 ${stage.stageIndex} 幕《${stage.title}》**（原定焦点：${stage.objective}）展开 \`${stage.targetChapters}\` 章具体的「处境 + 动机碰撞式」\`chapterBeats\`（绝不强扭顺从，保留角色日常圈子与多视角呼吸感），连同完整 \`stages\` 填入 \`suggestedPhasedPlan\`，并刷新本幕专属 \`suggestedEventPool\`！`,
     ].join('\n');
     void onDispatchDirectorPrompt(prompt);
@@ -430,6 +432,7 @@ export function NovelSimSetupPanel({
         app={app}
         windowConvId={windowConvId}
         characterMatrix={characterMatrix}
+        matrixGreetingStale={matrixGreetingStale}
         canDispatchDirector={canDispatchDirector}
         directorSending={directorSending}
         forkContextHint={forkContextHint}

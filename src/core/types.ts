@@ -187,6 +187,8 @@ export type AutoBrakeReason =
 export interface CharacterNodeState {
   name: string;
   roleTag?: string;
+  /** Optional explicit aliases/nicknames for on-screen detection */
+  aliases?: string[];
   /** 1. 🏔️ 长线追求：构成主线脊梁的个人核心执念、理想或底线 */
   longTermPursuit: string;
   /** 2. 🎯 短期目的：本阶段/眼下主动在筹划推进的具体行动（不等别人推） */
@@ -197,15 +199,19 @@ export interface CharacterNodeState {
   dailyNeedsAndCircle: string;
   /** 5. 🔒 认知视角与盲区：此刻知道什么、不知道什么、误判了什么（切断上帝全知视角） */
   knowledgeAndBlindSpots: string;
-  /** 6. 🎲 突遭意外 / 命运变数：跑团骰子或局势新砸进她计划里的意外插曲 */
+  /** 6. 🤝 人际张力与对人态度：对其他核心角色及对 {{user}} 的真实态度、暗地较劲或利用/护短关系（多向化学反应锚点） */
+  relationalStance?: string;
+  /** 7. 🎲 突遭意外 / 命运变数：跑团骰子或局势新砸进她计划里的意外插曲（默认3楼未续写自动代谢消解） */
   unexpectedVariable?: string;
+  /** Floor index when `unexpectedVariable` was set/refreshed, used for automatic TTL decay */
+  unexpectedVariableFloor?: number;
   updatedAtFloor?: number;
   /** When locked by the user in UI, automatic background updates will not overwrite this character until unlocked */
   locked?: boolean;
   /**
    * Controls how this character is injected into `story-writer` prompts:
-   * - 'auto' (default): Full 6-layer when on-screen/recent/mentioned; 1-line digest when previously debuted but currently off-screen; 0-token omitted when not yet debuted.
-   * - 'pinned': Always injected with full 6 layers.
+   * - 'auto' (default): Full layers when on-screen/recent/mentioned; 1-line digest when previously debuted but currently off-screen; 0-token omitted when not yet debuted.
+   * - 'pinned': Always injected with full layers.
    * - 'dormant': Force-omitted (0 tokens) from writer prompts until switched back.
    */
   presenceMode?: 'auto' | 'pinned' | 'dormant';
@@ -380,6 +386,8 @@ export interface StoryTurn {
   statDataReplaced?: boolean;
   /** Per-floor 6-layer Character Node Matrix snapshot for exact atomic rollback on floor delete / Re-roll */
   characterMatrixSnapshot?: CharacterNodeState[];
+  /** Backup of prior `characterMatrixSnapshot` before an in-place annotated rewrite, restored on undoTurnRewrite */
+  previousCharacterMatrixSnapshot?: CharacterNodeState[];
   options?: Array<{ label: string; category: string; text: string }>;
   /** Auto-Director metadata (displayed as side-pane badges; never echoed with prose in main chat) */
   isAutoTurn?: boolean;
@@ -633,6 +641,8 @@ export interface AgentLease {
   seenLorebookKeys?: string[];
   staticPromptDigest?: string;
   plannerPromptDigests?: Record<string, string>;
+  /** Per-character & off-screen digests already delivered to a reused story-writer subagent */
+  deliveredMatrixDigests?: Record<string, string>;
   servedFloor: number;
   spawnedAt: number;
   lastUsedAt: number;
@@ -657,6 +667,8 @@ export interface StoryDirectorState {
   characterMatrix?: CharacterNodeState[];
   /** Floor #0 baseline Character Node State Matrix restored when rolling back all floors to #0 */
   initialCharacterMatrix?: CharacterNodeState[];
+  /** Opening greeting index (`0..N`) active when Floor #0 `characterMatrix` was established, used to detect stale opening switches */
+  matrixGreetingIndex?: number;
   /** Per-playthrough Phased Stage Blueprint (near-fine / far-coarse stages) */
   phasedPlan?: StoryPhasedPlan;
   receipts?: Array<{ floor: number; note: string }>;

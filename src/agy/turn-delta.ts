@@ -13,7 +13,7 @@ import {
   constantEntryToken,
   recalledEntryToken,
 } from '../core/writer-lease.js';
-import { formatDirectorLedgerText } from '../core/story-director.js';
+import { formatDirectorLedgerDeltaText } from '../core/story-director.js';
 import { loadActiveTableDbLorebook } from './table-db-runner.js';
 
 const DEFAULT_SESSION_ID = 'default';
@@ -45,6 +45,8 @@ export interface TurnDelta {
   staticPromptsDelivered: boolean;
   /** True when script-injected prompts were delivered and should not be sent again this turn. */
   scriptPromptsDelivered: boolean;
+  /** Latest delivered character-matrix digests to persist on the writer lease. */
+  matrixDigests?: Record<string, string>;
 }
 
 export interface BuildTurnDeltaParams {
@@ -110,24 +112,29 @@ export function buildTurnDelta(params: BuildTurnDeltaParams): TurnDelta | null {
   const activePlan = plan && (!plan.storyKey || plan.storyKey === storyKey) ? plan : undefined;
   const dirState = storage.getStoryDirectorState(storyKey);
   const activeStage = dirState?.phasedPlan?.stages?.find((s) => s.status === 'active');
-  const directorLedgerText = formatDirectorLedgerText(dirState, {
-    audience: 'writer',
-    activeScanTexts: [
-      userInput,
-      activePlan?.planText,
-      dirState?.directive,
-      activeStage?.title,
-      activeStage?.objective,
-      ...(allStoryTurns.length < 2 ? [openingGreeting] : []),
-      ...allStoryTurns.slice(-2).flatMap((t) => [t.userMessage, t.narrative, t.focusRole]),
-    ],
-    historyScanTexts: [
-      openingGreeting,
-      ...allStoryTurns.flatMap((t) => [t.userMessage, t.narrative, t.memorySummary, t.focusRole]),
-    ],
-    primaryCardName: card?.name,
-  });
-  if (directorLedgerText) parts.push(directorLedgerText);
+  const ledgerDelta = formatDirectorLedgerDeltaText(
+    dirState,
+    {
+      audience: 'writer',
+      activeScanTexts: [
+        userInput,
+        activePlan?.planText,
+        dirState?.directive,
+        activeStage?.title,
+        activeStage?.objective,
+        ...(allStoryTurns.length < 2 ? [openingGreeting] : []),
+        ...allStoryTurns.slice(-2).flatMap((t) => [t.userMessage, t.narrative, t.focusRole]),
+      ],
+      historyScanTexts: [
+        openingGreeting,
+        ...allStoryTurns.flatMap((t) => [t.userMessage, t.narrative, t.memorySummary, t.focusRole]),
+      ],
+      primaryCardName: card?.name,
+      currentFloor: allStoryTurns.length,
+    },
+    lease?.deliveredMatrixDigests,
+  );
+  if (ledgerDelta.text) parts.push(ledgerDelta.text);
   if (activePlan?.planText?.trim()) {
     parts.push(`[Director Plot Guidance]\n${activePlan.planText.trim()}`);
   }
@@ -268,6 +275,7 @@ export function buildTurnDelta(params: BuildTurnDeltaParams): TurnDelta | null {
     staticPromptDigest,
     staticPromptsDelivered,
     scriptPromptsDelivered: Boolean(scriptPromptsText),
+    matrixDigests: ledgerDelta.nextDigests,
   };
 }
 
@@ -287,6 +295,7 @@ export function markTurnDeltaDelivered(
   if (shared.writerLease) {
     shared.writerLease.seenLorebookKeys = delta.seenLorebookKeys;
     if (delta.staticPromptsDelivered) shared.writerLease.staticPromptDigest = delta.staticPromptDigest;
+    if (delta.matrixDigests) shared.writerLease.deliveredMatrixDigests = delta.matrixDigests;
     shared.writerLease.lastUsedAt = Date.now();
   }
   // Script prompts belong to this turn only: drop them once handed over so a second delivery does not repeat them.

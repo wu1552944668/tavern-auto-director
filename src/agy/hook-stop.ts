@@ -6,6 +6,7 @@ import { applyMvuUpdates, computeMvuBlockSignature } from '../core/mvu-engine.js
 import { extractMemorySummary } from '../core/memory-engine.js';
 import {
   cloneCharacterMatrix,
+  expireStaleCharacterVariables,
   extractAndStripCharacterStateUpdates,
   mergeCharacterMatrix,
 } from '../core/character-matrix.js';
@@ -132,16 +133,24 @@ export async function handleStopHook(
   const storyLog = new StoryLogStore(storage.rootDir);
   const nextFloorIndex = storyLog.countTurns(storyKey) + 1;
   let latestDirectorState = storage.getStoryDirectorState(storyKey);
-  if (charUpdates.length > 0) {
+  const expiredStopCheck =
+    charUpdates.length === 0 && latestDirectorState?.characterMatrix?.length
+      ? expireStaleCharacterVariables(latestDirectorState.characterMatrix, nextFloorIndex)
+      : null;
+  if (charUpdates.length > 0 || expiredStopCheck?.expiredAny) {
     const dirBase = ensureDirectorState(latestDirectorState, nextFloorIndex);
     if (dirBase.initialCharacterMatrix === undefined) {
       dirBase.initialCharacterMatrix = cloneCharacterMatrix(dirBase.characterMatrix ?? []) ?? [];
     }
-    dirBase.characterMatrix = mergeCharacterMatrix(
-      dirBase.characterMatrix,
-      charUpdates,
-      nextFloorIndex,
-    );
+    if (charUpdates.length > 0) {
+      dirBase.characterMatrix = mergeCharacterMatrix(
+        dirBase.characterMatrix,
+        charUpdates,
+        nextFloorIndex,
+      );
+    } else if (expiredStopCheck?.expiredAny) {
+      dirBase.characterMatrix = expiredStopCheck.matrix;
+    }
     dirBase.updatedAt = new Date().toISOString();
     latestDirectorState = storage.saveStoryDirectorState(storyKey, dirBase);
   }

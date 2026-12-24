@@ -2,7 +2,11 @@ import crypto from 'node:crypto';
 import { cleanAnalyzerBodyText, extractAnalyzerBodyContent } from './analyzer-engine.js';
 import { scanLorebooks } from './lorebook-engine.js';
 import { stripThinkingBlocks } from './table-db-engine.js';
-import { formatCharacterMatrixPromptBlock } from './character-matrix.js';
+import {
+  buildDisambiguatedMatrixTokenMap,
+  formatCharacterMatrixPromptBlock,
+  normalizeCharNameKey,
+} from './character-matrix.js';
 import type { PlotPlannerConfig } from './table-db-types.js';
 import type { CharacterCard, LiveCharacterState, Lorebook, StoryDirectorState, StoryTurn } from './types.js';
 import type { DirectorStallInfo } from './story-director.js';
@@ -373,8 +377,9 @@ export function buildPlotPlannerPrompt(params: {
   const stallThreshold = Math.max(0, Math.floor(Number(director?.stallFloors) || 0));
   const defaultSystem = [
     '[System Rule]',
-    '你是本故事的剧情导演（阶段目标生成器）：不写正文，也不写逐场景的写作提纲。你在正文写手落笔之前运行，职责只有两件事——维护一份「长期 / 中期 / 短期」目标账本，并下达本轮指令，让剧情持续朝目标推进。',
-    '输出规范（只输出一个 `<director>...</director>` 块；块内每项一行「键: 值」，块外不要写解释）：',
+    '你是本故事的剧情导演（阶段目标生成器）：不写正文，也不写逐场景的写作提纲。你在正文写手落笔之前运行，按「先盘点人物状态（含场外角色时钟推进） → 后推导目标账本与碰撞推进指令」两步法运作。',
+    '第一步（可选但强烈推荐）：先输出 `<characters>...</characters>` 结算有状态变化的角色（包括近期在场角色，以及【场外角色时钟审计】里久未同场、随着时间推移应当自然推进自身短期目的/日程结果的场外角色），支持字段：长线追求 / 短期目的 / 眼下烦恼与情绪疙瘩（已真正解开写 [已消解]）/ 日常需求与自有圈子 / 认知视角与盲区 / 人际张力与对人态度 / 突遭意外（已过去写 [已消解]）。',
+    '第二步（必填）：输出一个 `<director>...</director>` 块；块内每项一行「键: 值」，块外不要写解释：',
     '阶段: 继续中期 | 切换中期 | 收束长期（三选一）',
     '长期目标: 本卷 / 最终要达成的局面（未到收束阶段保持稳定，不轻易改）',
     '中期目标: 当前阶段（通常 3–10 楼）要达成的目标',
@@ -437,11 +442,53 @@ export function buildPlotPlannerPrompt(params: {
     const dstate = director.state;
     if (dstate?.characterMatrix && dstate.characterMatrix.length > 0) {
       directorSections.push(
-        formatCharacterMatrixPromptBlock(dstate.characterMatrix, { audience: 'director' }),
+        formatCharacterMatrixPromptBlock(dstate.characterMatrix, {
+          audience: 'director',
+          currentFloor: turns.length,
+        }),
       );
+      // Off-screen character clock audit: flag characters absent for >= 3 floors so their timeline doesn't freeze!
+      if (turns.length >= 3) {
+        const tokenMap = buildDisambiguatedMatrixTokenMap(dstate.characterMatrix);
+        const recent3Blob = turns
+          .slice(-3)
+          .flatMap((t) => [t.userMessage, t.narrative, t.focusRole])
+          .filter(Boolean)
+          .join('\n')
+          .toLowerCase();
+        const earlierBlob = turns
+          .slice(0, -3)
+          .flatMap((t) => [t.userMessage, t.narrative, t.memorySummary, t.focusRole])
+          .filter(Boolean)
+          .join('\n')
+          .toLowerCase();
+        const staleOffscreen = dstate.characterMatrix.filter((c) => {
+          if (c.presenceMode === 'dormant' || c.locked) return false;
+          const tks = tokenMap.get(normalizeCharNameKey(c.name)) ?? [c.name];
+          const inRecent3 = tks.some((tk) => recent3Blob.includes(tk.toLowerCase()));
+          if (inRecent3) return false;
+          const wasSeenBefore =
+            tks.some((tk) => earlierBlob.includes(tk.toLowerCase())) ||
+            (c.updatedAtFloor !== undefined && turns.length - c.updatedAtFloor >= 3);
+          return wasSeenBefore;
+        });
+        if (staleOffscreen.length > 0) {
+          directorSections.push(
+            [
+              '【⏱️ 场外角色时钟推进审计（防止不在场人物时间冻结）】',
+              `以下已登场角色已连续 ≥3 楼未在眼前现场出现（当前第 #${turns.length} 楼${liveState?.timeOfDay ? `，当前剧情时间：${liveState.timeOfDay}` : ''}）：`,
+              ...staleOffscreen.map(
+                (c) =>
+                  `- 【${c.name}】（上次状态停留在 #${c.updatedAtFloor ?? 0} 楼：短期目的「${c.shortTermGoal}」｜日常「${c.dailyNeedsAndCircle}」）`,
+              ),
+              '请结合剧情中已经流逝的时间（跨时段/跨天），按各自真实性格与能力在 `<characters>` 中把她们的场外进度往前拨一格（例如原先筹办的事有了阶段结果、遇到新小麻烦、或日程切换），无需强行拉回本轮现场，但要保证下次重逢/联络时她们真的在过自己的日子、绝不卡在几天前的旧日程！',
+            ].join('\n'),
+          );
+        }
+      }
     } else {
       directorSections.push(
-        '【当前节点全员分层状态矩阵】\n（尚未建立：请按「先人物状态、后推导剧情」两步法，先输出 `<characters>...</characters>` 建立在场及关联核心人物的 6 层状态卡，再输出 `<director>...</director>`！）',
+        '【当前节点全员分层状态矩阵】\n（尚未建立：请按「先人物状态、后推导剧情」两步法，先输出 `<characters>...</characters>` 建立在场及关联核心人物的状态卡，再输出 `<director>...</director>`！）',
       );
     }
     const g = dstate?.goals;

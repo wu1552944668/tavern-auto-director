@@ -24,6 +24,8 @@ import {
 import { parseCharacterCardJson, parseCharacterCardPng } from '../core/card-parser.js';
 import { exportNovelAsEpub } from '../core/epub-exporter.js';
 import { reconcileDirectorStateOnRollback } from '../core/story-director.js';
+import { syncTableDbAfterRollback } from './table-db-runner.js';
+import { syncAnalyzerOnHistoryMutation } from './analyzer-runner.js';
 import {
   createDefaultState,
   resolveImBridgeConfig,
@@ -171,6 +173,9 @@ export function rollbackLatestTurn(
   if (reconciledDir) {
     storage.saveStoryDirectorState(storyKey, reconciledDir);
   }
+  const activeCard = config.activeCardId ? storage.getCard(config.activeCardId) : null;
+  syncTableDbAfterRollback(storage, storyKey, remaining, activeCard);
+  syncAnalyzerOnHistoryMutation(storage, activeCard, storyKey, remaining);
   syncSessionAfterStoryChange(storage, storyLog, config, storyKey);
   return {
     ok: true,

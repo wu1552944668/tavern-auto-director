@@ -1,6 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { ChatSlotSummary, MemoryPluginConfig, RegexScript, StoryTurn } from './types.js';
+import type {
+  CharacterNodeState,
+  ChatSlotSummary,
+  MemoryPluginConfig,
+  RegexScript,
+  StoryDirectorState,
+  StoryTurn,
+} from './types.js';
 import { applyRegexScripts } from './regex-engine.js';
 import { renameWithRetry } from './storage.js';
 import {
@@ -225,11 +232,18 @@ export class StoryLogStore {
     turnId: string,
     newNarrative: string,
     rewriteNote?: string,
+    updatedMatrixSnapshot?: ReadonlyArray<CharacterNodeState>,
   ): StoryTurn | null {
     const turns = this.readTurns(storyKey);
     const target = turns.find((t) => t.turnId === turnId);
     if (!target) return null;
     target.previousNarrative = target.narrative;
+    if (updatedMatrixSnapshot !== undefined) {
+      target.previousCharacterMatrixSnapshot = target.characterMatrixSnapshot
+        ? target.characterMatrixSnapshot.map((c) => ({ ...c }))
+        : [];
+      target.characterMatrixSnapshot = updatedMatrixSnapshot.map((c) => ({ ...c }));
+    }
     if (rewriteNote?.trim()) {
       target.lastRewriteNote = rewriteNote.trim();
     }
@@ -243,7 +257,7 @@ export class StoryLogStore {
   }
 
   /**
-   * Restores `previousNarrative` on a turn after an annotated rewrite.
+   * Restores `previousNarrative` (and backed-up `previousCharacterMatrixSnapshot`) on a turn after an annotated rewrite.
    */
   undoTurnRewrite(storyKey: string, turnId: string): StoryTurn | null {
     const turns = this.readTurns(storyKey);
@@ -252,6 +266,13 @@ export class StoryLogStore {
     target.narrative = target.previousNarrative;
     delete target.previousNarrative;
     delete target.lastRewriteNote;
+    if (target.previousCharacterMatrixSnapshot !== undefined) {
+      target.characterMatrixSnapshot =
+        target.previousCharacterMatrixSnapshot.length > 0
+          ? target.previousCharacterMatrixSnapshot
+          : undefined;
+      delete target.previousCharacterMatrixSnapshot;
+    }
     this.rewrite(storyKey, turns);
     return target;
   }
@@ -566,6 +587,7 @@ export interface StorySlotBundle {
   slotId: string;
   slotLabel?: string;
   greetingIndex?: number;
+  directorState?: StoryDirectorState;
   turns: StoryTurn[];
 }
 
@@ -573,6 +595,7 @@ export interface ParsedSlotImport {
   turns: StoryTurn[];
   greetingIndex?: number;
   slotLabel?: string;
+  directorState?: StoryDirectorState;
   detectedFormat: 'bundle' | 'tavern_jsonl' | 'st_jsonl';
 }
 
@@ -584,6 +607,7 @@ export function exportSlotAsBundle(
     slotId: string;
     slotLabel?: string;
     greetingIndex?: number;
+    directorState?: StoryDirectorState;
   },
 ): string {
   const bundle: StorySlotBundle = {
@@ -595,6 +619,7 @@ export function exportSlotAsBundle(
     slotId: meta.slotId,
     ...(meta.slotLabel ? { slotLabel: meta.slotLabel } : {}),
     ...(typeof meta.greetingIndex === 'number' ? { greetingIndex: meta.greetingIndex } : {}),
+    ...(meta.directorState ? { directorState: meta.directorState } : {}),
     turns,
   };
   return JSON.stringify(bundle, null, 2);
@@ -717,10 +742,15 @@ export function parseImportedSlot(rawText: string): ParsedSlotImport {
           if (turns.length === 0) {
             throw new Error('备份包中未找到有效剧情楼层');
           }
+          const maybeDirectorState =
+            parsed.directorState && typeof parsed.directorState === 'object'
+              ? (parsed.directorState as StoryDirectorState)
+              : undefined;
           return {
             turns,
             greetingIndex: typeof parsed.greetingIndex === 'number' ? parsed.greetingIndex : undefined,
             slotLabel: typeof parsed.slotLabel === 'string' ? parsed.slotLabel : undefined,
+            ...(maybeDirectorState ? { directorState: maybeDirectorState } : {}),
             detectedFormat: 'bundle',
           };
         }

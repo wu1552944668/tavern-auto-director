@@ -3,8 +3,10 @@ import { extractPromotedLoreCodes, extractRecalledChronicleCodes } from './plot-
 import {
   buildCharacterMatrixWriterTailContract,
   cloneCharacterMatrix,
+  computeCharacterMatrixDeliveryDigests,
   extractAndStripCharacterStateUpdates,
   formatActivePhasedStagePromptBlock,
+  formatCharacterMatrixDeltaBlock,
   formatCharacterMatrixPromptBlock,
   mergeCharacterMatrix,
   type CharacterMatrixFormatOptions,
@@ -398,6 +400,49 @@ export function formatDirectorLedgerText(
   if (tailContract) blocks.push(tailContract);
 
   return blocks.join('\n\n');
+}
+
+/**
+ * Computes initial delivery digests for a Turn-1 fresh leased writer so Turn 2..N deltas omit unchanged cards.
+ */
+export function computeDirectorLedgerDeliveryDigests(
+  state: StoryDirectorState | null | undefined,
+  matrixOpts?: CharacterMatrixFormatOptions,
+): Record<string, string> {
+  if (!state) return {};
+  return computeCharacterMatrixDeliveryDigests(state.characterMatrix, matrixOpts);
+}
+
+/**
+ * Incremental delta formatter for a REUSED leased writer (`turn-delta.ts`):
+ * sends only newly active character cards, changed fields of active characters, off-screen shifts,
+ * plus the compact active stage & goal ledger.
+ */
+export function formatDirectorLedgerDeltaText(
+  state: StoryDirectorState | null | undefined,
+  matrixOpts: CharacterMatrixFormatOptions,
+  prevDigests?: Record<string, string>,
+): { text: string; nextDigests: Record<string, string> } {
+  if (!state) return { text: '', nextDigests: {} };
+  const blocks: string[] = [];
+
+  const matrixDelta = formatCharacterMatrixDeltaBlock(state.characterMatrix, matrixOpts, prevDigests);
+  if (matrixDelta.text) blocks.push(matrixDelta.text);
+
+  const stageBlock = formatActivePhasedStagePromptBlock(state.phasedPlan);
+  if (stageBlock) blocks.push(stageBlock);
+
+  const g = state.goals;
+  if (g) {
+    const lines: string[] = ['[Director Ledger]'];
+    if (g.long) lines.push(`长期目标: ${g.long}`);
+    if (g.mid) lines.push(`中期目标: ${g.mid}`);
+    if (g.short) lines.push(`短期目标: ${g.short}`);
+    if (g.next) lines.push(`下一步: ${g.next}`);
+    if (lines.length > 1) blocks.push(lines.join('\n'));
+  }
+
+  return { text: blocks.join('\n\n'), nextDigests: matrixDelta.nextDigests };
 }
 
 function parseDirectorFields(block: string): Record<string, string> {

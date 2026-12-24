@@ -5,6 +5,7 @@ import zlib from 'node:zlib';
 import { execSync, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  classifyCharacterMatrixForWriter,
   extractAndStripCharacterStateUpdates,
   formatActivePhasedStagePromptBlock,
   formatCharacterMatrixPromptBlock,
@@ -17,10 +18,15 @@ import {
   formatDirectorLedgerText,
   parseDirectorOutput,
 } from '../src/core/story-director.js';
+import { buildPlotPlannerPrompt } from '../src/core/plot-planner.js';
+import { DEFAULT_PLOT_PLANNER_CONFIG } from '../src/core/table-db-types.js';
+import { buildDefaultTableTemplate } from '../src/core/table-db-defaults.js';
+import { captureTableFloorSnapshot, createStoryTableDatabaseState } from '../src/core/table-db-engine.js';
 import { exportNovelAsEpub } from '../src/core/epub-exporter.js';
 import { StoryLogStore, resolveStoryKey } from '../src/core/story-log.js';
 import { TavernStorage } from '../src/core/storage.js';
 import { buildWriterTicketInjection } from '../src/agy/hook-session-start.js';
+import { buildTurnDelta, markTurnDeltaDelivered } from '../src/agy/turn-delta.js';
 
 const tempDirs: string[] = [];
 const children: ChildProcessWithoutNullStreams[] = [];
@@ -647,4 +653,338 @@ describe('6-Layer Character Node Matrix & Phased Stage Blueprint (Underlying Eng
     expect(advisorPrompt).toContain('美智留专属乐队执念');
     expect(advisorPrompt).toContain('### 【波岛出海】（学妹画师） [💤休眠]');
   });
+
+  it('covers surname disambiguation, relationalStance, TTL decay/[已消解], off-screen clock audit, and reused-writer delta diff', () => {
+    // 1. Same-surname sibling disambiguation (`雪之下雪乃` vs `雪之下阳乃`) + `relationalStance` + TTL decay + `[已消解]`
+    let matrix = mergeCharacterMatrix(
+      undefined,
+      [
+        {
+          name: '雪之下雪乃',
+          roleTag: '侍奉部部长',
+          longTermPursuit: '不靠家族光环证明自身正确性',
+          shortTermGoal: '独自处理文化祭委托',
+          immediateWorryAndGrudge: '对有人瞒着她私下求助姐姐感到刺痛与冷淡',
+          dailyNeedsAndCircle: '午休独自看文库本喂猫',
+          knowledgeAndBlindSpots: '不知道阳乃今晚会突袭公寓',
+          relationalStance: '对阳乃既畏惧又好强抗拒；对比企谷表面毒舌实则开始在意其看法',
+          unexpectedVariable: '文化祭器材室钥匙突然遗失',
+        },
+        {
+          name: '雪之下阳乃',
+          roleTag: '雪之下家长女',
+          longTermPursuit: '履行家族继承人职责并试探妹妹极限',
+          shortTermGoal: '借社交酒会观察各方反应',
+          immediateWorryAndGrudge: '暂无',
+          dailyNeedsAndCircle: '大学社交圈与家族应酬',
+          knowledgeAndBlindSpots: '不清楚侍奉部内部真正摩擦细节',
+          relationalStance: '对雪乃带着残酷的宠溺与审视',
+        },
+      ],
+      1,
+      { fromUserUi: true },
+    );
+
+    // Mentioning `雪之下雪乃` in active scene MUST NOT false-trigger unintroduced `雪之下阳乃` via shared `雪之下`!
+    const classified = classifyCharacterMatrixForWriter(matrix, {
+      audience: 'writer',
+      activeScanTexts: ['雪之下雪乃合上书本，冷冷地看向窗外。'],
+      historyScanTexts: ['侍奉部活动室里只有雪乃一个人。'],
+      currentFloor: 1,
+    });
+    expect(classified.active.map((c) => c.name)).toEqual(['雪之下雪乃']);
+    expect(classified.offscreen).toHaveLength(0);
+    expect(classified.omitted.map((c) => c.name)).toEqual(['雪之下阳乃']);
+
+    const blockAt1 = formatCharacterMatrixPromptBlock(matrix, {
+      audience: 'writer',
+      activeScanTexts: ['雪乃坐在窗边。'],
+      currentFloor: 1,
+    });
+    expect(blockAt1).toContain('🤝 人际张力与对人态度：对阳乃既畏惧又好强抗拒');
+    expect(blockAt1).toContain('🎲 突遭意外/变数：文化祭器材室钥匙突然遗失');
+
+    // At Floor 4 (1 + 3 >= TTL 3), stale `unexpectedVariable` auto-expires on update, and `[已消解]` clears grudge!
+    const parsedClear = extractAndStripCharacterStateUpdates(
+      '钥匙找到了，误会也说开了。\n<char_state_update>\n[角色: 雪之下雪乃]\n眼下烦恼与情绪疙瘩: [已消解]\n人际张力与对人态度: 对对方坦白动机后态度缓和\n</char_state_update>',
+    );
+    matrix = mergeCharacterMatrix(matrix, parsedClear.updates, 4);
+    expect(matrix[0].unexpectedVariable).toBeUndefined();
+    expect(matrix[0].immediateWorryAndGrudge).toContain('已消解');
+    expect(matrix[0].relationalStance).toBe('对对方坦白动机后态度缓和');
+
+    // 2. Off-screen clock audit in `buildPlotPlannerPrompt` when a debuted character has been absent >= 3 floors
+    const turns = [
+      { turnId: 't1', index: 1, narrative: '阳乃在走廊打了个照面便匆匆离开去赶酒会。', createdAt: '' },
+      { turnId: 't2', index: 2, narrative: '雪乃在活动室整理文件。', createdAt: '' },
+      { turnId: 't3', index: 3, narrative: '雪乃在天台吹风。', createdAt: '' },
+      { turnId: 't4', index: 4, narrative: '雪乃在图书馆查资料。', createdAt: '' },
+    ];
+    let dirState = createDirectorState(0);
+    dirState.characterMatrix = matrix;
+    const plannerPrompt = buildPlotPlannerPrompt({
+      config: DEFAULT_PLOT_PLANNER_CONFIG,
+      turns,
+      liveState: {
+        location: '图书馆',
+        timeOfDay: '三天后·周六傍晚',
+        mood: '平静',
+        outfit: '校服',
+        affection: 50,
+        inventory: [],
+        activeGoals: [],
+        summary: '',
+        customFields: {},
+        updatedAt: '',
+      },
+      director: { state: dirState, adaptive: true, maxInterval: 40 },
+    });
+    expect(plannerPrompt.userPrompt).toContain('【⏱️ 场外角色时钟推进审计（防止不在场人物时间冻结）】');
+    expect(plannerPrompt.userPrompt).toContain('【雪之下阳乃】');
+    expect(plannerPrompt.userPrompt).toContain('三天后·周六傍晚');
+
+    // 3. Reused leased writer (`buildTurnDelta`) incremental Diff (zero 4-law repetition on Turn 2!)
+    const dir = makeTempDir();
+    const storage = new TavernStorage(dir);
+    const storyLog = new StoryLogStore(dir);
+    storage.saveCard({
+      id: 'card_lease',
+      name: '雪之下雪乃',
+      description: '侍奉部部长',
+      personality: '清冷毒舌',
+      scenario: '活动室',
+      firstMessage: '请进，雪乃正在泡红茶。',
+      alternateGreetings: [],
+      messageExample: '',
+      systemPrompt: '',
+      postHistoryInstructions: '',
+      creatorNotes: '',
+      tags: [],
+      importedAt: new Date().toISOString(),
+    });
+    storage.saveConfig({ enabled: true, activeCardId: 'card_lease', directorMode: true, writerLeaseMaxTurns: 6 });
+    storage.setWindowBinding('conv_lease', { cardId: 'card_lease', slotId: 'default' });
+    const pSess = storage.getSession('conv_lease');
+    pSess.rpModeActive = true;
+    storage.saveSession(pSess);
+
+    const leaseStoryKey = resolveStoryKey('card_lease', 'default');
+    storage.saveStoryDirectorState(leaseStoryKey, dirState);
+
+    // Spawn fresh Turn-1 writer -> records initial `deliveredMatrixDigests` on `writerLease`
+    const t1Ticket = storage.createDispatchTicket({
+      conversationId: 'conv_lease',
+      cardId: 'card_lease',
+      slotId: 'default',
+      input: '坐下喝茶',
+      dispatchedAt: Date.now(),
+    });
+    const t1Out = buildWriterTicketInjection(t1Ticket, 'writer_reused_sub', storage);
+    const t1Sys = t1Out.injectSteps?.[0]?.systemMessage?.systemMessage ?? '';
+    expect(t1Sys).toContain('去中心化独立圆心');
+
+    storyLog.appendTurn(leaseStoryKey, { userMessage: '坐下喝茶', narrative: '雪乃递过茶杯。' });
+    const afterT1Sess = storage.getSession('conv_lease');
+    expect(afterT1Sess.writerLease?.deliveredMatrixDigests).toBeDefined();
+    afterT1Sess.lastIssuedCommitId = 'turn_delta_2';
+    afterT1Sess.lastUserInputForCommit = '继续闲聊';
+    storage.saveSession(afterT1Sess);
+
+    // Turn 2 with ZERO matrix changes -> delta should NOT repeat the 4-law header or unchanged Yukino card!
+    const deltaUnchanged = buildTurnDelta({
+      storage,
+      storyKey: leaseStoryKey,
+      sessionConversationId: 'conv_lease',
+      cardId: 'card_lease',
+    });
+    expect(deltaUnchanged).not.toBeNull();
+    expect(deltaUnchanged!.text).not.toContain('去中心化独立圆心');
+    expect(deltaUnchanged!.text).not.toContain('不靠家族光环证明自身正确性');
+    markTurnDeltaDelivered(storage, deltaUnchanged!, 'conv_lease');
+
+    // Turn 3 where Yukino's `shortTermGoal` changed AND Haruno enters the scene -> emits ONLY Yukino's changed field + Haruno's full card!
+    dirState.characterMatrix = mergeCharacterMatrix(
+      dirState.characterMatrix,
+      [{ name: '雪之下雪乃', shortTermGoal: '准备应对姐姐的突然来访' }],
+      2,
+    );
+    storage.saveStoryDirectorState(leaseStoryKey, dirState);
+    const s3 = storage.getSession('conv_lease');
+    s3.lastIssuedCommitId = 'turn_delta_3';
+    s3.lastUserInputForCommit = '门突然被推开，雪之下阳乃笑眯眯地走了进来';
+    storage.saveSession(s3);
+
+    const deltaChanged = buildTurnDelta({
+      storage,
+      storyKey: leaseStoryKey,
+      sessionConversationId: 'conv_lease',
+      cardId: 'card_lease',
+    });
+    expect(deltaChanged!.text).toContain('【雪之下雪乃】（🔄 本轮状态变更）');
+    expect(deltaChanged!.text).toContain('准备应对姐姐的突然来访');
+    expect(deltaChanged!.text).not.toContain('不靠家族光环证明自身正确性');
+    expect(deltaChanged!.text).toContain('【雪之下阳乃】（雪之下家长女） [🟢 本轮新入场/升格在场]');
+    expect(deltaChanged!.text).toContain('履行家族继承人职责并试探妹妹极限');
+  });
+
+  it('syncs TableDB on rollback, backs up/restores matrix on annotated rewrite/undo, packs directorState in slot bundles, cleans deleted slots, and flags stale #0 greeting switches', async () => {
+    const serverEntry = path.resolve(process.cwd(), 'dist/agy/mcp-server.js');
+    if (!fs.existsSync(serverEntry)) {
+      execSync('npm run build:backend', { cwd: process.cwd(), stdio: 'pipe' });
+    }
+
+    const dataDir = makeTempDir();
+    const storage = new TavernStorage(dataDir);
+    storage.saveCard({
+      id: 'card_lifecycle',
+      name: '冬马和纱',
+      description: '天才钢琴少女',
+      personality: '孤高别扭',
+      scenario: '第二音乐室',
+      firstMessage: '开场白A：放学后的第二音乐室传来钢琴声。',
+      alternateGreetings: ['开场白B：三年后的维也纳机场重逢。'],
+      messageExample: '',
+      systemPrompt: '',
+      postHistoryInstructions: '',
+      creatorNotes: '',
+      tags: [],
+      importedAt: new Date().toISOString(),
+    });
+    storage.saveConfig({ activeCardId: 'card_lifecycle', enabled: true, directorMode: true });
+    storage.setWindowBinding('conv_life', { cardId: 'card_lifecycle', slotId: 'default' });
+    const sess = storage.getSession('conv_life');
+    sess.rpModeActive = true;
+    storage.saveSession(sess);
+
+    const proc = spawn('node', [serverEntry], {
+      env: { ...process.env, TAVERN_DATA_DIR: dataDir },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    children.push(proc);
+    const client = new StdioMcpClient(proc);
+    await client.request('initialize', {
+      protocolVersion: '2024-11-05',
+      capabilities: {},
+      clientInfo: { name: 'lifecycle-e2e', version: '1.0' },
+    });
+
+    // 1. At Floor #0 (Greeting 0), save matrix -> switching to Greeting 1 flags `matrixGreetingStale: true`!
+    await client.callTool('story_app_call', {
+      action: 'story_app_update_character_matrix',
+      params: {
+        conversationId: 'conv_life',
+        characters: [
+          {
+            name: '冬马和纱',
+            longTermPursuit: '追逐母亲级别的钢琴境界',
+            shortTermGoal: '偷偷在隔壁音乐室合奏',
+            immediateWorryAndGrudge: '害怕打破现存距离',
+            dailyNeedsAndCircle: '翘课练琴吃甜食',
+            knowledgeAndBlindSpots: '不知道雪菜已经察觉琴声',
+            relationalStance: '嘴硬嫌弃实则极度依赖',
+          },
+        ],
+      },
+    });
+    const afterGreetSwitch = await client.callTool('story_app_call', {
+      action: 'story_app_select_greeting',
+      params: { conversationId: 'conv_life', index: 1 },
+    });
+    expect(afterGreetSwitch.structured.matrixGreetingStale).toBe(true);
+    // Switch back to Greeting 0 -> no longer stale!
+    const backToGreet0 = await client.callTool('story_app_call', {
+      action: 'story_app_select_greeting',
+      params: { conversationId: 'conv_life', index: 0 },
+    });
+    expect(backToGreet0.structured.matrixGreetingStale).toBe(false);
+
+    // 2. Commit Floor #1 & Floor #2, seed TableDB snapshots at ordinal 2 & 4, then test annotated rewrite + undo!
+    const c1 = await client.callTool('story_commit_turn', {
+      conversationId: 'conv_life',
+      narrative: '第一楼：音乐室午后合奏。\n<char_state_update>\n[角色: 冬马和纱]\n眼下烦恼与情绪疙瘩: 第1楼轻微害羞别扭\n</char_state_update>',
+    });
+    const turn1Id = (c1.structured.committedTurn as { turnId: string }).turnId;
+
+    const c2 = await client.callTool('story_commit_turn', {
+      conversationId: 'conv_life',
+      narrative: '第二楼：放学争执。\n<char_state_update>\n[角色: 冬马和纱]\n眼下烦恼与情绪疙瘩: 第2楼摔门冷战\n</char_state_update>',
+    });
+    const turn2Id = (c2.structured.committedTurn as { turnId: string }).turnId;
+
+    const storyKey = resolveStoryKey('card_lifecycle', 'default');
+    expect(storage.getStoryDirectorState(storyKey)?.characterMatrix?.[0].immediateWorryAndGrudge).toBe(
+      '第2楼摔门冷战',
+    );
+
+    // Annotated in-place rewrite of Floor #2 changes outcome from cold war to reconciliation -> updates matrix!
+    await client.callTool('story_commit_turn', {
+      conversationId: 'conv_life',
+      rewriteTurnId: turn2Id,
+      rewriteNote: '改为坦诚留下来练琴',
+      narrative:
+        '第二楼重写版：和纱停下脚步坐回琴凳。\n<char_state_update>\n[角色: 冬马和纱]\n眼下烦恼与情绪疙瘩: 重写后心结松动愿意留下合奏\n</char_state_update>',
+    });
+    expect(storage.getStoryDirectorState(storyKey)?.characterMatrix?.[0].immediateWorryAndGrudge).toBe(
+      '重写后心结松动愿意留下合奏',
+    );
+
+    // Undo chapter rewrite -> restores BOTH old Floor #2 narrative AND old Floor #2 characterMatrix (`第2楼摔门冷战`)!
+    await client.callTool('story_app_call', {
+      action: 'story_app_undo_chapter_rewrite',
+      params: { conversationId: 'conv_life', turnId: turn2Id },
+    });
+    expect(storage.getStoryDirectorState(storyKey)?.characterMatrix?.[0].immediateWorryAndGrudge).toBe(
+      '第2楼摔门冷战',
+    );
+
+    // Seed TableDB with snapshot at ordinal 2 (Floor #1) and mutated row at ordinal 3 (Floor #2), then roll back to Floor #1!
+    const tdb = createStoryTableDatabaseState(storyKey, 'card_lifecycle', buildDefaultTableTemplate());
+    const firstSheetUid = tdb.sheetOrder[0];
+    tdb.sheets[firstSheetUid].content.push(['第1楼记录']);
+    captureTableFloorSnapshot(tdb, 2);
+    tdb.sheets[firstSheetUid].content.push(['第2楼未来剧透记录_退楼后必须消失']);
+    captureTableFloorSnapshot(tdb, 3);
+    storage.saveStoryTableDatabase(storyKey, tdb);
+
+    await client.callTool('story_app_call', {
+      action: 'story_app_rollback_turn',
+      params: { conversationId: 'conv_life', turnId: turn1Id, inclusive: true },
+    });
+    expect(storage.getStoryDirectorState(storyKey)?.characterMatrix?.[0].immediateWorryAndGrudge).toBe(
+      '第1楼轻微害羞别扭',
+    );
+    const tdbAfterRollback = storage.getStoryTableDatabase(storyKey);
+    expect(JSON.stringify(tdbAfterRollback?.sheets[firstSheetUid].content)).toContain('第1楼记录');
+    expect(JSON.stringify(tdbAfterRollback?.sheets[firstSheetUid].content)).not.toContain('第2楼未来剧透记录');
+
+    // 3. Export `.tavern.json` bundle -> Import into a new slot -> preserves full `characterMatrix` -> Delete imported slot cleans all sidecars!
+    const expRes = await client.callTool('story_app_call', {
+      action: 'story_app_export_slot',
+      params: { conversationId: 'conv_life', format: 'bundle' },
+    });
+    const bundleText = expRes.structured.content as string;
+    expect(bundleText).toContain('第1楼轻微害羞别扭');
+
+    const impRes = await client.callTool('story_app_call', {
+      action: 'story_app_import_slot',
+      params: {
+        conversationId: 'conv_life',
+        fileName: 'kazusa_backup.tavern.json',
+        content: bundleText,
+      },
+    });
+    const importedSlotId = impRes.structured.activeChatSlot as string;
+    expect(importedSlotId).not.toBe('default');
+    const importedStoryKey = resolveStoryKey('card_lifecycle', importedSlotId);
+    expect(
+      storage.getStoryDirectorState(importedStoryKey)?.characterMatrix?.[0].immediateWorryAndGrudge,
+    ).toBe('第1楼轻微害羞别扭');
+
+    // Delete imported slot -> cleans up `StoryDirectorState` completely (zero ghost files!)
+    await client.callTool('story_app_call', {
+      action: 'story_app_delete_chat_slot',
+      params: { conversationId: 'conv_life', slotId: importedSlotId },
+    });
+    expect(storage.getStoryDirectorState(importedStoryKey)).toBeNull();
+  }, 25_000);
 });

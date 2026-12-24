@@ -5,23 +5,29 @@ import type {
   StoryPhasedPlan,
 } from './types.js';
 
+/** Default floors before an unrefreshed `unexpectedVariable` automatically decays/clears. */
+export const DEFAULT_UNEXPECTED_VARIABLE_TTL_FLOORS = 3;
+
 export interface PartialCharacterNodeUpdate {
   name: string;
   roleTag?: string;
+  aliases?: string[];
   longTermPursuit?: string;
   shortTermGoal?: string;
   immediateWorryAndGrudge?: string;
   dailyNeedsAndCircle?: string;
   knowledgeAndBlindSpots?: string;
+  relationalStance?: string;
   unexpectedVariable?: string;
+  unexpectedVariableFloor?: number;
   locked?: boolean;
   presenceMode?: 'auto' | 'pinned' | 'dormant';
 }
 
 export interface CharacterMatrixFormatOptions {
   /**
-   * 'director': full 6-layer view of ALL characters (for director-advisor & story-plot-planner).
-   * 'writer': 3-tier on-demand filtering (Active 6-layer + Off-screen 1-line digest + Unintroduced/Dormant 0-token).
+   * 'director': full view of ALL characters (for director-advisor & story-plot-planner).
+   * 'writer': 3-tier on-demand filtering (Active full card + Off-screen 1-line digest + Unintroduced/Dormant 0-token).
    * Defaults to 'director' unless explicitly set to 'writer'.
    */
   audience?: 'writer' | 'director';
@@ -31,20 +37,34 @@ export interface CharacterMatrixFormatOptions {
   historyScanTexts?: ReadonlyArray<string | undefined>;
   /** Primary card character name (treated as active unless explicitly dormant or unintroduced). */
   primaryCardName?: string;
+  /** Current committed floor count (used for TTL filtering of stale unexpected variables). */
+  currentFloor?: number;
 }
 
 export function cloneCharacterMatrix(
   matrix: ReadonlyArray<CharacterNodeState> | undefined,
 ): CharacterNodeState[] | undefined {
   if (!matrix) return undefined;
-  return matrix.map((c) => ({ ...c }));
+  return matrix.map((c) => ({
+    ...c,
+    ...(c.aliases ? { aliases: [...c.aliases] } : {}),
+  }));
 }
 
-function normalizeCharNameKey(name: string): string {
+export function normalizeCharNameKey(name: string): string {
   return name
     .trim()
     .toLowerCase()
     .replace(/[\s·•・\-_（）()【】「」『』"']/g, '');
+}
+
+const CLEARED_VALUE_RE =
+  /^(?:无|暂无|无明显|没有|已消解|已解决|已解除|已平复|已过去|已结束|\[已消解\]|【已消解】|\[clear\]|none|clear|null|-|—)$/i;
+
+export function isClearedStateValue(val: string | undefined): boolean {
+  if (val === undefined) return false;
+  const trimmed = val.trim();
+  return trimmed.length === 0 || CLEARED_VALUE_RE.test(trimmed);
 }
 
 const GENERIC_ROLE_WORDS = new Set([
@@ -66,23 +86,34 @@ const GENERIC_ROLE_WORDS = new Set([
 ]);
 
 /**
- * Generates searchable name/alias tokens for a character so both full names (`霞之丘诗羽`,
- * `泽村·斯潘塞·英梨梨`, `安达樱`) and natural in-story forms (`诗羽`, `英梨梨`, `安达`) match reliably.
+ * Generates raw candidate name/alias tokens for a single character name.
+ * Note: For multi-character matrices, use `buildDisambiguatedMatrixTokenMap` so shared
+ * family surnames (e.g. `雪之下雪乃` vs `雪之下阳乃`, `波岛出海` vs `波岛伊织`) are automatically removed!
  */
-export function buildCharacterNameTokens(rawName: string): string[] {
+export function buildCharacterNameTokens(
+  rawName: string,
+  explicitAliases?: ReadonlyArray<string>,
+): { exactTokens: string[]; subTokens: string[] } {
   const trimmed = String(rawName ?? '').trim();
-  if (!trimmed) return [];
+  if (!trimmed) return { exactTokens: [], subTokens: [] };
 
-  const tokens = new Set<string>();
+  const exact = new Set<string>();
+  const subs = new Set<string>();
+
   const parenMatch = /^([^（(]+?)\s*[（(]([^）)]+)[）)]\s*$/.exec(trimmed);
   const baseName = (parenMatch ? parenMatch[1] : trimmed).trim();
-  if (baseName.length >= 2) tokens.add(baseName);
+  if (baseName.length >= 1) exact.add(baseName);
+
+  for (const al of explicitAliases ?? []) {
+    const clean = al.trim();
+    if (clean.length >= 2) exact.add(clean);
+  }
 
   if (parenMatch?.[2]) {
     for (const part of parenMatch[2].split(/[\/／、,，\s]+/)) {
       const clean = part.trim();
       if (clean.length >= 2 && !GENERIC_ROLE_WORDS.has(clean)) {
-        tokens.add(clean);
+        subs.add(clean);
       }
     }
   }
@@ -91,21 +122,68 @@ export function buildCharacterNameTokens(rawName: string): string[] {
     .split(/[\s·•・\/／\-_]+/)
     .map((s) => s.trim())
     .filter((s) => s.length >= 2);
-  for (const seg of segments) {
-    tokens.add(seg);
+  if (segments.length > 1) {
+    for (const seg of segments) {
+      subs.add(seg);
+    }
+  } else if (/^[\u4e00-\u9fa5]{3,6}$/.test(baseName)) {
+    // Undivided CJK full name: generate surname prefix(es) and given-name suffix.
+    // Shared family prefixes across siblings will be pruned by `buildDisambiguatedMatrixTokenMap`.
+    subs.add(baseName.slice(0, 2));
+    if (baseName.length >= 5) {
+      subs.add(baseName.slice(0, 3)); // e.g. 雪之下 / 霞之丘 / 小木曾
+    }
+    subs.add(baseName.slice(-2)); // e.g. 雪乃 / 阳乃 / 诗羽 / 黛玉
   }
 
-  // For undivided 3..6 CJK full names (e.g. 霞之丘诗羽, 雪之下雪乃, 安达樱, 林黛玉),
-  // include first-2 (surname form like 安达) and last-2 (given-name form like 诗羽 / 黛玉).
-  if (segments.length <= 1 && /^[\u4e00-\u9fa5]{3,6}$/.test(baseName)) {
-    tokens.add(baseName.slice(0, 2));
-    tokens.add(baseName.slice(-2));
+  return {
+    exactTokens: Array.from(exact),
+    subTokens: Array.from(subs).filter((t) => !exact.has(t)),
+  };
+}
+
+/**
+ * Builds per-character search tokens across the whole matrix with **automatic shared-surname / prefix disambiguation**:
+ * Any sub-token shared by 2+ characters (such as `雪之`/`雪之下` for `雪之下雪乃` & `雪之下阳乃`,
+ * or `波岛` for `波岛出海` & `波岛伊织`, or `泽村` for mother/daughter) is stripped so one sibling's
+ * appearance never false-triggers the other sibling!
+ */
+export function buildDisambiguatedMatrixTokenMap(
+  matrix: ReadonlyArray<CharacterNodeState>,
+): Map<string, string[]> {
+  const perChar = matrix.map((c) => ({
+    key: normalizeCharNameKey(c.name),
+    ...buildCharacterNameTokens(c.name, c.aliases),
+  }));
+
+  const subTokenOwnerCount = new Map<string, number>();
+  for (const item of perChar) {
+    const seenForThisChar = new Set<string>();
+    for (const tk of [...item.exactTokens, ...item.subTokens]) {
+      const lower = tk.toLowerCase();
+      if (seenForThisChar.has(lower)) continue;
+      seenForThisChar.add(lower);
+      subTokenOwnerCount.set(lower, (subTokenOwnerCount.get(lower) ?? 0) + 1);
+    }
   }
 
-  if (tokens.size === 0 && baseName.length === 1) {
-    tokens.add(baseName);
+  const out = new Map<string, string[]>();
+  for (const item of perChar) {
+    const uniqueSubs = item.subTokens.filter(
+      (tk) => (subTokenOwnerCount.get(tk.toLowerCase()) ?? 0) <= 1,
+    );
+    // Also remove any subToken that is a prefix/substring of ANOTHER character's exact name!
+    const safeSubs = uniqueSubs.filter((tk) => {
+      const lower = tk.toLowerCase();
+      return !perChar.some(
+        (other) =>
+          other.key !== item.key &&
+          other.exactTokens.some((et) => et.toLowerCase().includes(lower)),
+      );
+    });
+    out.set(item.key, [...item.exactTokens, ...safeSubs]);
   }
-  return Array.from(tokens);
+  return out;
 }
 
 function textMentionsCharacter(blobLower: string, tokens: ReadonlyArray<string>): boolean {
@@ -122,6 +200,18 @@ function isExplicitlyUnintroducedTag(roleTag?: string): boolean {
   return /未登场|未出场|暂未出场|远期登场/.test(roleTag);
 }
 
+function isUnexpectedVariableExpired(
+  c: CharacterNodeState,
+  currentFloor?: number,
+  ttlFloors = DEFAULT_UNEXPECTED_VARIABLE_TTL_FLOORS,
+): boolean {
+  if (!c.unexpectedVariable) return false;
+  if (currentFloor === undefined) return false;
+  const setFloor = c.unexpectedVariableFloor ?? c.updatedAtFloor;
+  if (setFloor === undefined) return false;
+  return currentFloor - setFloor >= ttlFloors;
+}
+
 export interface ClassifiedCharacterMatrix {
   active: CharacterNodeState[];
   offscreen: CharacterNodeState[];
@@ -130,7 +220,7 @@ export interface ClassifiedCharacterMatrix {
 
 /**
  * Splits the playthrough's character matrix into 3 tiers for `story-writer`:
- * 1. `active`: On-screen / mentioned in recent 2 floors, current input, beat, directive, or `pinned` -> Full 6 layers.
+ * 1. `active`: On-screen / mentioned in recent 2 floors, current input, beat, directive, or `pinned` -> Full layers.
  * 2. `offscreen`: Previously debuted in `#0` opening or earlier floors, currently away -> 1-line compact off-screen digest.
  * 3. `omitted`: Not yet debuted in the story (or explicitly `dormant`) -> 0 tokens (excluded from writer prompt).
  */
@@ -154,6 +244,7 @@ export function classifyCharacterMatrixForWriter(
     .join('\n')
     .toLowerCase();
   const primaryLower = (opts.primaryCardName ?? '').trim().toLowerCase();
+  const tokenMap = buildDisambiguatedMatrixTokenMap(matrix);
 
   const active: CharacterNodeState[] = [];
   const offscreen: CharacterNodeState[] = [];
@@ -169,12 +260,13 @@ export function classifyCharacterMatrixForWriter(
       continue;
     }
 
-    const tokens = buildCharacterNameTokens(c.name);
+    const key = normalizeCharNameKey(c.name);
+    const tokens = tokenMap.get(key) ?? [c.name];
     const inActive = textMentionsCharacter(activeBlob, tokens);
     const matchesPrimaryCard =
       Boolean(primaryLower) &&
       !isExplicitlyUnintroducedTag(c.roleTag) &&
-      (normalizeCharNameKey(c.name) === normalizeCharNameKey(primaryLower) ||
+      (key === normalizeCharNameKey(primaryLower) ||
         (tokens.some((tk) => tk.toLowerCase() === primaryLower) && matrix.length <= 3));
 
     if (inActive || matchesPrimaryCard) {
@@ -192,8 +284,6 @@ export function classifyCharacterMatrixForWriter(
     }
   }
 
-  // Fallback safeguard: on a brand-new from-scratch start with generic input ("开始第一章") where
-  // neither activeBlob nor historyBlob named anyone yet, keep up to 3 non-dormant, non-unintroduced leads active.
   if (active.length === 0 && offscreen.length === 0) {
     const candidates = omitted.filter(
       (c) => c.presenceMode !== 'dormant' && !isExplicitlyUnintroducedTag(c.roleTag),
@@ -213,20 +303,46 @@ export function classifyCharacterMatrixForWriter(
 }
 
 /**
+ * Automatically expires stale `unexpectedVariable` fields older than `ttlFloors` across unlocked characters.
+ */
+export function expireStaleCharacterVariables(
+  matrix: ReadonlyArray<CharacterNodeState> | undefined,
+  currentFloor: number,
+  ttlFloors = DEFAULT_UNEXPECTED_VARIABLE_TTL_FLOORS,
+): { matrix: CharacterNodeState[]; expiredAny: boolean } {
+  if (!matrix || matrix.length === 0) return { matrix: [], expiredAny: false };
+  let expiredAny = false;
+  const next = matrix.map((c) => {
+    if (!c.locked && isUnexpectedVariableExpired(c, currentFloor, ttlFloors)) {
+      expiredAny = true;
+      const copy = { ...c };
+      delete copy.unexpectedVariable;
+      delete copy.unexpectedVariableFloor;
+      return copy;
+    }
+    return { ...c };
+  });
+  return { matrix: next, expiredAny };
+}
+
+/**
  * Merges full or partial character node state updates into the existing matrix.
  * - Matches characters by normalized name.
- * - Preserves untouched layers on partial incremental updates.
+ * - Supports explicit clearing (`[已消解]` / `无` / empty) for `unexpectedVariable` & `immediateWorryAndGrudge`.
+ * - Auto-expires stale `unexpectedVariable` older than `DEFAULT_UNEXPECTED_VARIABLE_TTL_FLOORS` when `currentFloor` advances.
  * - Respects `locked === true` on automated model updates unless `fromUserUi === true`.
  */
 export function mergeCharacterMatrix(
   existing: ReadonlyArray<CharacterNodeState> | undefined,
   incoming: ReadonlyArray<PartialCharacterNodeUpdate>,
   currentFloor?: number,
-  opts?: { fromUserUi?: boolean; replaceAll?: boolean },
+  opts?: { fromUserUi?: boolean; replaceAll?: boolean; ttlFloors?: number },
 ): CharacterNodeState[] {
   const base: CharacterNodeState[] = opts?.replaceAll
     ? []
-    : (existing ?? []).map((c) => ({ ...c }));
+    : (existing ?? []).map((c) => ({ ...c, ...(c.aliases ? { aliases: [...c.aliases] } : {}) }));
+
+  const updatedKeysThisCall = new Set<string>();
 
   for (const raw of incoming) {
     const cleanName = String(raw.name ?? '').trim();
@@ -240,46 +356,106 @@ export function mergeCharacterMatrix(
       if (prev.locked && !opts?.fromUserUi) {
         continue;
       }
+
+      let nextWorry = prev.immediateWorryAndGrudge;
+      if (raw.immediateWorryAndGrudge !== undefined) {
+        const w = raw.immediateWorryAndGrudge.trim();
+        if (isClearedStateValue(w)) {
+          nextWorry = '原有情绪疙瘩已消解，当前心态平稳';
+        } else if (w) {
+          nextWorry = w;
+        }
+      }
+
+      let nextUnexpected = prev.unexpectedVariable;
+      let nextUnexpectedFloor = prev.unexpectedVariableFloor;
+      if (raw.unexpectedVariable !== undefined) {
+        const uv = raw.unexpectedVariable.trim();
+        if (isClearedStateValue(uv)) {
+          nextUnexpected = undefined;
+          nextUnexpectedFloor = undefined;
+        } else {
+          nextUnexpected = uv;
+          nextUnexpectedFloor =
+            raw.unexpectedVariableFloor ?? currentFloor ?? prev.unexpectedVariableFloor ?? 0;
+          updatedKeysThisCall.add(key);
+        }
+      }
+
+      let nextStance = prev.relationalStance;
+      if (raw.relationalStance !== undefined) {
+        const rs = raw.relationalStance.trim();
+        nextStance = isClearedStateValue(rs) ? undefined : rs;
+      }
+
       base[idx] = {
         ...prev,
         name: cleanName,
         ...(raw.roleTag !== undefined && raw.roleTag.trim() ? { roleTag: raw.roleTag.trim() } : {}),
+        ...(raw.aliases !== undefined ? { aliases: raw.aliases.map((a) => a.trim()).filter(Boolean) } : {}),
         ...(raw.longTermPursuit !== undefined && raw.longTermPursuit.trim()
           ? { longTermPursuit: raw.longTermPursuit.trim() }
           : {}),
         ...(raw.shortTermGoal !== undefined && raw.shortTermGoal.trim()
           ? { shortTermGoal: raw.shortTermGoal.trim() }
           : {}),
-        ...(raw.immediateWorryAndGrudge !== undefined && raw.immediateWorryAndGrudge.trim()
-          ? { immediateWorryAndGrudge: raw.immediateWorryAndGrudge.trim() }
-          : {}),
+        immediateWorryAndGrudge: nextWorry,
         ...(raw.dailyNeedsAndCircle !== undefined && raw.dailyNeedsAndCircle.trim()
           ? { dailyNeedsAndCircle: raw.dailyNeedsAndCircle.trim() }
           : {}),
         ...(raw.knowledgeAndBlindSpots !== undefined && raw.knowledgeAndBlindSpots.trim()
           ? { knowledgeAndBlindSpots: raw.knowledgeAndBlindSpots.trim() }
           : {}),
-        ...(raw.unexpectedVariable !== undefined
-          ? { unexpectedVariable: raw.unexpectedVariable.trim() || undefined }
-          : {}),
+        relationalStance: nextStance,
+        unexpectedVariable: nextUnexpected,
+        unexpectedVariableFloor: nextUnexpected ? nextUnexpectedFloor : undefined,
         ...(raw.locked !== undefined ? { locked: raw.locked } : {}),
         ...(raw.presenceMode !== undefined ? { presenceMode: raw.presenceMode } : {}),
         ...(currentFloor !== undefined ? { updatedAtFloor: currentFloor } : {}),
       };
     } else {
+      const uvRaw = raw.unexpectedVariable?.trim();
+      const hasUv = Boolean(uvRaw && !isClearedStateValue(uvRaw));
+      if (hasUv) updatedKeysThisCall.add(key);
+      const rsRaw = raw.relationalStance?.trim();
+      const hasRs = Boolean(rsRaw && !isClearedStateValue(rsRaw));
+      const worryRaw = raw.immediateWorryAndGrudge?.trim();
       base.push({
         name: cleanName,
         ...(raw.roleTag?.trim() ? { roleTag: raw.roleTag.trim() } : {}),
+        ...(raw.aliases?.length ? { aliases: raw.aliases.map((a) => a.trim()).filter(Boolean) } : {}),
         longTermPursuit: raw.longTermPursuit?.trim() || '待明确个人长线执念',
         shortTermGoal: raw.shortTermGoal?.trim() || '按自身步调推进眼前事务',
-        immediateWorryAndGrudge: raw.immediateWorryAndGrudge?.trim() || '暂无明显情绪疙瘩',
+        immediateWorryAndGrudge:
+          worryRaw && !isClearedStateValue(worryRaw) ? worryRaw : '暂无明显情绪疙瘩',
         dailyNeedsAndCircle: raw.dailyNeedsAndCircle?.trim() || '维持自有日常作息与人际圈',
         knowledgeAndBlindSpots: raw.knowledgeAndBlindSpots?.trim() || '仅知晓亲历事件，不知场外隐情',
-        ...(raw.unexpectedVariable?.trim() ? { unexpectedVariable: raw.unexpectedVariable.trim() } : {}),
+        ...(hasRs ? { relationalStance: rsRaw } : {}),
+        ...(hasUv
+          ? {
+              unexpectedVariable: uvRaw,
+              unexpectedVariableFloor: raw.unexpectedVariableFloor ?? currentFloor ?? 0,
+            }
+          : {}),
         ...(raw.locked !== undefined ? { locked: raw.locked } : {}),
         ...(raw.presenceMode !== undefined ? { presenceMode: raw.presenceMode } : {}),
         ...(currentFloor !== undefined ? { updatedAtFloor: currentFloor } : {}),
       });
+    }
+  }
+
+  // Decay stale `unexpectedVariable` on characters whose variable wasn't freshly set this floor
+  if (currentFloor !== undefined && !opts?.fromUserUi) {
+    const ttl = opts?.ttlFloors ?? DEFAULT_UNEXPECTED_VARIABLE_TTL_FLOORS;
+    for (let i = 0; i < base.length; i++) {
+      const c = base[i];
+      const key = normalizeCharNameKey(c.name);
+      if (!c.locked && !updatedKeysThisCall.has(key) && isUnexpectedVariableExpired(c, currentFloor, ttl)) {
+        const cleaned = { ...c };
+        delete cleaned.unexpectedVariable;
+        delete cleaned.unexpectedVariableFloor;
+        base[i] = cleaned;
+      }
     }
   }
 
@@ -289,7 +465,7 @@ export function mergeCharacterMatrix(
 const CHAR_BLOCK_TAG_RE = /<\s*(?:characters|char_state_update)\b[^>]*>([\s\S]*?)<\/\s*(?:characters|char_state_update)\s*>/gi;
 
 function mapFieldKey(rawKey: string): keyof PartialCharacterNodeUpdate | null {
-  const k = rawKey.replace(/[\s🏔️🎯🌧️☕🔒🎲*•\-]/g, '').toLowerCase();
+  const k = rawKey.replace(/[\s🏔️🎯🌧️☕🔒🤝🎲*•\-]/g, '').toLowerCase();
   if (k === '角色' || k === '姓名' || k === '名字' || k === 'name') return 'name';
   if (k === '定位' || k === '身份' || k === '标签' || k === 'roletag') return 'roleTag';
   if (k.includes('长线') || k.includes('长期追求') || k.includes('核心执念') || k === 'longtermpursuit') {
@@ -325,6 +501,15 @@ function mapFieldKey(rawKey: string): keyof PartialCharacterNodeUpdate | null {
   ) {
     return 'knowledgeAndBlindSpots';
   }
+  if (
+    k.includes('人际') ||
+    k.includes('张力') ||
+    k.includes('态度') ||
+    k.includes('关系') ||
+    k === 'relationalstance'
+  ) {
+    return 'relationalStance';
+  }
   if (k.includes('意外') || k.includes('变数') || k === 'unexpectedvariable') {
     return 'unexpectedVariable';
   }
@@ -332,8 +517,7 @@ function mapFieldKey(rawKey: string): keyof PartialCharacterNodeUpdate | null {
 }
 
 /**
- * Parses character 6-layer state blocks from `<characters>...</characters>` or `<char_state_update>...</char_state_update>`.
- * Accepts flexible headings (`### 角色名`, `[角色: 角色名]`, `- 角色: 角色名`) followed by `键: 值` lines.
+ * Parses character state blocks from `<characters>...</characters>` or `<char_state_update>...</char_state_update>`.
  */
 export function parseCharacterUpdatesFromBlockBody(body: string): PartialCharacterNodeUpdate[] {
   const results: PartialCharacterNodeUpdate[] = [];
@@ -344,10 +528,11 @@ export function parseCharacterUpdatesFromBlockBody(body: string): PartialCharact
       const hasAnyField = Boolean(
         current.longTermPursuit ||
           current.shortTermGoal ||
-          current.immediateWorryAndGrudge ||
+          current.immediateWorryAndGrudge !== undefined ||
           current.dailyNeedsAndCircle ||
           current.knowledgeAndBlindSpots ||
-          current.unexpectedVariable ||
+          current.relationalStance !== undefined ||
+          current.unexpectedVariable !== undefined ||
           current.roleTag,
       );
       if (hasAnyField) results.push(current);
@@ -386,7 +571,12 @@ export function parseCharacterUpdatesFromBlockBody(body: string): PartialCharact
       continue;
     }
     if (!current) continue;
-    if (mapped !== 'locked' && mapped !== 'presenceMode') {
+    if (
+      mapped !== 'locked' &&
+      mapped !== 'presenceMode' &&
+      mapped !== 'aliases' &&
+      mapped !== 'unexpectedVariableFloor'
+    ) {
       current[mapped] = val;
     }
   }
@@ -394,10 +584,6 @@ export function parseCharacterUpdatesFromBlockBody(body: string): PartialCharact
   return results;
 }
 
-/**
- * Extracts all `<characters>` / `<char_state_update>` blocks from model text and returns both the
- * parsed updates and the cleaned text with those blocks stripped (safe for display prose).
- */
 export function extractAndStripCharacterStateUpdates(rawText: string): {
   strippedText: string;
   updates: PartialCharacterNodeUpdate[];
@@ -423,23 +609,49 @@ function truncateCompact(s: string, maxLen = 48): string {
   return clean.length <= maxLen ? clean : `${clean.slice(0, maxLen - 1)}…`;
 }
 
+function hasActiveGrudgeText(worry: string | undefined): boolean {
+  if (!worry) return false;
+  const t = worry.trim();
+  return Boolean(t && !/^暂无|^无明显|^无$|^原有情绪疙瘩已消解/.test(t));
+}
+
 function formatOffscreenOneLiner(c: CharacterNodeState): string {
-  const hasRealGrudge =
-    c.immediateWorryAndGrudge &&
-    !/^暂无|^无明显|^无$/.test(c.immediateWorryAndGrudge.trim());
   const parts = [
     `🎯 短期正忙于：${truncateCompact(c.shortTermGoal, 42)}`,
     `☕ 日常/圈子：${truncateCompact(c.dailyNeedsAndCircle, 42)}`,
-    hasRealGrudge ? `🌧️ 仍有疙瘩：${truncateCompact(c.immediateWorryAndGrudge, 36)}` : '',
+    hasActiveGrudgeText(c.immediateWorryAndGrudge)
+      ? `🌧️ 仍有疙瘩：${truncateCompact(c.immediateWorryAndGrudge, 36)}`
+      : '',
   ].filter(Boolean);
   return `- 【${c.name}】${c.roleTag ? `（${c.roleTag}）` : ''}：${parts.join(' ｜ ')}`;
 }
 
-/**
- * Formats the 6-Layer Character Node State Matrix for prompt injection.
- * - For `audience: 'director'` (default): outputs full 6 layers for all characters.
- * - For `audience: 'writer'`: applies 3-tier on-demand filtering (Active full 6-layer + Off-screen 1-line digest + Unintroduced/Dormant 0-token omitted).
- */
+function renderFullCharacterCardLines(
+  c: CharacterNodeState,
+  opts?: { isDirectorView?: boolean; currentFloor?: number; badgeSuffix?: string },
+): string {
+  const modeTag =
+    opts?.isDirectorView && c.presenceMode === 'dormant'
+      ? ' [💤休眠]'
+      : opts?.isDirectorView && c.presenceMode === 'pinned'
+        ? ' [📌常驻]'
+        : '';
+  const suffix = opts?.badgeSuffix ? ` ${opts.badgeSuffix}` : '';
+  const header = `### 【${c.name}】${c.roleTag ? `（${c.roleTag}）` : ''}${modeTag}${suffix}${c.updatedAtFloor !== undefined ? ` · 更新于 #${c.updatedAtFloor} 楼` : ''}`;
+  const showUv = Boolean(c.unexpectedVariable && !isUnexpectedVariableExpired(c, opts?.currentFloor));
+  const cardLines = [
+    header,
+    `- 🏔️ 长线追求：${c.longTermPursuit}`,
+    `- 🎯 短期目的：${c.shortTermGoal}`,
+    `- 🌧️ 眼下烦恼与情绪疙瘩：${c.immediateWorryAndGrudge}`,
+    `- ☕ 日常需求与自有圈子：${c.dailyNeedsAndCircle}`,
+    `- 🔒 认知视角与盲区：${c.knowledgeAndBlindSpots}`,
+    c.relationalStance ? `- 🤝 人际张力与对人态度：${c.relationalStance}` : '',
+    showUv ? `- 🎲 突遭意外/变数：${c.unexpectedVariable}` : '',
+  ].filter(Boolean);
+  return cardLines.join('\n');
+}
+
 export function formatCharacterMatrixPromptBlock(
   matrix: ReadonlyArray<CharacterNodeState> | undefined,
   opts?: CharacterMatrixFormatOptions,
@@ -455,29 +667,13 @@ export function formatCharacterMatrixPromptBlock(
     '[🧭 当前节点全员分层状态矩阵 · 角色主体性、独立生活与逻辑硬锁]',
     '以下为当前剧情节点人物的实时状态账本。落笔与推演时必须 100% 遵守以下四条底层铁律：',
     '1. **去中心化独立圆心（严禁媚 {{user}} / 严禁工具人）**：每个角色都以自己的【长线追求】【短期目的】与【日常需求/自有圈子】为圆心运转，绝非围着 {{user}} 公转的附庸；凡是不符合其自身目的、占用其既有约定的要求，默认按其真实性格敷衍、谈条件、推脱或拒绝，绝不说啥听啥。',
-    '2. **情绪惯性与小脾气硬锁**：【眼下烦恼与情绪疙瘩】中的委屈、烦躁、吃醋或戒备在未被具体行动真正解开前，**严禁隔轮/隔章自动清零原谅**！必须自然表现为冷脸、没耐心、夹枪带棒、耍小脾气、唱反调或翻旧账。',
-    '3. **认知盲区硬锁（严禁上帝全知）**：严格受限于每人的【认知视角与盲区】，不在场或被隐瞒的事实绝不可未卜先知地配合演戏。',
+    '2. **情绪惯性与小脾气硬锁**：【眼下烦恼与情绪疙瘩】中的委屈、烦躁、吃醋或戒备在未被具体行动真正解开前，**严禁隔轮/隔章自动清零原谅**！必须自然表现为冷脸、没耐心、夹枪带棒、耍小脾气、唱反调或翻旧账；若本轮确实通过行动解开了疙瘩，则在末尾结算块显式更新消解。',
+    '3. **认知盲区与人际张力硬锁**：严格受限于每人的【认知视角与盲区】（不在场或被隐瞒的事实绝不可未卜先知），并在多角对手戏中贯彻其【人际张力与对人态度】。',
     '4. **场外时间真实流动**：未与 {{user}} 同场的角色也在过自己的日子、推进自己的短期目的与社交圈；允许自然擦碰，也允许在小说/群像段落切入无 {{user}} 在场的角色独立视角。',
   ];
 
   for (const c of active) {
-    const modeTag =
-      isDirectorView && c.presenceMode === 'dormant'
-        ? ' [💤休眠]'
-        : isDirectorView && c.presenceMode === 'pinned'
-          ? ' [📌常驻]'
-          : '';
-    const header = `### 【${c.name}】${c.roleTag ? `（${c.roleTag}）` : ''}${modeTag}${c.updatedAtFloor !== undefined ? ` · 更新于 #${c.updatedAtFloor} 楼` : ''}`;
-    const cardLines = [
-      header,
-      `- 🏔️ 长线追求：${c.longTermPursuit}`,
-      `- 🎯 短期目的：${c.shortTermGoal}`,
-      `- 🌧️ 眼下烦恼与情绪疙瘩：${c.immediateWorryAndGrudge}`,
-      `- ☕ 日常需求与自有圈子：${c.dailyNeedsAndCircle}`,
-      `- 🔒 认知视角与盲区：${c.knowledgeAndBlindSpots}`,
-      c.unexpectedVariable ? `- 🎲 突遭意外/变数：${c.unexpectedVariable}` : '',
-    ].filter(Boolean);
-    lines.push(cardLines.join('\n'));
+    lines.push(renderFullCharacterCardLines(c, { isDirectorView, currentFloor: opts?.currentFloor }));
   }
 
   if (offscreen.length > 0) {
@@ -491,9 +687,142 @@ export function formatCharacterMatrixPromptBlock(
   return lines.join('\n\n');
 }
 
+function serializeActiveCharFields(c: CharacterNodeState, currentFloor?: number): Record<string, string> {
+  const showUv = Boolean(c.unexpectedVariable && !isUnexpectedVariableExpired(c, currentFloor));
+  return {
+    longTermPursuit: c.longTermPursuit,
+    shortTermGoal: c.shortTermGoal,
+    immediateWorryAndGrudge: c.immediateWorryAndGrudge,
+    dailyNeedsAndCircle: c.dailyNeedsAndCircle,
+    knowledgeAndBlindSpots: c.knowledgeAndBlindSpots,
+    relationalStance: c.relationalStance ?? '',
+    unexpectedVariable: showUv ? (c.unexpectedVariable ?? '') : '',
+  };
+}
+
 /**
- * Formats the active stage from `StoryPhasedPlan` (Near-Fine / Far-Coarse) for prompt injection.
+ * Computes compact digests of what was delivered to a fresh leased writer on Turn 1,
+ * so subsequent reused turns (`turn-delta.ts`) send ONLY incremental diffs + newly active cards!
  */
+export function computeCharacterMatrixDeliveryDigests(
+  matrix: ReadonlyArray<CharacterNodeState> | undefined,
+  opts?: CharacterMatrixFormatOptions,
+): Record<string, string> {
+  if (!matrix || matrix.length === 0) return {};
+  const { active, offscreen } = classifyCharacterMatrixForWriter(matrix, opts);
+  const digests: Record<string, string> = {};
+  for (const c of active) {
+    digests[`active:${normalizeCharNameKey(c.name)}`] = JSON.stringify(
+      serializeActiveCharFields(c, opts?.currentFloor),
+    );
+  }
+  if (offscreen.length > 0) {
+    digests['__offscreen__'] = offscreen.map(formatOffscreenOneLiner).join('\n');
+  }
+  return digests;
+}
+
+/**
+ * Formats an incremental delta of the Character Node Matrix for a REUSED leased writer (`turn-delta.ts`):
+ * - Omits the 500-char static 4-law header & `<char_state_update>` boilerplate already in the writer's Turn-1 context.
+ * - Emits full card ONLY for characters newly entering `active` this turn.
+ * - Emits changed fields ONLY for already-`active` characters whose state shifted.
+ * - Emits a 1-line departure notice when a previously `active` character moved off-screen.
+ * - Emits 0 tokens when nothing changed!
+ */
+export function formatCharacterMatrixDeltaBlock(
+  matrix: ReadonlyArray<CharacterNodeState> | undefined,
+  opts: CharacterMatrixFormatOptions,
+  prevDigests?: Record<string, string>,
+): { text: string; nextDigests: Record<string, string> } {
+  if (!matrix || matrix.length === 0) {
+    return { text: '', nextDigests: {} };
+  }
+  if (!prevDigests || Object.keys(prevDigests).length === 0) {
+    const full = formatCharacterMatrixPromptBlock(matrix, opts);
+    const tail = buildCharacterMatrixWriterTailContract(matrix, opts);
+    return {
+      text: [full, tail].filter(Boolean).join('\n\n'),
+      nextDigests: computeCharacterMatrixDeliveryDigests(matrix, opts),
+    };
+  }
+
+  const { active, offscreen } = classifyCharacterMatrixForWriter(matrix, opts);
+  const nextDigests = computeCharacterMatrixDeliveryDigests(matrix, opts);
+  const deltaBlocks: string[] = [];
+
+  const FIELD_LABELS: Array<[string, string]> = [
+    ['longTermPursuit', '🏔️ 长线追求'],
+    ['shortTermGoal', '🎯 短期目的'],
+    ['immediateWorryAndGrudge', '🌧️ 眼下烦恼与情绪疙瘩'],
+    ['dailyNeedsAndCircle', '☕ 日常需求与自有圈子'],
+    ['knowledgeAndBlindSpots', '🔒 认知视角与盲区'],
+    ['relationalStance', '🤝 人际张力与对人态度'],
+    ['unexpectedVariable', '🎲 突遭意外/变数'],
+  ];
+
+  for (const c of active) {
+    const dKey = `active:${normalizeCharNameKey(c.name)}`;
+    const prevJson = prevDigests[dKey];
+    if (!prevJson) {
+      deltaBlocks.push(
+        renderFullCharacterCardLines(c, {
+          isDirectorView: false,
+          currentFloor: opts.currentFloor,
+          badgeSuffix: '[🟢 本轮新入场/升格在场]',
+        }),
+      );
+      continue;
+    }
+    if (prevJson === nextDigests[dKey]) {
+      continue;
+    }
+    let prevObj: Record<string, string> = {};
+    try {
+      prevObj = JSON.parse(prevJson) as Record<string, string>;
+    } catch {
+      // ignore
+    }
+    const curObj = serializeActiveCharFields(c, opts.currentFloor);
+    const changedLines: string[] = [];
+    for (const [fKey, label] of FIELD_LABELS) {
+      if ((prevObj[fKey] ?? '') !== (curObj[fKey] ?? '')) {
+        changedLines.push(`- ${label}：${curObj[fKey] || '（已消解）'}`);
+      }
+    }
+    if (changedLines.length > 0) {
+      deltaBlocks.push(`### 【${c.name}】（🔄 本轮状态变更）\n${changedLines.join('\n')}`);
+    }
+  }
+
+  const departedNames: string[] = [];
+  for (const c of offscreen) {
+    const dKey = `active:${normalizeCharNameKey(c.name)}`;
+    if (prevDigests[dKey]) {
+      departedNames.push(c.name);
+    }
+  }
+  if (departedNames.length > 0) {
+    deltaBlocks.push(
+      `- ↪ 暂离眼前现场转入场外各自行动：${departedNames.map((n) => `【${n}】`).join('、')}（严禁无故瞬移拉回）`,
+    );
+  }
+
+  const nextOffscreen = nextDigests['__offscreen__'] ?? '';
+  if (nextOffscreen && nextOffscreen !== (prevDigests['__offscreen__'] ?? '')) {
+    deltaBlocks.push(`### 【场外已登场角色 · 最新动向】\n${nextOffscreen}`);
+  }
+
+  if (deltaBlocks.length === 0) {
+    return { text: '', nextDigests };
+  }
+
+  return {
+    text: `[🧭 角色节点状态增量更新（其余在场人物状态与底层四条铁律同前）]\n${deltaBlocks.join('\n\n')}`,
+    nextDigests,
+  };
+}
+
 export function formatActivePhasedStagePromptBlock(plan: StoryPhasedPlan | undefined): string {
   if (!plan || !plan.stages || plan.stages.length === 0) return '';
   const active =
@@ -520,10 +849,6 @@ export function formatActivePhasedStagePromptBlock(plan: StoryPhasedPlan | undef
   return lines.join('\n');
 }
 
-/**
- * Compact tail instruction prompting `story-writer` to emit incremental `<char_state_update>`
- * whenever a turn genuinely shifts a character's 6-layer state.
- */
 export function buildCharacterMatrixWriterTailContract(
   matrix: ReadonlyArray<CharacterNodeState> | undefined,
   opts?: CharacterMatrixFormatOptions,
@@ -535,12 +860,12 @@ export function buildCharacterMatrixWriterTailContract(
   }
   return [
     '[Character Node Matrix Incremental Settlement]',
-    '若本轮/本章剧情实际改变了任意角色的【短期目的进展】【眼下烦恼与情绪疙瘩（新增不满/委屈，或原有疙瘩被真正解开）】【日常日程/圈子变动】【认知视角与盲区（得知新真相或产生新误会）】或【突遭意外】，请在全文最末尾（所有正文与 `<memory_summary>` 之后）附带一个增量结算块（系统会自动更新底层状态卡并从显示正文中剥离；未发生变化的字段无需重复写出）：',
+    '若本轮/本章剧情实际改变了任意角色的【短期目的进展】【眼下烦恼与情绪疙瘩（新增不满/委屈，或原有疙瘩确实通过具体行动解开时写 `[已消解]` 或新心态）】【日常日程/圈子变动】【认知视角与盲区】【人际张力与对人态度】或【突遭意外（临时突发状况已过去时写 `[已消解]`）】，请在全文最末尾（所有正文与 `<memory_summary>` 之后）附带增量结算块（未变字段无需写出，系统会自动更新底层状态卡并从显示正文剥离）：',
     '<char_state_update>',
     '[角色: 角色名]',
     '短期目的: ...',
-    '眼下烦恼与情绪疙瘩: ...',
-    '认知视角与盲区: ...',
+    '眼下烦恼与情绪疙瘩: ...（若旧疙瘩真正解开可写 [已消解] 或转化后的新情绪）',
+    '人际张力与对人态度: ...',
     '</char_state_update>',
   ].join('\n');
 }
