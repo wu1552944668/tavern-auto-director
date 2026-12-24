@@ -341,3 +341,187 @@ export function parseCharacterCardJson(
     importedAt: new Date().toISOString(),
   };
 }
+
+/**
+ * Serializes a `CharacterCard` into standard SillyTavern TavernCard V2 / V3 JSON format
+ * (including embedded `character_book`, `extensions.regex_scripts`, and `extensions.tavern_helper`).
+ */
+export function exportCharacterCardV2Json(
+  card: CharacterCard,
+  spec: 'v2' | 'v3' = 'v2',
+): Record<string, unknown> {
+  const posToNum = (pos: string): number =>
+    pos === 'before_char' ? 0 : pos === 'after_char' ? 1 : pos === 'an_top' ? 2 : pos === 'an_bottom' ? 3 : 4;
+  const roleToNum = (role?: string): number => (role === 'user' ? 1 : role === 'assistant' ? 2 : 0);
+
+  const characterBook = card.embeddedLorebook
+    ? {
+        name: card.embeddedLorebook.name || `${card.name} Lorebook`,
+        entries: (card.embeddedLorebook.entries ?? []).map((e, idx) => ({
+          id: Number.isFinite(Number(e.uid)) ? Number(e.uid) : idx + 1,
+          keys: e.keys ?? [],
+          secondary_keys: e.secondaryKeys ?? [],
+          comment: e.comment ?? '',
+          content: e.content ?? '',
+          constant: Boolean(e.constant),
+          selective: e.selective ?? !e.constant,
+          insertion_order: e.order ?? 100,
+          enabled: e.enabled !== false,
+          position: e.position === 'before_char' ? 'before_char' : 'after_char',
+          use_regex: false,
+          extensions: {
+            position: posToNum(e.position),
+            depth: e.depth ?? 4,
+            role: roleToNum(e.role),
+            selectiveLogic: e.selectiveLogic ?? 0,
+            exclude_recursion: Boolean(e.excludeRecursion),
+            prevent_recursion: Boolean(e.preventRecursion),
+            delay_until_recursion: Boolean(e.delayUntilRecursion),
+            match_whole_words: Boolean(e.matchWholeWords),
+            case_sensitive: Boolean(e.caseSensitive),
+          },
+        })),
+      }
+    : undefined;
+
+  const extensions: Record<string, unknown> = { ...(card.customExtensions ?? {}) };
+  if (card.regexScripts && card.regexScripts.length > 0) {
+    extensions.regex_scripts = card.regexScripts;
+  }
+  if (card.tavernHelperScripts && card.tavernHelperScripts.length > 0) {
+    extensions.tavern_helper = { scripts: card.tavernHelperScripts };
+  }
+
+  const dataObj: Record<string, unknown> = {
+    name: card.name,
+    description: card.description ?? '',
+    personality: card.personality ?? '',
+    scenario: card.scenario ?? '',
+    first_mes: card.firstMessage ?? '',
+    mes_example: card.messageExample ?? '',
+    creator_notes: card.creatorNotes ?? '',
+    system_prompt: card.systemPrompt ?? '',
+    post_history_instructions: card.postHistoryInstructions ?? '',
+    alternate_greetings: card.alternateGreetings ?? [],
+    tags: card.tags ?? [],
+    creator: card.creator ?? 'TavernInAGY Forge',
+    character_version: card.characterVersion ?? '1.0',
+    ...(characterBook ? { character_book: characterBook } : {}),
+    extensions,
+  };
+
+  if (spec === 'v3') {
+    return {
+      spec: 'chara_card_v3',
+      spec_version: '3.0',
+      data: dataObj,
+    };
+  }
+  return {
+    spec: 'chara_card_v2',
+    spec_version: '2.0',
+    name: card.name,
+    description: card.description ?? '',
+    personality: card.personality ?? '',
+    scenario: card.scenario ?? '',
+    first_mes: card.firstMessage ?? '',
+    mes_example: card.messageExample ?? '',
+    data: dataObj,
+  };
+}
+
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) {
+      c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32Png(buf: Buffer): number {
+  let crc = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    crc = CRC32_TABLE[(crc ^ buf[i]) & 0xff] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function buildPngTextChunk(keyword: string, text: string): Buffer {
+  const keyBuf = Buffer.from(keyword, 'latin1');
+  const valBuf = Buffer.from(text, 'latin1');
+  const data = Buffer.concat([keyBuf, Buffer.from([0]), valBuf]);
+  const typeBuf = Buffer.from('tEXt', 'ascii');
+  const lenBuf = Buffer.alloc(4);
+  lenBuf.writeUInt32BE(data.length, 0);
+  const crcBuf = Buffer.alloc(4);
+  crcBuf.writeUInt32BE(crc32Png(Buffer.concat([typeBuf, data])), 0);
+  return Buffer.concat([lenBuf, typeBuf, data, crcBuf]);
+}
+
+// Minimal valid 1x1 warm-dark PNG fallback when a card has no PNG avatar yet
+const FALLBACK_1X1_PNG_BASE64 =
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+
+/**
+ * Packs a `CharacterCard` into a SillyTavern-compatible V2+V3 PNG file (`chara` & `ccv3` tEXt chunks).
+ * Strips any existing `chara` / `ccv3` chunks from the base PNG before injecting fresh metadata before `IEND`.
+ */
+export function packCharacterCardPng(card: CharacterCard, coverPngBuffer?: Buffer): Buffer {
+  let basePng = coverPngBuffer;
+  if (!basePng || basePng.length < 8 || !basePng.subarray(0, 8).equals(PNG_SIGNATURE)) {
+    if (card.avatarDataUrl && /^data:image\/png;base64,/i.test(card.avatarDataUrl)) {
+      const b64 = card.avatarDataUrl.replace(/^data:image\/png;base64,/i, '');
+      const decoded = Buffer.from(b64, 'base64');
+      if (decoded.length >= 8 && decoded.subarray(0, 8).equals(PNG_SIGNATURE)) {
+        basePng = decoded;
+      }
+    }
+  }
+  if (!basePng || basePng.length < 8 || !basePng.subarray(0, 8).equals(PNG_SIGNATURE)) {
+    basePng = Buffer.from(FALLBACK_1X1_PNG_BASE64, 'base64');
+  }
+
+  const keptChunks: Buffer[] = [basePng.subarray(0, 8)];
+  let iendChunk: Buffer | null = null;
+  let offset = 8;
+  while (offset + 8 <= basePng.length) {
+    const len = basePng.readUInt32BE(offset);
+    const type = basePng.subarray(offset + 4, offset + 8).toString('ascii');
+    const chunkEnd = offset + 12 + len;
+    if (chunkEnd > basePng.length) break;
+    const rawChunk = basePng.subarray(offset, chunkEnd);
+    if (type === 'IEND') {
+      iendChunk = rawChunk;
+      break;
+    }
+    if (type === 'tEXt' || type === 'iTXt' || type === 'zTXt') {
+      const dataSlice = basePng.subarray(offset + 8, offset + 8 + len);
+      const nul = dataSlice.indexOf(0);
+      const kw = nul > 0 ? dataSlice.subarray(0, nul).toString('latin1').toLowerCase() : '';
+      if (kw === 'chara' || kw === 'ccv3') {
+        offset = chunkEnd;
+        continue;
+      }
+    }
+    keptChunks.push(rawChunk);
+    offset = chunkEnd;
+  }
+
+  const v2B64 = Buffer.from(JSON.stringify(exportCharacterCardV2Json(card, 'v2')), 'utf8').toString('base64');
+  const v3B64 = Buffer.from(JSON.stringify(exportCharacterCardV2Json(card, 'v3')), 'utf8').toString('base64');
+  keptChunks.push(buildPngTextChunk('chara', v2B64));
+  keptChunks.push(buildPngTextChunk('ccv3', v3B64));
+  if (iendChunk) {
+    keptChunks.push(iendChunk);
+  } else {
+    const typeBuf = Buffer.from('IEND', 'ascii');
+    const crcBuf = Buffer.alloc(4);
+    crcBuf.writeUInt32BE(crc32Png(typeBuf), 0);
+    keptChunks.push(Buffer.concat([Buffer.alloc(4), typeBuf, crcBuf]));
+  }
+  return Buffer.concat(keptChunks);
+}

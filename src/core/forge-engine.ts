@@ -87,6 +87,7 @@ export interface ForgeLintWarning {
   code: string;
   entryComment?: string;
   message: string;
+  matchedTokens?: string[];
 }
 
 export interface ForgeProposal {
@@ -233,9 +234,90 @@ export function compileForgeLorebookEntries(drafts: ForgeLorebookDraftEntry[]): 
   });
 }
 
+const AI_CLICHE_WORDS = [
+  '似乎',
+  '仿佛',
+  '宛如',
+  '心湖',
+  '泛起涟漪',
+  '像只受惊的小兽',
+  '像小兽',
+  '嘴角勾起',
+  '嘴角上扬',
+  '扇形统计图',
+  '三分凉薄',
+  '眼里闪过一丝',
+  '指尖泛白',
+  '带着一丝不易察觉',
+  '空气仿佛凝固',
+  '某种莫名的',
+];
+
+const NOISY_GENERIC_TRIGGER_KEYS = new Set([
+  '我',
+  '你',
+  '他',
+  '她',
+  '它',
+  '的',
+  '了',
+  '是',
+  '在',
+  '今天',
+  '明天',
+  '现在',
+  '房间',
+  '学校',
+  '教室',
+  '家里',
+  '街道',
+  '时间',
+  '自己',
+  '少女',
+  '少年',
+  '男人',
+  '女人',
+  '声音',
+  '目光',
+  '眼神',
+  '身体',
+  '日常',
+]);
+
+export function scanAiClicheTokens(text: string): string[] {
+  if (!text) return [];
+  const hits: string[] = [];
+  for (const w of AI_CLICHE_WORDS) {
+    let idx = text.indexOf(w);
+    let count = 0;
+    while (idx !== -1) {
+      count += 1;
+      idx = text.indexOf(w, idx + w.length);
+    }
+    if (count > 0) {
+      hits.push(count > 1 ? `${w}×${count}` : w);
+    }
+  }
+  return hits;
+}
+
+export function scanNoisyTriggerKeys(keys: string[]): string[] {
+  const noisy: string[] = [];
+  for (const raw of keys) {
+    const k = raw.trim();
+    if (!k) continue;
+    if (NOISY_GENERIC_TRIGGER_KEYS.has(k.toLowerCase()) || [...k].length === 1) {
+      noisy.push(k);
+    }
+  }
+  return noisy;
+}
+
 /**
  * Lints compiled lorebook entries for common production pitfalls:
  * - Selective entries with empty trigger keys
+ * - Noisy single-char or everyday generic green-light trigger keys
+ * - AI-slop cliché hedging & mechanical micro-expression phrases
  * - Duplicate exact key-sets across different entries (copy-paste key collisions)
  * - Oversized single entry (>4500 chars) or excessive constant token footprint (>18000 chars)
  */
@@ -259,6 +341,28 @@ export function lintForgeLorebookEntries(entries: LorebookEntry[]): ForgeLintWar
         code: 'MISSING_TRIGGER_KEYS',
         entryComment: e.comment,
         message: `绿灯词条「${e.comment}」未配置触发关键词（keys），永远不会被触发。`,
+      });
+    }
+    if (e.enabled && !e.constant && e.keys.length > 0) {
+      const noisy = scanNoisyTriggerKeys(e.keys);
+      if (noisy.length > 0) {
+        warnings.push({
+          severity: 'warn',
+          code: 'NOISY_TRIGGER_KEY',
+          entryComment: e.comment,
+          matchedTokens: noisy,
+          message: `绿灯词条「${e.comment}」包含高频噪音/单字触发词（${noisy.join('、')}），极易每轮误触发浪费上下文。`,
+        });
+      }
+    }
+    const cliches = scanAiClicheTokens(e.content);
+    if (cliches.length > 0) {
+      warnings.push({
+        severity: 'warn',
+        code: 'AI_SLOP_CLICHE',
+        entryComment: e.comment,
+        matchedTokens: cliches,
+        message: `词条「${e.comment}」检出 AI 八股/模糊高频词（${cliches.join('、')}），建议改为具象白描与确定值。`,
       });
     }
     if (e.keys.length > 0) {
@@ -296,6 +400,89 @@ export function lintForgeLorebookEntries(entries: LorebookEntry[]): ForgeLintWar
     });
   }
 
+  return warnings;
+}
+
+/**
+ * Lints an incremental staged patch (`lorebookOps` and/or `cardPatch`) right before side-pane review,
+ * highlighting AI clichés and noisy green-light trigger keys directly on the modified fields/entries.
+ */
+export function lintForgeStagedPatch(params: {
+  lorebookOps?: ForgeLorebookPatchOp[];
+  cardPatch?: ForgeCardFieldPatch;
+}): ForgeLintWarning[] {
+  const warnings: ForgeLintWarning[] = [];
+  for (const op of params.lorebookOps ?? []) {
+    if (op.op === 'delete' || op.op === 'toggle') continue;
+    const label = op.comment || op.uid || '未命名词条';
+    if (op.op === 'add' && !op.constant && (!op.keys || op.keys.filter((k) => k.trim()).length === 0)) {
+      warnings.push({
+        severity: 'error',
+        code: 'MISSING_TRIGGER_KEYS',
+        entryComment: label,
+        message: `新增绿灯词条「${label}」未设置触发词（keys）。`,
+      });
+    }
+    if (!op.constant && op.keys && op.keys.length > 0) {
+      const noisy = scanNoisyTriggerKeys(op.keys);
+      if (noisy.length > 0) {
+        warnings.push({
+          severity: 'warn',
+          code: 'NOISY_TRIGGER_KEY',
+          entryComment: label,
+          matchedTokens: noisy,
+          message: `词条「${label}」含高危噪音触发词：${noisy.join('、')}`,
+        });
+      }
+    }
+    if (typeof op.content === 'string' && op.content.trim()) {
+      const cliches = scanAiClicheTokens(op.content);
+      if (cliches.length > 0) {
+        warnings.push({
+          severity: 'warn',
+          code: 'AI_SLOP_CLICHE',
+          entryComment: label,
+          matchedTokens: cliches,
+          message: `词条「${label}」检出八股/模糊词：${cliches.join('、')}`,
+        });
+      }
+      if (op.content.length > 4500) {
+        warnings.push({
+          severity: 'warn',
+          code: 'ENTRY_TOO_LARGE',
+          entryComment: label,
+          message: `词条「${label}」长达 ${op.content.length} 字（建议 ≤4500 字）。`,
+        });
+      }
+    }
+  }
+  const cp = params.cardPatch;
+  if (cp) {
+    const fieldPairs: Array<[string, string | undefined]> = [
+      ['Description', cp.description],
+      ['Personality', cp.personality],
+      ['Scenario', cp.scenario],
+      ['开场白 #0', cp.firstMessage],
+    ];
+    for (const g of cp.greetingOps ?? []) {
+      if ((g.op === 'add' || g.op === 'update') && g.content) {
+        fieldPairs.push([`多开场白 (${g.op}${g.index !== undefined ? ` #${g.index}` : ''})`, g.content]);
+      }
+    }
+    for (const [fieldName, text] of fieldPairs) {
+      if (!text) continue;
+      const cliches = scanAiClicheTokens(text);
+      if (cliches.length > 0) {
+        warnings.push({
+          severity: 'warn',
+          code: 'AI_SLOP_CLICHE',
+          entryComment: fieldName,
+          matchedTokens: cliches,
+          message: `${fieldName} 检出八股/模糊词：${cliches.join('、')}`,
+        });
+      }
+    }
+  }
   return warnings;
 }
 
@@ -745,6 +932,36 @@ export function applyCardFieldPatch(
       }
     }
     next.alternateGreetings = alts;
+  }
+  if (patch.regexOps && patch.regexOps.length > 0) {
+    const scripts = [...(next.regexScripts ?? [])];
+    for (const rop of patch.regexOps) {
+      if (rop.op === 'add' && rop.findRegex) {
+        scripts.push({
+          scriptName: rop.scriptName || '状态栏美化脚本',
+          findRegex: rop.findRegex,
+          replaceString: rop.replaceString ?? '',
+          disabled: rop.disabled ?? false,
+          markdownOnly: rop.markdownOnly ?? true,
+          promptOnly: rop.promptOnly ?? false,
+          placement: [2],
+        });
+      } else if (rop.op === 'update' && typeof rop.index === 'number' && scripts[rop.index]) {
+        const cur = scripts[rop.index];
+        scripts[rop.index] = {
+          ...cur,
+          ...(rop.scriptName !== undefined ? { scriptName: rop.scriptName } : {}),
+          ...(rop.findRegex !== undefined ? { findRegex: rop.findRegex } : {}),
+          ...(rop.replaceString !== undefined ? { replaceString: rop.replaceString } : {}),
+          ...(rop.disabled !== undefined ? { disabled: rop.disabled } : {}),
+          ...(rop.markdownOnly !== undefined ? { markdownOnly: rop.markdownOnly } : {}),
+          ...(rop.promptOnly !== undefined ? { promptOnly: rop.promptOnly } : {}),
+        };
+      } else if (rop.op === 'delete' && typeof rop.index === 'number') {
+        if (rop.index >= 0 && rop.index < scripts.length) scripts.splice(rop.index, 1);
+      }
+    }
+    next.regexScripts = scripts;
   }
   return next;
 }

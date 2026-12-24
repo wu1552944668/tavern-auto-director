@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import type { App } from '@modelcontextprotocol/ext-apps';
 import { callAppTool } from './app-rpc';
+import { MangaIngestPanel } from './MangaIngestPanel';
 
 export interface CanonChapterSummaryItem {
   index: number;
@@ -67,6 +68,9 @@ export function CanonShelfPanel({
   const [dialogue, setDialogue] = useState('');
   const [excerpts, setExcerpts] = useState('');
   const [savingStyle, setSavingStyle] = useState(false);
+  const [scannedChars, setScannedChars] = useState<Array<{ name: string; mentions: number; chaptersCount: number }>>([]);
+  const [selectedChars, setSelectedChars] = useState<string[]>([]);
+  const [scanningChars, setScanningChars] = useState(false);
 
   const currentSeries = canonSeries.find((s) => s.seriesId === selectedSeriesId) ?? canonSeries[0] ?? null;
 
@@ -85,7 +89,32 @@ export function CanonShelfPanel({
     setMotifs(sp?.motifsAndBlacklist ?? '');
     setDialogue(sp?.dialogueAndChemistry ?? '');
     setExcerpts(sp?.canonicalExcerpts ?? '');
+    setScannedChars([]);
+    setSelectedChars([]);
   }, [currentSeries?.seriesId, currentSeries?.styleProfile?.updatedAt]);
+
+  async function handleScanCharacters() {
+    if (!app || !currentSeries) return;
+    setScanningChars(true);
+    try {
+      const res = await callAppTool(app, 'story_app_canon_scan_characters', {
+        seriesId: currentSeries.seriesId,
+      });
+      const sc = res?.structuredContent as
+        | { candidates?: Array<{ name: string; mentions: number; chaptersCount: number }> }
+        | undefined;
+      const list = sc?.candidates ?? [];
+      setScannedChars(list);
+      setSelectedChars(list.slice(0, Math.min(2, list.length)).map((c) => c.name));
+      onStatusMsg(
+        list.length > 0
+          ? `🔍 从《${currentSeries.title}》扫描到 ${list.length} 名高频出场人物`
+          : '未自动检出高频角色名，可直接在下方工坊输入框指定角色名提取',
+      );
+    } finally {
+      setScanningChars(false);
+    }
+  }
 
   async function uploadTextChunked(text: string): Promise<string | null> {
     if (!app) return null;
@@ -234,18 +263,29 @@ export function CanonShelfPanel({
             </select>
 
             {currentSeries && onQuickPrompt && (
-              <button
-                type="button"
-                className="btn btn-xs"
-                onClick={() =>
-                  onQuickPrompt(
-                    `请调用 canon_read 抽样精读原著书架《${currentSeries.title}》（seriesId="${currentSeries.seriesId}"）的代表性章节，提炼五维【作品神髓与文风特色】（作品神髓与趣味锚点、叙事运镜与节奏指纹、专属风物与违和词黑名单、对白质地与群像张力、2~3段原著黄金样段），调用 canon_save_summary(seriesId="${currentSeries.seriesId}", styleProfile={...}) 存入书架，同时生成写入当前目标世界书的 stagedPatch！`,
-                  )
-                }
-                title="让隔离工坊写手自动抽样阅读原著并提炼五维文风卡"
-              >
-                ✨ 让写手从原著提炼文风卡
-              </button>
+              <>
+                <button
+                  type="button"
+                  className="btn btn-xs"
+                  disabled={scanningChars}
+                  onClick={handleScanCharacters}
+                  title="0 Token 扫描全书高频人物名录，勾选后一键提取六模块角色卡与世界书"
+                >
+                  {scanningChars ? '扫描中…' : '🔍 扫描人物建卡'}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-xs"
+                  onClick={() =>
+                    onQuickPrompt(
+                      `请调用 canon_read 抽样精读原著书架《${currentSeries.title}》（seriesId="${currentSeries.seriesId}"）的代表性章节，提炼五维【作品神髓与文风特色】（作品神髓与趣味锚点、叙事运镜与节奏指纹、专属风物与违和词黑名单、对白质地与群像张力、2~3段原著黄金样段），调用 canon_save_summary(seriesId="${currentSeries.seriesId}", styleProfile={...}) 存入书架，同时生成写入当前目标世界书的 stagedPatch！`,
+                    )
+                  }
+                  title="让隔离工坊写手自动抽样阅读原著并提炼五维文风卡"
+                >
+                  ✨ 提炼文风卡
+                </button>
+              </>
             )}
 
             <button
@@ -287,6 +327,67 @@ export function CanonShelfPanel({
                   </button>
                 </div>
               ))}
+            </div>
+          )}
+
+          {currentSeries && scannedChars.length > 0 && onQuickPrompt && (
+            <div
+              style={{
+                padding: '6px 8px',
+                marginBottom: 8,
+                borderRadius: 6,
+                background: 'rgba(212, 163, 89, 0.1)',
+                border: '1px solid rgba(212, 163, 89, 0.35)',
+                fontSize: 11,
+              }}
+            >
+              <div className="row" style={{ marginBottom: 4 }}>
+                <strong>🎭 勾选要从《{currentSeries.title}》提取建卡的角色（自动合并别名）：</strong>
+                <button
+                  type="button"
+                  className="btn btn-xs"
+                  onClick={() => setScannedChars([])}
+                >
+                  收起
+                </button>
+              </div>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginBottom: 6 }}>
+                {scannedChars.map((c) => {
+                  const checked = selectedChars.includes(c.name);
+                  return (
+                    <button
+                      key={c.name}
+                      type="button"
+                      className={`btn btn-xs ${checked ? 'btn-primary' : ''}`}
+                      onClick={() =>
+                        setSelectedChars((prev) =>
+                          prev.includes(c.name) ? prev.filter((x) => x !== c.name) : [...prev, c.name],
+                        )
+                      }
+                      style={{ fontSize: 11 }}
+                    >
+                      {checked ? '✓ ' : ''}
+                      {c.name} ({c.chaptersCount}章)
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="row" style={{ justifyContent: 'flex-end', gap: 6 }}>
+                <button
+                  type="button"
+                  className="btn btn-xs btn-primary"
+                  disabled={selectedChars.length === 0}
+                  onClick={() => {
+                    const names = selectedChars.join('、');
+                    onQuickPrompt(
+                      `请调用 canon_read(seriesId="${currentSeries.seriesId}", mode="search") 跨卷检索《${currentSeries.title}》中角色【${names}】的出场段落、别名称呼、原味台词、衣着习惯与关键因果事件（自动将同一角色的姓氏/名字/外号合并为同一套绿灯触发词 keys，严禁使用单字或日常噪音词！）：\n1. 按「明月秋青六模块立体拆条规范」为【${names}】构建高密度内嵌/目标世界书词条（①人设 ②纯台词语料[depth=1] ③缺点与独立人格 ④爱好与衣柜 ⑤双轨NSFW档案与语料[绿灯按需触发：含正常恋人态+非恋人态界限拉扯与余震] ⑥演绎指导），并补齐核心世界观/时间线词条；\n2. 若目标为角色卡，同步完善角色卡核心字段与 1 个忠实原著味的高张力开场白 #0；\n3. 全程执行绝对零度去八股与确定值原则，通过 forge_commit_reply 一并提交 stagedPatch！`,
+                    );
+                    onStatusMsg('已生成原著角色提取指令，确认下方目标卡后点击「🚀 发送至隔离写卡工坊」即可');
+                  }}
+                >
+                  ✨ 生成所选角色（{selectedChars.length}人）六模块建卡指令
+                </button>
+              </div>
             </div>
           )}
 
@@ -362,6 +463,14 @@ export function CanonShelfPanel({
           )}
         </>
       )}
+
+      <MangaIngestPanel
+        app={app}
+        defaultSeriesId={currentSeries?.seriesId}
+        defaultSeriesTitle={currentSeries?.title}
+        onRefreshBootstrap={onRefreshBootstrap}
+        onStatusMsg={onStatusMsg}
+      />
     </div>
   );
 }

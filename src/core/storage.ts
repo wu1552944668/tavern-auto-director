@@ -14,6 +14,7 @@ import {
   type ImBridgeRuntimeState,
   type ImBridgeSecrets,
   type Lorebook,
+  type MangaIngestSecrets,
   type PendingForkContext,
   type PeriodicAnalyzerSecrets,
   type Preset,
@@ -831,6 +832,30 @@ export class TavernStorage {
     const next = updater(this.getImRuntime());
     writeJsonAtomic(this.subPath('im-runtime.json'), next);
     return next;
+  }
+
+  // --- Manga Ingestion Secrets (isolated from config.json & UI bootstrap payloads) ---
+  getMangaSecrets(): MangaIngestSecrets {
+    const saved = readJsonSafe<MangaIngestSecrets>(this.subPath('manga-secrets.json'));
+    return saved && typeof saved === 'object' ? saved : {};
+  }
+
+  saveMangaSecrets(patch: Partial<MangaIngestSecrets>): MangaIngestSecrets {
+    const current = this.getMangaSecrets();
+    const merged: MangaIngestSecrets = { ...current };
+    if ('apiKey' in patch) {
+      const v = (patch.apiKey ?? '').trim();
+      if (v) merged.apiKey = v;
+      else delete merged.apiKey;
+    }
+    const target = this.subPath('manga-secrets.json');
+    writeJsonAtomic(target, merged);
+    try {
+      fs.chmodSync(target, 0o600);
+    } catch {
+      // chmod is best-effort on Windows
+    }
+    return merged;
   }
 
   // --- Session Runtime ---

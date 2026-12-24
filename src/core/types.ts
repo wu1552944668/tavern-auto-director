@@ -364,6 +364,25 @@ export interface ForgeLorebookPatchOp {
   order?: number;
 }
 
+export interface ForgeCardRegexPatchOp {
+  op: 'add' | 'update' | 'delete';
+  index?: number;
+  scriptName?: string;
+  findRegex?: string;
+  replaceString?: string;
+  disabled?: boolean;
+  markdownOnly?: boolean;
+  promptOnly?: boolean;
+}
+
+export interface ForgePatchLintItem {
+  severity: 'error' | 'warn';
+  code: string;
+  entryComment?: string;
+  message: string;
+  matchedTokens?: string[];
+}
+
 export interface ForgeCardFieldPatch {
   name?: string;
   description?: string;
@@ -377,6 +396,7 @@ export interface ForgeCardFieldPatch {
     index?: number;
     content?: string;
   }>;
+  regexOps?: ForgeCardRegexPatchOp[];
 }
 
 export interface ForgeStagedPatch {
@@ -387,6 +407,7 @@ export interface ForgeStagedPatch {
   summary: string;
   lorebookOps?: ForgeLorebookPatchOp[];
   cardPatch?: ForgeCardFieldPatch;
+  lintWarnings?: ForgePatchLintItem[];
   createdAt: string;
 }
 
@@ -925,6 +946,99 @@ export interface TavernConfig {
   plotPlanner?: PlotPlannerConfig;
   /** External IM two-way bridge configuration (non-secret settings; secrets live in im-secrets.json) */
   imBridge?: ImBridgeConfig;
+  /** Manga-to-Canon-Shelf multimodal ingestion configuration (API key stored separately in manga-secrets.json) */
+  mangaIngest?: MangaIngestConfig;
+}
+
+export type MangaIngestExecutor = 'external_api' | 'subagent';
+
+export interface MangaIngestConfig {
+  executor: MangaIngestExecutor;
+  /** OpenAI-compatible Vision endpoint base URL (e.g. https://codex.ximuai.com/v1) */
+  apiBaseUrl: string;
+  /** Multimodal vision model ID (e.g. glm-5.3-flash, gemini-2.5-flash, gpt-4o-mini) */
+  model: string;
+  /** Subagent model tier when executor === 'subagent' */
+  subagentModel: PeriodicAnalyzerSubagentModel;
+  /** Pages per batch (1 - 6, recommended 4) */
+  batchSize: number;
+  /** Parallel batch requests per chapter (1 - 4, default 2) */
+  concurrency: number;
+  /** Keep original Japanese lines alongside Chinese translation for key bubbles */
+  bilingualDialogue: boolean;
+  temperature?: number;
+  maxTokens?: number;
+  /** Per-series character appearance roster (`seriesTitleOrId -> roster text`) */
+  visualRosterBySeries?: Record<string, string>;
+}
+
+export interface MangaIngestSecrets {
+  apiKey?: string;
+}
+
+export interface MangaIngestJobStatus {
+  jobId: string;
+  state: 'idle' | 'running' | 'done' | 'stopped' | 'error';
+  seriesId?: string;
+  seriesTitle: string;
+  totalChapters: number;
+  completedChapters: number;
+  currentChapterTitle?: string;
+  totalBatches: number;
+  completedBatches: number;
+  logs: string[];
+  error?: string;
+  startedAt: number;
+  updatedAt: number;
+}
+
+export function createDefaultMangaIngestConfig(): MangaIngestConfig {
+  return {
+    executor: 'external_api',
+    apiBaseUrl: '',
+    model: 'glm-5.3-flash',
+    subagentModel: 'flash',
+    batchSize: 4,
+    concurrency: 2,
+    bilingualDialogue: false,
+    temperature: 0.2,
+    maxTokens: 4096,
+    visualRosterBySeries: {},
+  };
+}
+
+export function resolveMangaIngestConfig(partial?: Partial<MangaIngestConfig> | null): MangaIngestConfig {
+  const def = createDefaultMangaIngestConfig();
+  if (!partial || typeof partial !== 'object') return def;
+  const clamp = (v: unknown, fb: number, min: number, max: number) =>
+    typeof v === 'number' && Number.isFinite(v) ? Math.max(min, Math.min(max, Math.round(v))) : fb;
+  const subModel =
+    partial.subagentModel === 'flash_lite' ||
+    partial.subagentModel === 'pro' ||
+    partial.subagentModel === 'inherit'
+      ? partial.subagentModel
+      : 'flash';
+  const roster: Record<string, string> = {};
+  if (partial.visualRosterBySeries && typeof partial.visualRosterBySeries === 'object') {
+    for (const [k, v] of Object.entries(partial.visualRosterBySeries)) {
+      if (typeof v === 'string' && k.trim()) roster[k.trim()] = v;
+    }
+  }
+  return {
+    executor: partial.executor === 'subagent' ? 'subagent' : 'external_api',
+    apiBaseUrl: typeof partial.apiBaseUrl === 'string' ? partial.apiBaseUrl.trim().replace(/\/+$/, '') : def.apiBaseUrl,
+    model: typeof partial.model === 'string' && partial.model.trim() ? partial.model.trim() : def.model,
+    subagentModel: subModel,
+    batchSize: clamp(partial.batchSize, def.batchSize, 1, 6),
+    concurrency: clamp(partial.concurrency, def.concurrency, 1, 4),
+    bilingualDialogue: Boolean(partial.bilingualDialogue),
+    temperature:
+      typeof partial.temperature === 'number' && Number.isFinite(partial.temperature)
+        ? Math.max(0, Math.min(1.5, partial.temperature))
+        : def.temperature,
+    maxTokens: clamp(partial.maxTokens, def.maxTokens ?? 4096, 512, 32768),
+    visualRosterBySeries: roster,
+  };
 }
 
 export type ImProvider = 'telegram' | 'feishu' | 'discord' | 'matrix';

@@ -9,7 +9,12 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod';
 import { isDirectMain } from './is-direct-main.js';
 import { TavernStorage } from '../core/storage.js';
-import { parseCharacterCardJson, parseCharacterCardPng } from '../core/card-parser.js';
+import {
+  exportCharacterCardV2Json,
+  packCharacterCardPng,
+  parseCharacterCardJson,
+  parseCharacterCardPng,
+} from '../core/card-parser.js';
 import { changeUserPersona, personaRevision, readUserPersonas } from '../core/user-personas.js';
 import { parseHelperScriptImportJson } from '../core/tavern-helper-compat.js';
 import { parsePresetJson } from '../core/preset-parser.js';
@@ -47,11 +52,21 @@ import {
   ForgeStore,
   applyCardFieldPatch,
   applyLorebookPatchOps,
+  lintForgeStagedPatch,
   listForgeReferenceFiles,
   loadReferenceEntries,
   simulateLorebookTrigger,
   type ForgeReadableEntry,
 } from '../core/forge-engine.js';
+import {
+  fetchMangaVisionModels,
+  getMangaIngestJobStatus,
+  scanCanonSeriesCharacters,
+  scanMangaFolderChapters,
+  startMangaIngestJob,
+  stopMangaIngestJob,
+  testMangaVisionEndpoint,
+} from './manga-ingest-runner.js';
 import {
   applyCustomEventPoolToDice,
   buildAutoTurnMeta,
@@ -65,6 +80,7 @@ import {
   resolveDirectorSubagentTypes,
   resolveDirectorWriterModel,
   resolveImBridgeConfig,
+  resolveMangaIngestConfig,
   resolvePeriodicAnalyzerConfig,
   resolvePlotPlannerConfig,
   resolveTableDatabaseConfig,
@@ -2418,6 +2434,20 @@ const ForgeCardFieldPatchSchema = z.object({
       }),
     )
     .optional(),
+  regexOps: z
+    .array(
+      z.object({
+        op: z.enum(['add', 'update', 'delete']),
+        index: z.number().int().min(0).optional(),
+        scriptName: z.string().optional(),
+        findRegex: z.string().optional(),
+        replaceString: z.string().optional(),
+        disabled: z.boolean().optional(),
+        markdownOnly: z.boolean().optional(),
+        promptOnly: z.boolean().optional(),
+      }),
+    )
+    .optional(),
 });
 
 server.registerTool(
@@ -2702,10 +2732,12 @@ server.registerTool(
         : storage.getSession(DEFAULT_SESSION_ID);
 
     const now = new Date().toISOString();
+    const lintWarnings = stagedPatch ? lintForgeStagedPatch(stagedPatch) : [];
     const fullPatch = stagedPatch
       ? {
           id: `fpatch_${crypto.randomBytes(4).toString('hex')}`,
           ...stagedPatch,
+          ...(lintWarnings.length > 0 ? { lintWarnings } : {}),
           createdAt: now,
         }
       : undefined;
@@ -6515,6 +6547,406 @@ registerAppAction(
     return {
       content: [{ type: 'text', text: 'style saved' }],
       structuredContent: buildBootstrapPayload({ conversationId }),
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_forge_create_blank',
+  {
+    title: 'Create Blank Character Card or External Lorebook From Scratch',
+    description: 'Creates a brand-new blank character card (with empty embedded lorebook) or external lorebook in the library.',
+    inputSchema: {
+      kind: z.enum(['card', 'lorebook']),
+      name: z.string().min(1),
+      activate: z.boolean().optional(),
+      conversationId: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ kind, name, activate, conversationId }) => {
+    const cleanName = name.trim();
+    const slug =
+      cleanName
+        .toLowerCase()
+        .replace(/[^a-z0-9\u4e00-\u9fa5_-]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 40) || kind;
+    const id = `${slug}-${crypto.randomBytes(3).toString('hex')}`;
+    const now = new Date().toISOString();
+
+    if (kind === 'card') {
+      const created: CharacterCard = {
+        id,
+        name: cleanName,
+        creator: 'TavernInAGY Forge',
+        characterVersion: '1.0',
+        description: '',
+        personality: '',
+        scenario: '',
+        firstMessage: '',
+        alternateGreetings: [],
+        messageExample: '',
+        systemPrompt: '',
+        postHistoryInstructions: '',
+        creatorNotes: '',
+        tags: [],
+        embeddedLorebook: {
+          id: `embedded_${id}`,
+          name: `${cleanName} · 内嵌世界书`,
+          entries: [],
+          scanDepth: 4,
+          tokenBudget: 8000,
+          recursiveScanning: false,
+          maxRecursionSteps: 0,
+          importedAt: now,
+        },
+        importedAt: now,
+      };
+      storage.saveCard(created);
+      if (activate !== false) {
+        storage.saveConfig({ activeCardId: created.id });
+      }
+      return {
+        content: [{ type: 'text', text: `已新建角色卡「${cleanName}」` }],
+        structuredContent: {
+          ...buildBootstrapPayload({ conversationId }),
+          createdId: created.id,
+          createdKind: 'card',
+        },
+      };
+    }
+
+    const createdBook: Lorebook = {
+      id,
+      name: cleanName,
+      entries: [],
+      scanDepth: 4,
+      tokenBudget: 8000,
+      recursiveScanning: false,
+      maxRecursionSteps: 0,
+      importedAt: now,
+    };
+    storage.saveLorebook(createdBook);
+    if (activate !== false) {
+      const cfg = storage.getConfig();
+      if (!cfg.activeLorebookIds.includes(createdBook.id)) {
+        storage.saveConfig({ activeLorebookIds: [...cfg.activeLorebookIds, createdBook.id] });
+      }
+    }
+    return {
+      content: [{ type: 'text', text: `已新建世界书「${cleanName}」` }],
+      structuredContent: {
+        ...buildBootstrapPayload({ conversationId }),
+        createdId: createdBook.id,
+        createdKind: 'lorebook',
+      },
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_forge_export_card',
+  {
+    title: 'Export Character Card as V2/V3 PNG or JSON',
+    description: 'Packs a character card (including embedded lorebook, alternate greetings, regex scripts, and helper scripts) into a SillyTavern-compatible PNG or JSON file.',
+    inputSchema: {
+      cardId: z.string().min(1),
+      format: z.enum(['png', 'json']).default('png'),
+      coverPngBase64: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ cardId, format, coverPngBase64 }) => {
+    const card = storage.getCard(cardId);
+    if (!card) {
+      return { content: [{ type: 'text', text: `未找到角色卡 ${cardId}` }], isError: true };
+    }
+    const safeName = card.name.replace(/[\\/:*?"<>|\s]+/g, '_').slice(0, 56) || 'character_card';
+    let fileBuf: Buffer;
+    let filename: string;
+    let mimeType: string;
+
+    if (format === 'json') {
+      const obj = exportCharacterCardV2Json(card, 'v2');
+      fileBuf = Buffer.from(JSON.stringify(obj, null, 2), 'utf8');
+      filename = `${safeName}.json`;
+      mimeType = 'application/json';
+    } else {
+      let coverBuf: Buffer | undefined;
+      if (coverPngBase64) {
+        const cleanB64 = coverPngBase64.replace(/^data:image\/[a-z0-9.+-]+;base64,/i, '');
+        coverBuf = Buffer.from(cleanB64, 'base64');
+        // Persist updated PNG avatar on the card if user provided a new cover PNG
+        if (coverBuf.length > 8) {
+          storage.saveCard({
+            ...card,
+            avatarDataUrl: `data:image/png;base64,${coverBuf.toString('base64')}`,
+          });
+        }
+      }
+      fileBuf = packCharacterCardPng(card, coverBuf);
+      filename = `${safeName}.png`;
+      mimeType = 'image/png';
+    }
+
+    const exportDir = path.join(storage.rootDir, 'exports', 'cards');
+    fs.mkdirSync(exportDir, { recursive: true });
+    const savedPath = path.join(exportDir, filename);
+    fs.writeFileSync(savedPath, fileBuf);
+
+    return {
+      content: [{ type: 'text', text: `已导出角色卡 ${filename}` }],
+      structuredContent: {
+        ok: true,
+        filename,
+        mimeType,
+        base64Data: fileBuf.toString('base64'),
+        savedPath,
+      },
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_canon_scan_characters',
+  {
+    title: 'Scan Character Candidates Across Canon Shelf Series',
+    description: 'Zero-token fast scan of recurring character names and dialogue speakers across all volumes of a Canon Shelf series.',
+    inputSchema: {
+      seriesId: z.string().min(1),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ seriesId }) => {
+    const candidates = scanCanonSeriesCharacters(canonShelf, seriesId);
+    return {
+      content: [{ type: 'text', text: `扫描到 ${candidates.length} 名候选角色` }],
+      structuredContent: { ok: true, candidates },
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_manga_get_status',
+  {
+    title: 'Get Manga-to-Shelf Multimodal Config & Job Status',
+    inputSchema: {},
+    _meta: APP_ONLY_META,
+  },
+  async () => ({
+    content: [{ type: 'text', text: 'manga status loaded' }],
+    structuredContent: {
+      config: resolveMangaIngestConfig(storage.getConfig().mangaIngest),
+      hasApiKey: Boolean(storage.getMangaSecrets().apiKey),
+      jobStatus: getMangaIngestJobStatus(),
+    },
+  }),
+);
+
+registerAppAction(
+  'story_app_manga_update_config',
+  {
+    title: 'Update Manga-to-Shelf Multimodal Config & Secret API Key',
+    inputSchema: {
+      mangaIngest: z
+        .object({
+          executor: z.enum(['external_api', 'subagent']).optional(),
+          apiBaseUrl: z.string().optional(),
+          model: z.string().optional(),
+          subagentModel: z.enum(['flash', 'flash_lite', 'pro', 'inherit']).optional(),
+          batchSize: z.number().int().min(1).max(6).optional(),
+          concurrency: z.number().int().min(1).max(4).optional(),
+          bilingualDialogue: z.boolean().optional(),
+          temperature: z.number().min(0).max(1.5).optional(),
+          maxTokens: z.number().int().min(512).max(32768).optional(),
+          visualRosterBySeries: z.record(z.string()).optional(),
+        })
+        .optional(),
+      apiKey: z.string().optional(),
+      clearApiKey: z.boolean().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ mangaIngest, apiKey, clearApiKey }) => {
+    if (mangaIngest) {
+      const prev = resolveMangaIngestConfig(storage.getConfig().mangaIngest);
+      const next = resolveMangaIngestConfig({
+        ...prev,
+        ...mangaIngest,
+        visualRosterBySeries: {
+          ...(prev.visualRosterBySeries ?? {}),
+          ...(mangaIngest.visualRosterBySeries ?? {}),
+        },
+      });
+      storage.saveConfig({ mangaIngest: next });
+    }
+    if (clearApiKey) {
+      storage.saveMangaSecrets({ apiKey: '' });
+    } else if (apiKey !== undefined && apiKey.trim().length > 0) {
+      storage.saveMangaSecrets({ apiKey: apiKey.trim() });
+    }
+    return {
+      content: [{ type: 'text', text: 'manga config updated' }],
+      structuredContent: {
+        config: resolveMangaIngestConfig(storage.getConfig().mangaIngest),
+        hasApiKey: Boolean(storage.getMangaSecrets().apiKey),
+        jobStatus: getMangaIngestJobStatus(),
+      },
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_manga_fetch_models',
+  {
+    title: 'Fetch Models From Custom Multimodal Endpoint',
+    inputSchema: {
+      apiBaseUrl: z.string().optional(),
+      apiKey: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ apiBaseUrl, apiKey }) => {
+    const res = await fetchMangaVisionModels(storage, apiBaseUrl, apiKey);
+    return {
+      content: [{ type: 'text', text: res.ok ? `获取到 ${res.models.length} 个模型` : (res.error || 'failed') }],
+      structuredContent: res,
+      ...(res.ok ? {} : { isError: true }),
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_manga_test_vision',
+  {
+    title: 'Test Custom Multimodal Vision Endpoint',
+    inputSchema: {
+      apiBaseUrl: z.string().optional(),
+      apiKey: z.string().optional(),
+      model: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ apiBaseUrl, apiKey, model }) => {
+    const res = await testMangaVisionEndpoint(storage, { apiBaseUrl, apiKey, model });
+    return {
+      content: [{ type: 'text', text: res.detail }],
+      structuredContent: res,
+      ...(res.ok ? {} : { isError: true }),
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_manga_preview_folder',
+  {
+    title: 'Preview Chapters & Pages in Local Manga Folder',
+    inputSchema: {
+      folderPath: z.string().min(1),
+      chapterTitle: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ folderPath, chapterTitle }) => {
+    const { preview } = scanMangaFolderChapters(folderPath, chapterTitle);
+    return {
+      content: [{ type: 'text', text: preview.ok ? `共 ${preview.chapters.length} 话 / ${preview.totalPages} 页` : (preview.reason || 'failed') }],
+      structuredContent: { ...preview },
+      ...(preview.ok ? {} : { isError: true }),
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_manga_start_job',
+  {
+    title: 'Start Multimodal Manga-to-Shelf Ingestion Job',
+    inputSchema: {
+      seriesId: z.string().optional(),
+      seriesTitle: z.string().min(1),
+      volumeTitle: z.string().optional(),
+      visualRoster: z.string().optional(),
+      folderPath: z.string().optional(),
+      chapterTitle: z.string().optional(),
+      uploadedPages: z
+        .array(
+          z.object({
+            name: z.string(),
+            dataUrl: z.string(),
+          }),
+        )
+        .optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ seriesId, seriesTitle, volumeTitle, visualRoster, folderPath, chapterTitle, uploadedPages }) => {
+    // Persist visual roster for this series automatically
+    if (visualRoster !== undefined && seriesTitle.trim()) {
+      const prev = resolveMangaIngestConfig(storage.getConfig().mangaIngest);
+      storage.saveConfig({
+        mangaIngest: resolveMangaIngestConfig({
+          ...prev,
+          visualRosterBySeries: {
+            ...(prev.visualRosterBySeries ?? {}),
+            [seriesId || seriesTitle.trim()]: visualRoster,
+          },
+        }),
+      });
+    }
+
+    let chapters = [] as ReturnType<typeof scanMangaFolderChapters>['chapters'];
+    if (uploadedPages && uploadedPages.length > 0) {
+      chapters = [
+        {
+          chapterTitle: chapterTitle?.trim() || '第 1 话',
+          pages: uploadedPages,
+        },
+      ];
+    } else if (folderPath?.trim()) {
+      const scanned = scanMangaFolderChapters(folderPath, chapterTitle);
+      if (!scanned.preview.ok) {
+        return {
+          content: [{ type: 'text', text: scanned.preview.reason || '扫描文件夹失败' }],
+          structuredContent: { ok: false, reason: scanned.preview.reason, status: getMangaIngestJobStatus() },
+          isError: true,
+        };
+      }
+      chapters = scanned.chapters;
+    } else {
+      return {
+        content: [{ type: 'text', text: '请填写本地漫画文件夹路径或拖入漫画单页图片' }],
+        isError: true,
+      };
+    }
+
+    const started = startMangaIngestJob(storage, {
+      seriesId,
+      seriesTitle,
+      volumeTitle,
+      visualRoster,
+      chapters,
+    });
+    return {
+      content: [{ type: 'text', text: started.ok ? '已启动漫画多模态转写任务' : (started.reason || 'failed') }],
+      structuredContent: started,
+      ...(started.ok ? {} : { isError: true }),
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_manga_stop_job',
+  {
+    title: 'Stop Active Manga Ingestion Job',
+    inputSchema: {},
+    _meta: APP_ONLY_META,
+  },
+  async () => {
+    const status = stopMangaIngestJob();
+    return {
+      content: [{ type: 'text', text: '已发送停止信号' }],
+      structuredContent: { ok: true, jobStatus: status },
     };
   },
 );
