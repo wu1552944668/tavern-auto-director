@@ -93,9 +93,40 @@ export function buildTurnDelta(params: BuildTurnDeltaParams): TurnDelta | null {
   parts.push(`[Current Story Turn · Delta]\nturnId: ${turnId}`);
   if (userInput) parts.push(`[User Input]\n${userInput}`);
 
+  let allStoryTurns: import('../core/types.js').StoryTurn[] = [];
+  try {
+    allStoryTurns = new StoryLogStore(storage.rootDir).readTurns(storyKey);
+  } catch {
+    // Story log unreadable
+  }
+  const cardGreetings = card ? [card.firstMessage, ...(card.alternateGreetings ?? [])] : [];
+  const greetingIdx = Math.max(
+    0,
+    Math.min(Math.max(0, cardGreetings.length - 1), config.activeGreetingIndices?.[storyKey] ?? 0),
+  );
+  const openingGreeting = cardGreetings[greetingIdx] ?? card?.firstMessage ?? '';
+
   const plan = shared.pendingPlotPlan ?? globalShared.pendingPlotPlan;
   const activePlan = plan && (!plan.storyKey || plan.storyKey === storyKey) ? plan : undefined;
-  const directorLedgerText = formatDirectorLedgerText(storage.getStoryDirectorState(storyKey));
+  const dirState = storage.getStoryDirectorState(storyKey);
+  const activeStage = dirState?.phasedPlan?.stages?.find((s) => s.status === 'active');
+  const directorLedgerText = formatDirectorLedgerText(dirState, {
+    audience: 'writer',
+    activeScanTexts: [
+      userInput,
+      activePlan?.planText,
+      dirState?.directive,
+      activeStage?.title,
+      activeStage?.objective,
+      ...(allStoryTurns.length < 2 ? [openingGreeting] : []),
+      ...allStoryTurns.slice(-2).flatMap((t) => [t.userMessage, t.narrative, t.focusRole]),
+    ],
+    historyScanTexts: [
+      openingGreeting,
+      ...allStoryTurns.flatMap((t) => [t.userMessage, t.narrative, t.memorySummary, t.focusRole]),
+    ],
+    primaryCardName: card?.name,
+  });
   if (directorLedgerText) parts.push(directorLedgerText);
   if (activePlan?.planText?.trim()) {
     parts.push(`[Director Plot Guidance]\n${activePlan.planText.trim()}`);
@@ -117,14 +148,9 @@ export function buildTurnDelta(params: BuildTurnDeltaParams): TurnDelta | null {
   // narrative) plus this turn's user input, so an entry triggered by the story's own prose reaches
   // a reused writer too. `alreadySeen` still filters everything the writer already holds.
   const scanMessages: string[] = [];
-  try {
-    const recentTurns = new StoryLogStore(storage.rootDir).readTurns(storyKey).slice(-LORE_SCAN_RECENT_TURNS);
-    for (const t of recentTurns) {
-      if (t.userMessage) scanMessages.push(t.userMessage);
-      if (t.narrative) scanMessages.push(t.narrative);
-    }
-  } catch {
-    // Story log unreadable: fall back to this turn's user input only.
+  for (const t of allStoryTurns.slice(-LORE_SCAN_RECENT_TURNS)) {
+    if (t.userMessage) scanMessages.push(t.userMessage);
+    if (t.narrative) scanMessages.push(t.narrative);
   }
   if (userInput) scanMessages.push(userInput);
 

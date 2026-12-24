@@ -436,7 +436,9 @@ export function buildPlotPlannerPrompt(params: {
   if (director) {
     const dstate = director.state;
     if (dstate?.characterMatrix && dstate.characterMatrix.length > 0) {
-      directorSections.push(formatCharacterMatrixPromptBlock(dstate.characterMatrix));
+      directorSections.push(
+        formatCharacterMatrixPromptBlock(dstate.characterMatrix, { audience: 'director' }),
+      );
     } else {
       directorSections.push(
         '【当前节点全员分层状态矩阵】\n（尚未建立：请按「先人物状态、后推导剧情」两步法，先输出 `<characters>...</characters>` 建立在场及关联核心人物的 6 层状态卡，再输出 `<director>...</director>`！）',

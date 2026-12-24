@@ -435,7 +435,7 @@ describe('6-Layer Character Node Matrix & Phased Stage Blueprint (Underlying Eng
     const c2 = await client.callTool('story_commit_turn', {
       conversationId: 'conv_phased',
       narrative:
-        '## 第2章 · 町田小姐的加急电话\n\n深夜的便利店外，诗羽挂断责编电话，独自决定先保住文库本终稿。',
+        '## 第2章 · 町田小姐的加急电话\n\n深夜的便利店外，诗羽挂断责编电话，独自决定先保住文库本终稿。\n\n<char_state_update>\n[角色: 诗羽]\n眼下烦恼与情绪疙瘩: 与责编敲定加急方案，决定彻底搁置社团邀约\n</char_state_update>',
       focusRole: '诗羽',
       neutralBrief: '深夜决定优先保住文库本',
       brakeSignal: 'none',
@@ -443,7 +443,7 @@ describe('6-Layer Character Node Matrix & Phased Stage Blueprint (Underlying Eng
     expect(c2.text).toContain('AUTO-RUN BRAKE: stage_checkpoint');
 
     const updatedDirState = storage.getStoryDirectorState(storyKey);
-    expect(updatedDirState?.characterMatrix?.[0].immediateWorryAndGrudge).toContain('冷脸下了逐客令');
+    expect(updatedDirState?.characterMatrix?.[0].immediateWorryAndGrudge).toContain('彻底搁置社团邀约');
     expect(updatedDirState?.phasedPlan?.stages[0].status).toBe('completed');
     expect(updatedDirState?.phasedPlan?.stages[0].completedChapters).toBe(2);
     expect(updatedDirState?.phasedPlan?.stages[1].status).toBe('active');
@@ -474,5 +474,177 @@ describe('6-Layer Character Node Matrix & Phased Stage Blueprint (Underlying Eng
     expect(files['OEBPS/nav.xhtml']).toContain('第1章 · 黑咖啡与闭门羹');
     expect(files['OEBPS/nav.xhtml']).toContain('<strong>第2幕 · 夏祭印厂风波</strong>');
     expect(files['OEBPS/nav.xhtml']).toContain('第3章 · 印厂清晨的意外重逢');
+
+    // Roll back to Floor #1 (`inclusive: true` on turn 1 -> drops #2 and #3):
+    // MUST atomically revert characterMatrix to Floor #1 AND revert Stage 1 to active (1/2) & Stage 2 to pending!
+    await client.callTool('story_app_call', {
+      action: 'story_app_rollback_turn',
+      params: {
+        conversationId: 'conv_phased',
+        turnId: allTurns[0].turnId,
+        inclusive: true,
+      },
+    });
+    const afterRollbackTo1 = storage.getStoryDirectorState(storyKey);
+    expect(afterRollbackTo1?.characterMatrix?.[0].immediateWorryAndGrudge).toContain('冷脸下了逐客令');
+    expect(afterRollbackTo1?.phasedPlan?.stages[0].status).toBe('active');
+    expect(afterRollbackTo1?.phasedPlan?.stages[0].completedChapters).toBe(1);
+    expect(afterRollbackTo1?.phasedPlan?.stages[1].status).toBe('pending');
+    expect(afterRollbackTo1?.phasedPlan?.stages[1].completedChapters).toBe(0);
+
+    // Re-roll Floor #1 (`inclusive: false` on turn 1 -> 0 floors left):
+    // MUST atomically revert characterMatrix all the way back to Floor #0 baseline!
+    await client.callTool('story_app_call', {
+      action: 'story_app_rollback_turn',
+      params: {
+        conversationId: 'conv_phased',
+        turnId: allTurns[0].turnId,
+        inclusive: false,
+      },
+    });
+    const afterRollbackTo0 = storage.getStoryDirectorState(storyKey);
+    expect(afterRollbackTo0?.characterMatrix?.[0].immediateWorryAndGrudge).toBe(
+      '卡在第三章转折，心情烦躁不想被人打扰',
+    );
+    expect(afterRollbackTo0?.phasedPlan?.stages[0].status).toBe('active');
+    expect(afterRollbackTo0?.phasedPlan?.stages[0].completedChapters).toBe(0);
   }, 25_000);
+
+  it('applies 3-tier on-demand character filtering for story-writer while keeping full view for director-advisor', () => {
+    const dir = makeTempDir();
+    const storage = new TavernStorage(dir);
+    const storyLog = new StoryLogStore(dir);
+
+    storage.saveCard({
+      id: 'card_ensemble',
+      name: '社团群像',
+      description: '校园创作社团群像',
+      personality: '多角色各自独立',
+      scenario: '放学后的视听教室',
+      firstMessage: '放学铃声响起，霞之丘诗羽与泽村·斯潘塞·英梨梨在视听教室短暂碰了面。',
+      alternateGreetings: [],
+      mesExample: '',
+      systemPrompt: '',
+      postHistoryInstructions: '',
+      tags: [],
+      importedAt: new Date().toISOString(),
+    });
+    storage.saveConfig({ enabled: true, activeCardId: 'card_ensemble', directorMode: true });
+    storage.setWindowBinding('conv_ens', { cardId: 'card_ensemble', slotId: 'default' });
+    const sess = storage.getSession('conv_ens');
+    sess.rpModeActive = true;
+    storage.saveSession(sess);
+
+    const storyKey = resolveStoryKey('card_ensemble', 'default');
+    let dirState = createDirectorState(0);
+    dirState.characterMatrix = mergeCharacterMatrix(
+      undefined,
+      [
+        {
+          name: '霞之丘诗羽',
+          roleTag: '轻小说作家',
+          longTermPursuit: '诗羽的专属长线文库本执念',
+          shortTermGoal: '今晚在咖啡馆改完第三章',
+          immediateWorryAndGrudge: '嫌弃企划书太粗糙',
+          dailyNeedsAndCircle: '每晚与町田小姐通电话',
+          knowledgeAndBlindSpots: '诗羽专属盲区标记',
+        },
+        {
+          name: '泽村·斯潘塞·英梨梨',
+          roleTag: '同人画师',
+          longTermPursuit: '英梨梨专属长线画技执念',
+          shortTermGoal: '躲在美术室赶夏Comi原画',
+          immediateWorryAndGrudge: '还在生昨天迟到的闷气',
+          dailyNeedsAndCircle: '同人画师群聊摸鱼',
+          knowledgeAndBlindSpots: '英梨梨专属盲区标记',
+        },
+        {
+          name: '冰堂美智留',
+          roleTag: '乐队主唱',
+          longTermPursuit: '美智留专属乐队执念',
+          shortTermGoal: '在地下Livehouse排练新曲',
+          immediateWorryAndGrudge: '吉它弦断了',
+          dailyNeedsAndCircle: '冰堂乐队朋友圈',
+          knowledgeAndBlindSpots: '美智留专属盲区标记',
+        },
+        {
+          name: '波岛出海',
+          roleTag: '学妹画师',
+          longTermPursuit: '出海专属执念',
+          shortTermGoal: '准备漫展摊位',
+          immediateWorryAndGrudge: '暂无',
+          dailyNeedsAndCircle: '放学练习速写',
+          knowledgeAndBlindSpots: '出海专属盲区标记',
+          presenceMode: 'dormant',
+        },
+      ],
+      0,
+      { fromUserUi: true },
+    );
+    storage.saveStoryDirectorState(storyKey, dirState);
+
+    // Floor #1 mentions Eriri & Utaha; Floors #2 and #3 ONLY mention Utaha (and出海 is dormant, 美智留 never debuted!)
+    storyLog.appendTurn(storyKey, {
+      userMessage: '打个招呼',
+      narrative: '英梨梨哼了一声背起画袋先去美术室了，只留下诗羽坐在窗边。',
+    });
+    storyLog.appendTurn(storyKey, {
+      userMessage: '坐到诗羽对面',
+      narrative: '诗羽合上笔记本电脑，端起微凉的红茶。',
+    });
+    storyLog.appendTurn(storyKey, {
+      userMessage: '和诗羽聊第三章大纲',
+      narrative: '诗羽挑了挑眉，把打印稿推过桌面；远处走廊有人顺口提了一句波岛出海的名字。',
+    });
+
+    // 1. Writer ticket on Turn #4:
+    // - 诗羽 (in latest 2 floors + input) -> Full 6-layer card (includes longTermPursuit & knowledgeAndBlindSpots)
+    // - 英梨梨 (debuted in #0/#1, absent from #2/#3 & input) -> 1-line off-screen digest ONLY (omits longTermPursuit & blindSpots!)
+    // - 冰堂美智留 (never debuted) -> 0 tokens (completely omitted!)
+    // - 波岛出海 (presenceMode='dormant') -> 0 tokens (completely omitted even though mentioned in #3!)
+    const writerTicket = storage.createDispatchTicket({
+      conversationId: 'conv_ens',
+      cardId: 'card_ensemble',
+      slotId: 'default',
+      input: '继续听诗羽讲她的修改意见',
+      dispatchedAt: Date.now(),
+    });
+    const writerPrompt =
+      buildWriterTicketInjection(writerTicket, 'writer_ens_1', storage).injectSteps?.[0]?.systemMessage
+        ?.systemMessage ?? '';
+
+    expect(writerPrompt).toContain('### 【霞之丘诗羽】');
+    expect(writerPrompt).toContain('诗羽的专属长线文库本执念');
+    expect(writerPrompt).toContain('诗羽专属盲区标记');
+
+    expect(writerPrompt).toContain('场外已登场角色 · 各自忙碌动向摘要');
+    expect(writerPrompt).toContain('【泽村·斯潘塞·英梨梨】');
+    expect(writerPrompt).toContain('躲在美术室赶夏Comi原画');
+    expect(writerPrompt).not.toContain('英梨梨专属长线画技执念');
+    expect(writerPrompt).not.toContain('英梨梨专属盲区标记');
+
+    expect(writerPrompt).not.toContain('冰堂美智留');
+    expect(writerPrompt).not.toContain('美智留专属乐队执念');
+    expect(writerPrompt).not.toContain('【波岛出海】');
+    expect(writerPrompt).not.toContain('出海专属执念');
+
+    // 2. Director Advisor ticket (`ticketKind: 'director_advisor'`) -> Full 6-layer view of ALL 4 characters!
+    const advisorTicket = storage.createDispatchTicket({
+      ticketKind: 'director_advisor',
+      conversationId: 'conv_ens',
+      cardId: 'card_ensemble',
+      slotId: 'default',
+      input: '看看接下来谁的暗线适合自然切进来',
+      dispatchedAt: Date.now(),
+    });
+    const advisorPrompt =
+      buildWriterTicketInjection(advisorTicket, 'advisor_ens_1', storage).injectSteps?.[0]?.systemMessage
+        ?.systemMessage ?? '';
+
+    expect(advisorPrompt).toContain('诗羽的专属长线文库本执念');
+    expect(advisorPrompt).toContain('英梨梨专属长线画技执念');
+    expect(advisorPrompt).toContain('### 【冰堂美智留】');
+    expect(advisorPrompt).toContain('美智留专属乐队执念');
+    expect(advisorPrompt).toContain('### 【波岛出海】（学妹画师） [💤休眠]');
+  });
 });

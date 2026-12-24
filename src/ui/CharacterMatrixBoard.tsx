@@ -76,6 +76,25 @@ export function CharacterMatrixBoard({
     onStatusMsg(nextLocked ? `🔒 已锁定「${c.name}」（后台回合不会自动覆盖你的手改内容）` : `🔓 已解锁「${c.name}」（允许随剧情自动结算更新）`);
   }
 
+  async function handleCyclePresenceMode(c: CharacterNodeState) {
+    if (!app) return;
+    const cur = c.presenceMode ?? 'auto';
+    const nextMode: CharacterNodeState['presenceMode'] =
+      cur === 'auto' ? 'pinned' : cur === 'pinned' ? 'dormant' : 'auto';
+    const res = await callAppTool(app, 'story_app_update_character_matrix', {
+      ...(windowConvId ? { conversationId: windowConvId } : {}),
+      characters: [{ ...c, presenceMode: nextMode }],
+    });
+    const sc = res?.structuredContent as { characterMatrix?: CharacterNodeState[] } | undefined;
+    if (sc?.characterMatrix) onMatrixUpdated(sc.characterMatrix);
+    const labelMap = {
+      auto: '🔄 自动按需读取（在场完整6层 / 已登场场外1行摘要 / 未登场0Token省略）',
+      pinned: '📌 常驻精读（每轮始终注入完整6层状态卡）',
+      dormant: '💤 休眠隐藏（写手侧强制 0 Token 不注入）',
+    };
+    onStatusMsg(`已切换「${c.name}」为 ${labelMap[nextMode]}`);
+  }
+
   async function handleDelete(name: string) {
     if (!app) return;
     const res = await callAppTool(app, 'story_app_update_character_matrix', {
@@ -290,6 +309,19 @@ export function CharacterMatrixBoard({
                     )}
                   </div>
                   <div style={{ display: 'flex', gap: 4 }}>
+                    <button
+                      type="button"
+                      className="btn btn-xs"
+                      style={{ fontSize: 10, padding: '0 5px' }}
+                      onClick={() => handleCyclePresenceMode(c)}
+                      title="点击切换写手注入策略：🔄按需（在场6层/场外1行/未出场0Token） → 📌常驻（始终6层） → 💤休眠（写手0Token）"
+                    >
+                      {c.presenceMode === 'pinned'
+                        ? '📌 常驻'
+                        : c.presenceMode === 'dormant'
+                          ? '💤 休眠'
+                          : '🔄 按需'}
+                    </button>
                     <button
                       type="button"
                       className="btn btn-xs"

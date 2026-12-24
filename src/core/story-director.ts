@@ -2,13 +2,15 @@ import { stripThinkingBlocks } from './table-db-engine.js';
 import { extractPromotedLoreCodes, extractRecalledChronicleCodes } from './plot-planner.js';
 import {
   buildCharacterMatrixWriterTailContract,
+  cloneCharacterMatrix,
   extractAndStripCharacterStateUpdates,
   formatActivePhasedStagePromptBlock,
   formatCharacterMatrixPromptBlock,
   mergeCharacterMatrix,
+  type CharacterMatrixFormatOptions,
   type PartialCharacterNodeUpdate,
 } from './character-matrix.js';
-import type { DirectorGoalSet, StoryDirectorState } from './types.js';
+import type { DirectorGoalSet, StoryDirectorState, StoryTurn } from './types.js';
 
 /**
  * Story director (阶段目标生成器) core: scheduling, output parsing and the goal ledger.
@@ -187,6 +189,13 @@ export function applyDirectorSuccess(
     params.characterUpdates && params.characterUpdates.length > 0
       ? mergeCharacterMatrix(state.characterMatrix, params.characterUpdates, params.runFloor)
       : state.characterMatrix;
+  const initialCharacterMatrix =
+    state.initialCharacterMatrix ??
+    (state.characterMatrix && state.characterMatrix.length > 0
+      ? cloneCharacterMatrix(state.characterMatrix)
+      : params.runFloor === 0 && nextMatrix && nextMatrix.length > 0
+        ? cloneCharacterMatrix(nextMatrix)
+        : undefined);
   return {
     ...state,
     lastDirectorFloor: params.runFloor,
@@ -194,6 +203,7 @@ export function applyDirectorSuccess(
     ...(params.goals ? { goals: params.goals } : {}),
     ...(goalSetFloor !== undefined ? { goalSetFloor } : {}),
     ...(nextMatrix && nextMatrix.length > 0 ? { characterMatrix: nextMatrix } : {}),
+    ...(initialCharacterMatrix ? { initialCharacterMatrix } : {}),
     directive: params.directive,
     directiveFloor: params.runFloor,
     // Receipts up to this floor have been reviewed by this run.
@@ -268,12 +278,107 @@ export function shiftDirectorStateOnRollback(
   };
 }
 
+/**
+ * Atomically reconciles `StoryDirectorState` (6-layer Character Node Matrix, Phased Stage Blueprint
+ * progress, and Scheduled Director floor cursors) when floors are deleted or rolled back.
+ */
+export function reconcileDirectorStateOnRollback(
+  state: StoryDirectorState | null | undefined,
+  previousFloorCount: number,
+  remainingTurns: ReadonlyArray<StoryTurn>,
+): StoryDirectorState | null {
+  if (!state) return null;
+  const floorsAfter = remainingTurns.length;
+  const deletedOldIndexes: number[] = [];
+  for (let f = floorsAfter + 1; f <= Math.max(floorsAfter, previousFloorCount); f++) {
+    deletedOldIndexes.push(f);
+  }
+  let next =
+    deletedOldIndexes.length > 0
+      ? shiftDirectorStateOnRollback(state, deletedOldIndexes, floorsAfter)
+      : { ...state };
+
+  next.receipts = (next.receipts ?? []).filter((r) => r.floor <= floorsAfter);
+  if (next.directiveFloor !== undefined && next.directiveFloor > floorsAfter) {
+    next.directive = undefined;
+    next.directiveFloor = undefined;
+  }
+  if (next.lastDirectorFloor > floorsAfter) {
+    const validHist = (next.history ?? []).filter((h) => h.floor <= floorsAfter);
+    next.history = validHist;
+    const prevOk = [...validHist].reverse().find((h) => h.ok);
+    next.lastDirectorFloor = prevOk ? prevOk.floor : -1;
+    next.nextDirectorFloor = Math.min(next.nextDirectorFloor, floorsAfter);
+  }
+
+  // Restore exact Character Node Matrix as of the latest remaining floor (or Floor #0 baseline)
+  const latestSnapTurn = [...remainingTurns]
+    .reverse()
+    .find((t) => Array.isArray(t.characterMatrixSnapshot));
+  if (latestSnapTurn?.characterMatrixSnapshot) {
+    next.characterMatrix = cloneCharacterMatrix(latestSnapTurn.characterMatrixSnapshot);
+  } else if (Array.isArray(state.initialCharacterMatrix)) {
+    next.characterMatrix = cloneCharacterMatrix(state.initialCharacterMatrix);
+  } else if (next.characterMatrix) {
+    next.characterMatrix = next.characterMatrix.map((c) =>
+      c.updatedAtFloor !== undefined && c.updatedAtFloor > floorsAfter
+        ? { ...c, updatedAtFloor: floorsAfter }
+        : { ...c },
+    );
+  }
+
+  // Reconcile Phased Stage Blueprint progress & active stage status from remaining turns
+  if (next.phasedPlan?.stages?.length) {
+    const anyStageStarted = next.phasedPlan.stages.some(
+      (s) => s.completedChapters > 0 || s.startFloor !== undefined || s.status === 'completed',
+    );
+    if (anyStageStarted) {
+      let assignedActive = false;
+      const reconciledStages = next.phasedPlan.stages.map((s) => {
+        const matching = remainingTurns.filter(
+          (t) =>
+            t.stageIndex === s.stageIndex ||
+            (t.stageIndex === undefined && Boolean(t.stageTitle) && t.stageTitle === s.title),
+        );
+        const completedChapters = Math.min(s.targetChapters, matching.length);
+        let status: 'pending' | 'active' | 'completed';
+        if (completedChapters >= s.targetChapters) {
+          status = 'completed';
+        } else if (!assignedActive) {
+          status = 'active';
+          assignedActive = true;
+        } else {
+          status = 'pending';
+        }
+        return {
+          ...s,
+          completedChapters,
+          status,
+          startFloor: matching[0]?.index,
+          endFloor: matching[matching.length - 1]?.index,
+        };
+      });
+      next.phasedPlan = {
+        ...next.phasedPlan,
+        stages: reconciledStages,
+        updatedAt: new Date().toISOString(),
+      };
+    }
+  }
+
+  next.updatedAt = new Date().toISOString();
+  return next;
+}
+
 /** Text block injected into the writer's context every turn (Character Node Matrix + Phased Stage + Director Ledger). */
-export function formatDirectorLedgerText(state: StoryDirectorState | null | undefined): string {
+export function formatDirectorLedgerText(
+  state: StoryDirectorState | null | undefined,
+  matrixOpts?: CharacterMatrixFormatOptions,
+): string {
   if (!state) return '';
   const blocks: string[] = [];
 
-  const matrixBlock = formatCharacterMatrixPromptBlock(state.characterMatrix);
+  const matrixBlock = formatCharacterMatrixPromptBlock(state.characterMatrix, matrixOpts);
   if (matrixBlock) blocks.push(matrixBlock);
 
   const stageBlock = formatActivePhasedStagePromptBlock(state.phasedPlan);
@@ -289,7 +394,7 @@ export function formatDirectorLedgerText(state: StoryDirectorState | null | unde
     if (lines.length > 1) blocks.push(lines.join('\n'));
   }
 
-  const tailContract = buildCharacterMatrixWriterTailContract(state.characterMatrix);
+  const tailContract = buildCharacterMatrixWriterTailContract(state.characterMatrix, matrixOpts);
   if (tailContract) blocks.push(tailContract);
 
   return blocks.join('\n\n');

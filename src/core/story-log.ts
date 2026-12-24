@@ -287,6 +287,22 @@ export class StoryLogStore {
   }
 
   /**
+   * Stamps the latest committed floor's `characterMatrixSnapshot` when the matrix is manually
+   * edited or settled mid-playthrough at that floor, ensuring subsequent rollbacks to this floor
+   * preserve the exact state as of this floor.
+   */
+  updateLatestTurnCharacterMatrix(
+    storyKey: string,
+    snapshot: StoryTurn['characterMatrixSnapshot'],
+  ): void {
+    const turns = this.readTurns(storyKey);
+    if (turns.length === 0) return;
+    const latest = turns[turns.length - 1];
+    latest.characterMatrixSnapshot = snapshot ? snapshot.map((c) => ({ ...c })) : undefined;
+    this.rewrite(storyKey, turns);
+  }
+
+  /**
    * Counts non-empty JSONL turn lines by scanning raw UTF-8 bytes directly without JSON.parse.
    */
   countTurns(storyKey: string): number {

@@ -446,10 +446,12 @@ export function buildWriterTicketInjection(
 
   let latestSceneAnchor = '';
   let rewriteTargetOriginalText = '';
+  let matrixContextTurns: import('../core/types.js').StoryTurn[] = [];
   const pendingForkNow = !isAdvisor && !isChapterRewrite ? storage.peekPendingFork() : null;
   const pendingFork =
     pendingForkNow && pendingForkNow.cardId === card.id ? storage.consumePendingFork() : null;
   if (pendingFork) {
+    matrixContextTurns = pendingFork.turns;
     writerSession.state = { ...writerSession.state, ...pendingFork.state };
     if (pendingFork.statData) {
       writerSession.statData = { ...pendingFork.statData };
@@ -477,6 +479,7 @@ export function buildWriterTicketInjection(
         turnsForContext = existingTurns.slice(0, rwIdx);
       }
     }
+    matrixContextTurns = turnsForContext;
     if (turnsForContext.length > 0) {
       for (const t of turnsForContext.slice(-6)) {
         if (t.userMessage) recentTurnTexts.push(t.userMessage);
@@ -531,8 +534,37 @@ export function buildWriterTicketInjection(
         })
       : null;
   const effectiveLorebooks = promotedLorebook ? [...lorebooks, promotedLorebook] : lorebooks;
+  const dirState = storage.getStoryDirectorState(storyKey);
+  const activeStageForMatrix = dirState?.phasedPlan?.stages?.find((s) => s.status === 'active');
+  const recentTwoTurns = matrixContextTurns.slice(-2);
+  const activeScanTexts: Array<string | undefined> = [
+    ticket.input,
+    ticket.autoTurnMeta?.focusRole,
+    ticket.autoTurnMeta?.beatInstruction,
+    ticket.autoTurnMeta?.direction,
+    pendingPlotPlan?.planText,
+    dirState?.directive,
+    activeStageForMatrix?.title,
+    activeStageForMatrix?.objective,
+    ...(matrixContextTurns.length < 2 ? [selectedGreetingRaw] : []),
+    ...recentTwoTurns.flatMap((t) => [t.userMessage, t.narrative, t.focusRole]),
+  ];
+  const historyScanTexts: Array<string | undefined> = [
+    selectedGreetingRaw,
+    ...matrixContextTurns.flatMap((t) => [t.userMessage, t.narrative, t.memorySummary, t.focusRole]),
+  ];
   const directorLedgerText = !isChapterRewrite
-    ? formatDirectorLedgerText(storage.getStoryDirectorState(storyKey))
+    ? formatDirectorLedgerText(
+        dirState,
+        isAdvisor
+          ? { audience: 'director' }
+          : {
+              audience: 'writer',
+              activeScanTexts,
+              historyScanTexts,
+              primaryCardName: card.name,
+            },
+      )
     : undefined;
   const bundle = assembleSessionStart({
     config,
@@ -804,6 +836,14 @@ export function handleSessionStart(
     card.id,
     activeCtx.slotId || config.activeChatSlots?.[card.id] || 'default',
   );
+  const nonDirectorTurns = storyLog.readTurns(nonDirectorStoryKey);
+  const nonDirGreetings = [card.firstMessage, ...(card.alternateGreetings ?? [])];
+  const nonDirGreetIdx = Math.max(
+    0,
+    Math.min(nonDirGreetings.length - 1, config.activeGreetingIndices?.[nonDirectorStoryKey] ?? 0),
+  );
+  const nonDirOpening = nonDirGreetings[nonDirGreetIdx] ?? card.firstMessage ?? '';
+  const nonDirState = storage.getStoryDirectorState(nonDirectorStoryKey);
   const bundle = assembleSessionStart({
     config,
     card,
@@ -814,7 +854,19 @@ export function handleSessionStart(
     recentTurnTexts,
     slotId: activeCtx.slotId,
     commitConversationId: convId !== 'default' ? convId : undefined,
-    directorLedgerText: formatDirectorLedgerText(storage.getStoryDirectorState(nonDirectorStoryKey)),
+    directorLedgerText: formatDirectorLedgerText(nonDirState, {
+      audience: 'writer',
+      activeScanTexts: [
+        nonDirState?.directive,
+        ...(nonDirectorTurns.length < 2 ? [nonDirOpening] : []),
+        ...nonDirectorTurns.slice(-2).flatMap((t) => [t.userMessage, t.narrative, t.focusRole]),
+      ],
+      historyScanTexts: [
+        nonDirOpening,
+        ...nonDirectorTurns.flatMap((t) => [t.userMessage, t.narrative, t.memorySummary, t.focusRole]),
+      ],
+      primaryCardName: card.name,
+    }),
   });
 
   session.variables = bundle.variables;

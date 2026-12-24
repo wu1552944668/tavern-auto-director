@@ -23,6 +23,7 @@ import {
 } from '../core/story-log.js';
 import { parseCharacterCardJson, parseCharacterCardPng } from '../core/card-parser.js';
 import { exportNovelAsEpub } from '../core/epub-exporter.js';
+import { reconcileDirectorStateOnRollback } from '../core/story-director.js';
 import {
   createDefaultState,
   resolveImBridgeConfig,
@@ -160,7 +161,16 @@ export function rollbackLatestTurn(
       reason: `仅支持快捷撤回最新一楼（当前最新为第 #${latest.index} 楼），如需回溯更早楼层请在侧边栏操作。`,
     };
   }
-  storyLog.rollbackToTurn(storyKey, latest.turnId, false);
+  const prevCount = turns.length;
+  const remaining = storyLog.rollbackToTurn(storyKey, latest.turnId, false);
+  const reconciledDir = reconcileDirectorStateOnRollback(
+    storage.getStoryDirectorState(storyKey),
+    prevCount,
+    remaining,
+  );
+  if (reconciledDir) {
+    storage.saveStoryDirectorState(storyKey, reconciledDir);
+  }
   syncSessionAfterStoryChange(storage, storyLog, config, storyKey);
   return {
     ok: true,

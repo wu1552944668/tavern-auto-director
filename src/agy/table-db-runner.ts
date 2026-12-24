@@ -1066,7 +1066,7 @@ export async function runExternalApiPlotPlan(
     };
     storage.saveSession(latestShared);
 
-    storage.saveStoryDirectorState(
+    const savedDirState = storage.saveStoryDirectorState(
       storyKey,
       applyDirectorSuccess(stateBase, {
         runFloor: floors,
@@ -1081,6 +1081,12 @@ export async function runExternalApiPlotPlan(
         characterUpdates: parsed.characterUpdates,
       }),
     );
+    if (floors > 0 && parsed.characterUpdates?.length && savedDirState.characterMatrix) {
+      new StoryLogStore(storage.rootDir).updateLatestTurnCharacterMatrix(
+        storyKey,
+        savedDirState.characterMatrix,
+      );
+    }
 
     // IM process output: let the chat know planning finished before the writer starts.
     void emitImProcessStage(storage, 'planning').catch(() => undefined);
@@ -1277,7 +1283,7 @@ export function commitPlotPlanSubagentResult(
   storage.saveSession(shared);
 
   // Story director bookkeeping: the goal ledger + directive, and the next scheduled run.
-  storage.saveStoryDirectorState(
+  const savedSubDirState = storage.saveStoryDirectorState(
     job.storyKey,
     applyDirectorSuccess(stateBase, {
       runFloor,
@@ -1292,6 +1298,12 @@ export function commitPlotPlanSubagentResult(
       characterUpdates: parsed.characterUpdates,
     }),
   );
+  if (runFloor > 0 && parsed.characterUpdates?.length && savedSubDirState.characterMatrix) {
+    new StoryLogStore(storage.rootDir).updateLatestTurnCharacterMatrix(
+      job.storyKey,
+      savedSubDirState.characterMatrix,
+    );
+  }
 
   // IM process output: let the chat know planning finished before the writer starts.
   void emitImProcessStage(storage, 'planning').catch(() => undefined);

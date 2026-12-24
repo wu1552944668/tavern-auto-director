@@ -76,6 +76,7 @@ import {
   selectFocusRoleForTurn,
 } from '../core/auto-director.js';
 import {
+  cloneCharacterMatrix,
   extractAndStripCharacterStateUpdates,
   mergeCharacterMatrix,
   normalizePhasedStages,
@@ -127,7 +128,11 @@ import {
   runManualTableDbUpdate,
 } from './table-db-runner.js';
 import { buildTurnDelta, markTurnDeltaDelivered } from './turn-delta.js';
-import { appendDirectorReceipt, ensureDirectorState } from '../core/story-director.js';
+import {
+  appendDirectorReceipt,
+  ensureDirectorState,
+  reconcileDirectorStateOnRollback,
+} from '../core/story-director.js';
 import { splitIntoInjectChunks } from '../core/prompt-assembler.js';
 import { clearAllLeases, computeServedFloorsHash } from '../core/writer-lease.js';
 
@@ -356,6 +361,18 @@ function syncSessionToStoryKey(
   }
   session.latestOptions = lastTurn?.options ?? [];
   storage.saveSession(session);
+}
+
+function rollbackStoryDirectorForTurns(
+  storyKey: string,
+  previousFloorCount: number,
+  remainingTurns: ReadonlyArray<import('../core/types.js').StoryTurn>,
+): void {
+  const existingDir = storage.getStoryDirectorState(storyKey);
+  const reconciled = reconcileDirectorStateOnRollback(existingDir, previousFloorCount, remainingTurns);
+  if (reconciled) {
+    storage.saveStoryDirectorState(storyKey, reconciled);
+  }
 }
 
 function resolvePanelConversationId(explicitConvId?: string): string | undefined {
@@ -654,7 +671,9 @@ function buildBootstrapPayload(opts?: {
             postHistoryInstructions: activeCardObj.postHistoryInstructions ?? '',
           }
         : null,
-    storyTurns: storyTurns.slice(-200).map(({ statData: _omitStat, ...slimTurn }) => slimTurn),
+    storyTurns: storyTurns
+      .slice(-200)
+      .map(({ statData: _omitStat, characterMatrixSnapshot: _omitMatrix, ...slimTurn }) => slimTurn),
     chatSlots,
     activeChatSlot,
     characterMatrix: directorStateForBootstrap?.characterMatrix ?? [],
@@ -1169,6 +1188,9 @@ server.registerTool(
     let latestDirectorState = storage.getStoryDirectorState(storyKey);
     if (combinedCharUpdates.length > 0 || (isPhasedStageRun && session.autoRun)) {
       const dirBase = ensureDirectorState(latestDirectorState, allTurnsAfterCommit.length);
+      if (dirBase.initialCharacterMatrix === undefined) {
+        dirBase.initialCharacterMatrix = cloneCharacterMatrix(dirBase.characterMatrix ?? []) ?? [];
+      }
       if (combinedCharUpdates.length > 0) {
         dirBase.characterMatrix = mergeCharacterMatrix(dirBase.characterMatrix, combinedCharUpdates, turn.index);
       }
@@ -1200,10 +1222,13 @@ server.registerTool(
       dirBase.updatedAt = new Date().toISOString();
       latestDirectorState = storage.saveStoryDirectorState(storyKey, dirBase);
     }
+    if (latestDirectorState?.characterMatrix) {
+      storyLog.updateLatestTurnCharacterMatrix(storyKey, latestDirectorState.characterMatrix);
+    }
 
     // Return a slim delta payload (~1 KB instead of full bootstrap) to keep conversation trajectory lean;
     // include window & storyKey identity so other open side-pane windows strictly ignore foreign deltas.
-    const { statData: _omitTurnStat, ...slimCommittedTurn } = turn;
+    const { statData: _omitTurnStat, characterMatrixSnapshot: _omitTurnMatrix, ...slimCommittedTurn } = turn;
     return {
       content: [
         {
@@ -2137,6 +2162,14 @@ server.registerTool(
           args.suggestedCharacterMatrix,
           currentFloors,
         );
+        if (currentFloors === 0) {
+          dirBase.initialCharacterMatrix = cloneCharacterMatrix(dirBase.characterMatrix) ?? [];
+        } else {
+          if (dirBase.initialCharacterMatrix === undefined) {
+            dirBase.initialCharacterMatrix = [];
+          }
+          storyLog.updateLatestTurnCharacterMatrix(storyKey, dirBase.characterMatrix);
+        }
         mergedMatrixSnapshot = dirBase.characterMatrix;
       }
       if (args.suggestedPhasedPlan && args.suggestedPhasedPlan.stages.length > 0) {
@@ -2224,7 +2257,9 @@ server.registerTool(
 
     if (rollback) {
       const storyKey = getActiveStoryKey(config, targetConvId);
+      const prevFloorCount = storyLog.countTurns(storyKey);
       const remaining = storyLog.truncateToCount(storyKey, run.startFloorIndex);
+      rollbackStoryDirectorForTurns(storyKey, prevFloorCount, remaining);
       const latestTurn = remaining[remaining.length - 1];
       if (run.preRunSnapshotId) {
         const snap = storage.listSnapshots().find((s) => s.id === run.preRunSnapshotId);
@@ -4781,7 +4816,9 @@ registerAppAction(
   async ({ turnId, inclusive, conversationId }) => {
     const config = storage.getConfig();
     const storyKey = getActiveStoryKey(config, conversationId);
-    storyLog.rollbackToTurn(storyKey, turnId, inclusive);
+    const prevFloorCount = storyLog.countTurns(storyKey);
+    const remaining = storyLog.rollbackToTurn(storyKey, turnId, inclusive);
+    rollbackStoryDirectorForTurns(storyKey, prevFloorCount, remaining);
 
     // Restore MVU stat_data (including alternate greeting index), live state, and latestOptions atomically
     syncSessionToStoryKey(config, storyKey, conversationId);
@@ -5624,7 +5661,9 @@ registerAppAction(
     const run = session.autoRun;
     if (run) {
       const storyKey = getActiveStoryKey(config, targetConvId);
+      const prevFloorCount = storyLog.countTurns(storyKey);
       const remaining = storyLog.truncateToCount(storyKey, run.startFloorIndex);
+      rollbackStoryDirectorForTurns(storyKey, prevFloorCount, remaining);
       const latestTurn = remaining[remaining.length - 1];
       if (run.preRunSnapshotId) {
         const snap = storage.listSnapshots().find((s) => s.id === run.preRunSnapshotId);
@@ -7373,6 +7412,7 @@ registerAppAction(
             knowledgeAndBlindSpots: z.string().optional(),
             unexpectedVariable: z.string().optional(),
             locked: z.boolean().optional(),
+            presenceMode: z.enum(['auto', 'pinned', 'dormant']).optional(),
           }),
         )
         .optional(),
@@ -7396,6 +7436,14 @@ registerAppAction(
         fromUserUi: true,
         replaceAll: Boolean(replaceAll),
       });
+    }
+    if (floors === 0) {
+      dirBase.initialCharacterMatrix = cloneCharacterMatrix(dirBase.characterMatrix ?? []) ?? [];
+    } else {
+      if (dirBase.initialCharacterMatrix === undefined) {
+        dirBase.initialCharacterMatrix = [];
+      }
+      storyLog.updateLatestTurnCharacterMatrix(storyKey, dirBase.characterMatrix);
     }
     dirBase.updatedAt = new Date().toISOString();
     storage.saveStoryDirectorState(storyKey, dirBase);

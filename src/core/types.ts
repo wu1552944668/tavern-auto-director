@@ -202,6 +202,13 @@ export interface CharacterNodeState {
   updatedAtFloor?: number;
   /** When locked by the user in UI, automatic background updates will not overwrite this character until unlocked */
   locked?: boolean;
+  /**
+   * Controls how this character is injected into `story-writer` prompts:
+   * - 'auto' (default): Full 6-layer when on-screen/recent/mentioned; 1-line digest when previously debuted but currently off-screen; 0-token omitted when not yet debuted.
+   * - 'pinned': Always injected with full 6 layers.
+   * - 'dormant': Force-omitted (0 tokens) from writer prompts until switched back.
+   */
+  presenceMode?: 'auto' | 'pinned' | 'dormant';
 }
 
 export interface PhasedStageItem {
@@ -371,6 +378,8 @@ export interface StoryTurn {
   /** Per-floor MVU stat_data snapshot for exact rollback on Swipe/Re-roll */
   statData?: Record<string, unknown>;
   statDataReplaced?: boolean;
+  /** Per-floor 6-layer Character Node Matrix snapshot for exact atomic rollback on floor delete / Re-roll */
+  characterMatrixSnapshot?: CharacterNodeState[];
   options?: Array<{ label: string; category: string; text: string }>;
   /** Auto-Director metadata (displayed as side-pane badges; never echoed with prose in main chat) */
   isAutoTurn?: boolean;
@@ -646,6 +655,8 @@ export interface StoryDirectorState {
   directiveFloor?: number;
   /** Per-playthrough 6-layer Character Node State Matrix (underlying engine truth for all modes) */
   characterMatrix?: CharacterNodeState[];
+  /** Floor #0 baseline Character Node State Matrix restored when rolling back all floors to #0 */
+  initialCharacterMatrix?: CharacterNodeState[];
   /** Per-playthrough Phased Stage Blueprint (near-fine / far-coarse stages) */
   phasedPlan?: StoryPhasedPlan;
   receipts?: Array<{ floor: number; note: string }>;

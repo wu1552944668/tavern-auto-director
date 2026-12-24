@@ -4,7 +4,11 @@ import { TavernStorage } from '../core/storage.js';
 import { StoryLogStore, resolveStoryKey } from '../core/story-log.js';
 import { applyMvuUpdates, computeMvuBlockSignature } from '../core/mvu-engine.js';
 import { extractMemorySummary } from '../core/memory-engine.js';
-import { extractAndStripCharacterStateUpdates, mergeCharacterMatrix } from '../core/character-matrix.js';
+import {
+  cloneCharacterMatrix,
+  extractAndStripCharacterStateUpdates,
+  mergeCharacterMatrix,
+} from '../core/character-matrix.js';
 import { ensureDirectorState } from '../core/story-director.js';
 import { closeDanglingCotTags } from '../core/regex-engine.js';
 import { computeServedFloorsHash } from '../core/writer-lease.js';
@@ -126,12 +130,30 @@ export async function handleStopHook(
   const parsedOptions = extractWaveOptions([persistedNarrative]);
 
   const storyLog = new StoryLogStore(storage.rootDir);
+  const nextFloorIndex = storyLog.countTurns(storyKey) + 1;
+  let latestDirectorState = storage.getStoryDirectorState(storyKey);
+  if (charUpdates.length > 0) {
+    const dirBase = ensureDirectorState(latestDirectorState, nextFloorIndex);
+    if (dirBase.initialCharacterMatrix === undefined) {
+      dirBase.initialCharacterMatrix = cloneCharacterMatrix(dirBase.characterMatrix ?? []) ?? [];
+    }
+    dirBase.characterMatrix = mergeCharacterMatrix(
+      dirBase.characterMatrix,
+      charUpdates,
+      nextFloorIndex,
+    );
+    dirBase.updatedAt = new Date().toISOString();
+    latestDirectorState = storage.saveStoryDirectorState(storyKey, dirBase);
+  }
   const committedTurn = storyLog.appendTurn(storyKey, {
     userMessage: writerSession.writerUserMessage || parentSession.lastUserInputForCommit || undefined,
     narrative: persistedNarrative,
     thought: reply.thinking,
     memorySummary: extractedMem.summary || undefined,
     statData: nextStatData,
+    ...(latestDirectorState?.characterMatrix
+      ? { characterMatrixSnapshot: cloneCharacterMatrix(latestDirectorState.characterMatrix) }
+      : {}),
     statsSnapshot: {
       location: parentSession.state.location,
       timeOfDay: parentSession.state.timeOfDay,
@@ -143,16 +165,6 @@ export async function handleStopHook(
   });
 
   const allTurnsAfterCommit = storyLog.readTurns(storyKey);
-  if (charUpdates.length > 0) {
-    const dirBase = ensureDirectorState(storage.getStoryDirectorState(storyKey), allTurnsAfterCommit.length);
-    dirBase.characterMatrix = mergeCharacterMatrix(
-      dirBase.characterMatrix,
-      charUpdates,
-      committedTurn.index,
-    );
-    dirBase.updatedAt = new Date().toISOString();
-    storage.saveStoryDirectorState(storyKey, dirBase);
-  }
   parentSession.turnCount = allTurnsAfterCommit.length;
   if (parentSession.writerLease) {
     parentSession.writerLease.turnsServed = (parentSession.writerLease.turnsServed ?? 0) + 1;
