@@ -1078,6 +1078,7 @@ export async function runExternalApiPlotPlan(
         maxInterval: plotCfg.maxInterval,
         minSpacing: plotCfg.minSpacing,
         warnings: parsed.warnings,
+        characterUpdates: parsed.characterUpdates,
       }),
     );
 
@@ -1288,6 +1289,7 @@ export function commitPlotPlanSubagentResult(
       maxInterval: plotCfg.maxInterval,
       minSpacing: plotCfg.minSpacing,
       warnings: parsed.warnings,
+      characterUpdates: parsed.characterUpdates,
     }),
   );
 

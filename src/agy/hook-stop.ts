@@ -4,6 +4,8 @@ import { TavernStorage } from '../core/storage.js';
 import { StoryLogStore, resolveStoryKey } from '../core/story-log.js';
 import { applyMvuUpdates, computeMvuBlockSignature } from '../core/mvu-engine.js';
 import { extractMemorySummary } from '../core/memory-engine.js';
+import { extractAndStripCharacterStateUpdates, mergeCharacterMatrix } from '../core/character-matrix.js';
+import { ensureDirectorState } from '../core/story-director.js';
 import { closeDanglingCotTags } from '../core/regex-engine.js';
 import { computeServedFloorsHash } from '../core/writer-lease.js';
 import { evaluatePostCommitBackgroundWork } from './analyzer-runner.js';
@@ -117,8 +119,10 @@ export async function handleStopHook(
   }
 
   const extractedMem = extractMemorySummary(cleanedText);
-  const persistedNarrative =
+  const afterMem =
     extractedMem.matchedTag === 'memory_summary' ? extractedMem.strippedText : cleanedText;
+  const { strippedText: persistedNarrative, updates: charUpdates } =
+    extractAndStripCharacterStateUpdates(afterMem);
   const parsedOptions = extractWaveOptions([persistedNarrative]);
 
   const storyLog = new StoryLogStore(storage.rootDir);
@@ -139,6 +143,16 @@ export async function handleStopHook(
   });
 
   const allTurnsAfterCommit = storyLog.readTurns(storyKey);
+  if (charUpdates.length > 0) {
+    const dirBase = ensureDirectorState(storage.getStoryDirectorState(storyKey), allTurnsAfterCommit.length);
+    dirBase.characterMatrix = mergeCharacterMatrix(
+      dirBase.characterMatrix,
+      charUpdates,
+      committedTurn.index,
+    );
+    dirBase.updatedAt = new Date().toISOString();
+    storage.saveStoryDirectorState(storyKey, dirBase);
+  }
   parentSession.turnCount = allTurnsAfterCommit.length;
   if (parentSession.writerLease) {
     parentSession.writerLease.turnsServed = (parentSession.writerLease.turnsServed ?? 0) + 1;

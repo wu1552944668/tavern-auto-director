@@ -177,7 +177,65 @@ export type AutoBrakeReason =
   | 'critical_dice'
   | 'redline'
   | 'max_turns'
+  | 'stage_checkpoint'
   | 'user_stopped';
+
+/**
+ * Six-layer de-centered Character Node State Card (shared across /rp, Scheduled Story Director,
+ * Director Advisor, Auto-Director, and Phased Novel Simulation).
+ */
+export interface CharacterNodeState {
+  name: string;
+  roleTag?: string;
+  /** 1. 🏔️ 长线追求：构成主线脊梁的个人核心执念、理想或底线 */
+  longTermPursuit: string;
+  /** 2. 🎯 短期目的：本阶段/眼下主动在筹划推进的具体行动（不等别人推） */
+  shortTermGoal: string;
+  /** 3. 🌧️ 眼下烦恼与情绪疙瘩：当前卡点、焦虑或未消化的委屈/吃醋/戒备（未解开绝不自动清零） */
+  immediateWorryAndGrudge: string;
+  /** 4. ☕ 日常需求与自有圈子：日常作息、私密需求/喘息习惯，及独立于 {{user}} 的朋友/师门/同僚关系 */
+  dailyNeedsAndCircle: string;
+  /** 5. 🔒 认知视角与盲区：此刻知道什么、不知道什么、误判了什么（切断上帝全知视角） */
+  knowledgeAndBlindSpots: string;
+  /** 6. 🎲 突遭意外 / 命运变数：跑团骰子或局势新砸进她计划里的意外插曲 */
+  unexpectedVariable?: string;
+  updatedAtFloor?: number;
+  /** When locked by the user in UI, automatic background updates will not overwrite this character until unlocked */
+  locked?: boolean;
+}
+
+export interface PhasedStageItem {
+  stageId: string;
+  stageIndex: number; // 1-based
+  title: string;
+  /** Situation & motivation collision milestone (never predetermining who yields to whom) */
+  objective: string;
+  targetChapters: number;
+  completedChapters: number;
+  status: 'pending' | 'active' | 'completed';
+  /** Near-Fine / Far-Coarse: concrete situation-collision beats expanded for the active stage */
+  chapterBeats: string[];
+  stageEventPool?: CustomRandomEvent[];
+  startFloor?: number;
+  endFloor?: number;
+}
+
+export interface StoryPhasedPlan {
+  masterObjective: string;
+  chosenRouteLabel?: string;
+  possibilities?: DirectorBranchOption[];
+  stopOnCriticalDice?: boolean;
+  originMode?: 'from_scratch' | 'canon_fork';
+  canonSeriesId?: string;
+  forkVolumeIndex?: number;
+  forkChapterIndex?: number;
+  includeForwardRadar?: boolean;
+  targetMinChars?: number;
+  targetMaxChars?: number;
+  styleGuidance?: string;
+  stages: PhasedStageItem[];
+  updatedAt: string;
+}
 
 export interface AutoTurnMeta {
   runId: string;
@@ -198,6 +256,8 @@ export interface AutoTurnMeta {
   targetMaxChars?: number;
   styleGuidance?: string;
   sandwichContext?: string;
+  stageIndex?: number;
+  stageTitle?: string;
 }
 
 export interface AutoRunTurnSummary {
@@ -241,6 +301,8 @@ export interface DirectorChatMessage {
   suggestedRedlines?: string[];
   suggestedBranches?: DirectorBranchOption[];
   suggestedEventPool?: CustomRandomEvent[];
+  suggestedCharacterMatrix?: CharacterNodeState[];
+  suggestedPhasedPlan?: StoryPhasedPlan;
   createdAt: string;
 }
 
@@ -273,6 +335,9 @@ export interface AutoRunState {
   targetMinChars?: number;
   targetMaxChars?: number;
   styleGuidance?: string;
+  stageId?: string;
+  stageIndex?: number;
+  stageTitle?: string;
   brakeReason: AutoBrakeReason;
   brakeNote?: string;
   lastStagedAt?: number;
@@ -315,6 +380,9 @@ export interface StoryTurn {
   diceEvent?: DiceEventRecord;
   neutralBrief?: string;
   brakeReason?: AutoBrakeReason;
+  /** Optional stage/act grouping metadata for Phased Novel Simulation & 2-level EPUB TOC */
+  stageIndex?: number;
+  stageTitle?: string;
   /** Saved pre-rewrite chapter/floor text so the user can 1-click undo an annotated rewrite */
   previousNarrative?: string;
   lastRewriteNote?: string;
@@ -576,6 +644,10 @@ export interface StoryDirectorState {
   goalSetFloor?: number;
   directive?: string;
   directiveFloor?: number;
+  /** Per-playthrough 6-layer Character Node State Matrix (underlying engine truth for all modes) */
+  characterMatrix?: CharacterNodeState[];
+  /** Per-playthrough Phased Stage Blueprint (near-fine / far-coarse stages) */
+  phasedPlan?: StoryPhasedPlan;
   receipts?: Array<{ floor: number; note: string }>;
   history: Array<{ floor: number; ok: boolean; reason?: string; nextRefresh?: number; warnings?: string[] }>;
   updatedAt: string;

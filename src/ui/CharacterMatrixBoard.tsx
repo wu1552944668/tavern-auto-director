@@ -1,0 +1,339 @@
+import React, { useState } from 'react';
+import type { App } from '@modelcontextprotocol/ext-apps';
+import type { CharacterNodeState } from '../core/types';
+import { callAppTool } from './app-rpc';
+
+interface CharacterMatrixBoardProps {
+  app: App | null;
+  windowConvId: string | null;
+  characterMatrix: CharacterNodeState[];
+  canDispatchDirector?: boolean;
+  directorSending?: boolean;
+  forkContextHint?: string;
+  compact?: boolean;
+  onMatrixUpdated: (next: CharacterNodeState[]) => void;
+  onDispatchDirectorPrompt?: (promptText: string) => Promise<void>;
+  onStatusMsg: (msg: string) => void;
+}
+
+const EMPTY_DRAFT: CharacterNodeState = {
+  name: '',
+  roleTag: '',
+  longTermPursuit: '',
+  shortTermGoal: '',
+  immediateWorryAndGrudge: '',
+  dailyNeedsAndCircle: '',
+  knowledgeAndBlindSpots: '',
+  unexpectedVariable: '',
+};
+
+export function CharacterMatrixBoard({
+  app,
+  windowConvId,
+  characterMatrix,
+  canDispatchDirector = true,
+  directorSending = false,
+  forkContextHint,
+  compact = false,
+  onMatrixUpdated,
+  onDispatchDirectorPrompt,
+  onStatusMsg,
+}: CharacterMatrixBoardProps) {
+  const [editingName, setEditingName] = useState<string | null>(null);
+  const [addingNew, setAddingNew] = useState(false);
+  const [draft, setDraft] = useState<CharacterNodeState>(EMPTY_DRAFT);
+  const [saving, setSaving] = useState(false);
+
+  async function saveSingleCard(card: CharacterNodeState) {
+    if (!app || !card.name.trim()) return;
+    setSaving(true);
+    try {
+      const res = await callAppTool(app, 'story_app_update_character_matrix', {
+        ...(windowConvId ? { conversationId: windowConvId } : {}),
+        characters: [card],
+      });
+      const sc = res?.structuredContent as { characterMatrix?: CharacterNodeState[] } | undefined;
+      if (sc?.characterMatrix) {
+        onMatrixUpdated(sc.characterMatrix);
+      }
+      setEditingName(null);
+      setAddingNew(false);
+      onStatusMsg(`💾 已更新「${card.name}」的 6 层节点状态卡（底层全局生效）`);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleToggleLock(c: CharacterNodeState) {
+    if (!app) return;
+    const nextLocked = !c.locked;
+    const res = await callAppTool(app, 'story_app_update_character_matrix', {
+      ...(windowConvId ? { conversationId: windowConvId } : {}),
+      characters: [{ ...c, locked: nextLocked }],
+    });
+    const sc = res?.structuredContent as { characterMatrix?: CharacterNodeState[] } | undefined;
+    if (sc?.characterMatrix) onMatrixUpdated(sc.characterMatrix);
+    onStatusMsg(nextLocked ? `🔒 已锁定「${c.name}」（后台回合不会自动覆盖你的手改内容）` : `🔓 已解锁「${c.name}」（允许随剧情自动结算更新）`);
+  }
+
+  async function handleDelete(name: string) {
+    if (!app) return;
+    const res = await callAppTool(app, 'story_app_update_character_matrix', {
+      ...(windowConvId ? { conversationId: windowConvId } : {}),
+      deleteCharacterName: name,
+    });
+    const sc = res?.structuredContent as { characterMatrix?: CharacterNodeState[] } | undefined;
+    if (sc?.characterMatrix) onMatrixUpdated(sc.characterMatrix);
+    onStatusMsg(`已移除「${name}」的状态卡`);
+  }
+
+  function handleInferMatrixViaDirector() {
+    if (!onDispatchDirectorPrompt) return;
+    const forkLine = forkContextHint ? `\n基准起点：${forkContextHint}` : '';
+    const prompt = [
+      `【第一步：推演/结算当前节点全员 6 层状态矩阵（底层全局生效）】${forkLine}`,
+      '请严格紧扣当前最新定格现场（或开场白/原著分叉点）与世界书真实设定，梳理当前在场及场外关联的所有核心人物（去 {{user}} 中心化！每个角色必须以自身生活、长线执念、朋友圈与日常日程为圆心，严禁写成围着 {{user}} 转的工具人）：',
+      '1. 为每位核心角色逐一推演 6 层状态：',
+      '   - 🏔️ 长线追求（longTermPursuit）：构成主线脊梁的个人理想、核心执念或底线；',
+      '   - 🎯 短期目的（shortTermGoal）：眼下/本阶段她自己主动在筹划推进的具体行动；',
+      '   - 🌧️ 眼下烦恼与情绪疙瘩（immediateWorryAndGrudge）：正卡着她的难题或未消化的委屈/吃醋/不满（未解开绝不自动清零）；',
+      '   - ☕ 日常需求与自有圈子（dailyNeedsAndCircle）：她的日常作息、私密需求/喘息习惯，以及独立于 {{user}} 的闺蜜/同僚/家人社交约定；',
+      '   - 🔒 认知视角与盲区（knowledgeAndBlindSpots）：她此刻知道什么、不知道什么、误会了什么（硬切断全知视角）；',
+      '   - 🎲 突遭意外/变数（unexpectedVariable，如有）；',
+      '2. 在 reply 中简要说明各角色当前的利益交集与潜在摩擦点，并将完整的全员状态卡填入 `director_commit_reply` 的 `suggestedCharacterMatrix` 参数直接同步到底层引擎！最后询问我是否需要微调某个角色的状态，以便进入第二步推导剧情。',
+    ].join('\n');
+    void onDispatchDirectorPrompt(prompt);
+  }
+
+  function renderEditor(isNew: boolean) {
+    return (
+      <div
+        style={{
+          padding: 8,
+          borderRadius: 6,
+          background: 'rgba(212, 163, 89, 0.12)',
+          border: '1px solid rgba(212, 163, 89, 0.4)',
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 5,
+          fontSize: 11,
+        }}
+      >
+        <div className="row" style={{ gap: 6 }}>
+          <input
+            className="input"
+            style={{ flex: 1, fontSize: 11, padding: '3px 6px' }}
+            placeholder="角色姓名（必填）"
+            value={draft.name}
+            disabled={!isNew}
+            onChange={(e) => setDraft({ ...draft, name: e.target.value })}
+          />
+          <input
+            className="input"
+            style={{ flex: 1, fontSize: 11, padding: '3px 6px' }}
+            placeholder="身份/定位标签（如：核心女主 / 场外暗线）"
+            value={draft.roleTag ?? ''}
+            onChange={(e) => setDraft({ ...draft, roleTag: e.target.value })}
+          />
+        </div>
+        <input
+          className="input"
+          style={{ fontSize: 11, padding: '3px 6px' }}
+          placeholder="🏔️ 长线追求（构成主线脊梁的个人执念/理想/底线）"
+          value={draft.longTermPursuit}
+          onChange={(e) => setDraft({ ...draft, longTermPursuit: e.target.value })}
+        />
+        <input
+          className="input"
+          style={{ fontSize: 11, padding: '3px 6px' }}
+          placeholder="🎯 短期目的（本阶段她自己主动在干的具体事，不等别人发令）"
+          value={draft.shortTermGoal}
+          onChange={(e) => setDraft({ ...draft, shortTermGoal: e.target.value })}
+        />
+        <input
+          className="input"
+          style={{ fontSize: 11, padding: '3px 6px' }}
+          placeholder="🌧️ 眼下烦恼与情绪疙瘩（卡点难题、未消化的委屈/吃醋/小脾气，未哄好不自动清零）"
+          value={draft.immediateWorryAndGrudge}
+          onChange={(e) => setDraft({ ...draft, immediateWorryAndGrudge: e.target.value })}
+        />
+        <input
+          className="input"
+          style={{ fontSize: 11, padding: '3px 6px' }}
+          placeholder="☕ 日常需求与自有圈子（日常作息、私密需求、独立于 user 的朋友圈/同僚约定）"
+          value={draft.dailyNeedsAndCircle}
+          onChange={(e) => setDraft({ ...draft, dailyNeedsAndCircle: e.target.value })}
+        />
+        <input
+          className="input"
+          style={{ fontSize: 11, padding: '3px 6px' }}
+          placeholder="🔒 认知视角与盲区（知道什么 / 被瞒着什么 / 误会了什么，切断全知视角）"
+          value={draft.knowledgeAndBlindSpots}
+          onChange={(e) => setDraft({ ...draft, knowledgeAndBlindSpots: e.target.value })}
+        />
+        <input
+          className="input"
+          style={{ fontSize: 11, padding: '3px 6px' }}
+          placeholder="🎲 突遭意外/命运变数（可选，跑团骰子或突发插曲）"
+          value={draft.unexpectedVariable ?? ''}
+          onChange={(e) => setDraft({ ...draft, unexpectedVariable: e.target.value })}
+        />
+        <div className="row" style={{ justifyContent: 'flex-end', gap: 6 }}>
+          <button
+            type="button"
+            className="btn btn-xs"
+            onClick={() => {
+              setEditingName(null);
+              setAddingNew(false);
+            }}
+          >
+            取消
+          </button>
+          <button
+            type="button"
+            className="btn btn-xs btn-primary"
+            disabled={saving || !draft.name.trim()}
+            onClick={() => saveSingleCard(draft)}
+          >
+            💾 保存状态卡
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      style={{
+        padding: compact ? 8 : 10,
+        borderRadius: 6,
+        background: 'rgba(255,255,255,0.03)',
+        border: '1px solid var(--ink-border)',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 6,
+      }}
+    >
+      <div className="row" style={{ flexWrap: 'wrap', gap: 6 }}>
+        <strong style={{ fontSize: 12 }}>
+          🧭 底层全员分层状态矩阵（{characterMatrix.length} 人 · 普通 RP / 定时导演 / 小说推演共用）
+        </strong>
+        <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+          {onDispatchDirectorPrompt && (
+            <button
+              type="button"
+              className="btn btn-xs btn-primary"
+              disabled={!canDispatchDirector || directorSending}
+              onClick={handleInferMatrixViaDirector}
+              title="让全上下文导演根据当前现场、世界书与分叉节点自动推演/刷新所有核心人物的 6 层独立状态卡"
+            >
+              {directorSending ? '推演中…' : '👥 第一步：AI 推演/刷新全员状态卡'}
+            </button>
+          )}
+          <button
+            type="button"
+            className="btn btn-xs"
+            onClick={() => {
+              setEditingName(null);
+              setDraft(EMPTY_DRAFT);
+              setAddingNew((v) => !v);
+            }}
+          >
+            ➕ 手动加人
+          </button>
+        </div>
+      </div>
+
+      {addingNew && renderEditor(true)}
+
+      {characterMatrix.length === 0 && !addingNew ? (
+        <div className="muted" style={{ fontSize: 11 }}>
+          尚未建立当前周目的人物状态矩阵。点击上方 <strong>「👥 第一步：AI 推演/刷新全员状态卡」</strong>（或手动添加），即可在底层锁死每个角色的长线追求、短期目的、情绪疙瘩、自有朋友圈与认知盲区，彻底杜绝工具人与无脑媚 user。
+        </div>
+      ) : (
+        <div
+          style={{
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 6,
+            maxHeight: compact ? 220 : 320,
+            overflowY: 'auto',
+          }}
+        >
+          {characterMatrix.map((c) =>
+            editingName === c.name ? (
+              <React.Fragment key={c.name}>{renderEditor(false)}</React.Fragment>
+            ) : (
+              <div
+                key={c.name}
+                style={{
+                  padding: '6px 8px',
+                  borderRadius: 6,
+                  background: 'rgba(0,0,0,0.2)',
+                  border: c.locked ? '1px solid rgba(212,163,89,0.5)' : '1px solid rgba(255,255,255,0.06)',
+                  fontSize: 11,
+                  lineHeight: 1.45,
+                }}
+              >
+                <div className="row" style={{ marginBottom: 3 }}>
+                  <div>
+                    <strong style={{ color: '#f3d19c' }}>{c.name}</strong>
+                    {c.roleTag && (
+                      <span className="muted" style={{ marginLeft: 6, fontSize: 10 }}>
+                        [{c.roleTag}]
+                      </span>
+                    )}
+                    {c.updatedAtFloor !== undefined && (
+                      <span className="muted" style={{ marginLeft: 6, fontSize: 10 }}>
+                        · #{c.updatedAtFloor}楼更新
+                      </span>
+                    )}
+                  </div>
+                  <div style={{ display: 'flex', gap: 4 }}>
+                    <button
+                      type="button"
+                      className="btn btn-xs"
+                      style={{ fontSize: 10, padding: '0 5px' }}
+                      onClick={() => handleToggleLock(c)}
+                      title={c.locked ? '已锁定：后台不会自动改写此卡' : '点击锁定：防止后台自动覆盖你的手改设定'}
+                    >
+                      {c.locked ? '🔒 已锁' : '🔓'}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-xs"
+                      style={{ fontSize: 10, padding: '0 5px' }}
+                      onClick={() => {
+                        setAddingNew(false);
+                        setDraft({ ...c });
+                        setEditingName(c.name);
+                      }}
+                    >
+                      ✏️ 编辑
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-xs"
+                      style={{ fontSize: 10, padding: '0 5px' }}
+                      onClick={() => handleDelete(c.name)}
+                    >
+                      ×
+                    </button>
+                  </div>
+                </div>
+                <div>🏔️ <strong>长线追求</strong>：{c.longTermPursuit}</div>
+                <div>🎯 <strong>短期目的</strong>：{c.shortTermGoal}</div>
+                <div>🌧️ <strong>烦恼与疙瘩</strong>：{c.immediateWorryAndGrudge}</div>
+                <div>☕ <strong>日常与圈子</strong>：{c.dailyNeedsAndCircle}</div>
+                <div>🔒 <strong>认知与盲区</strong>：{c.knowledgeAndBlindSpots}</div>
+                {c.unexpectedVariable && (
+                  <div style={{ color: '#fde68a' }}>🎲 <strong>突遭变数</strong>：{c.unexpectedVariable}</div>
+                )}
+              </div>
+            ),
+          )}
+        </div>
+      )}
+    </div>
+  );
+}

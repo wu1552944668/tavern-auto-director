@@ -1,5 +1,13 @@
 import { stripThinkingBlocks } from './table-db-engine.js';
 import { extractPromotedLoreCodes, extractRecalledChronicleCodes } from './plot-planner.js';
+import {
+  buildCharacterMatrixWriterTailContract,
+  extractAndStripCharacterStateUpdates,
+  formatActivePhasedStagePromptBlock,
+  formatCharacterMatrixPromptBlock,
+  mergeCharacterMatrix,
+  type PartialCharacterNodeUpdate,
+} from './character-matrix.js';
 import type { DirectorGoalSet, StoryDirectorState } from './types.js';
 
 /**
@@ -85,6 +93,7 @@ export interface ParsedDirectorOutput {
   warnings: string[];
   recalledCodes: string[];
   promotedLoreCodes: string[];
+  characterUpdates?: PartialCharacterNodeUpdate[];
 }
 
 export function createDirectorState(floors: number): StoryDirectorState {
@@ -147,6 +156,7 @@ export function applyDirectorSuccess(
     maxInterval: number;
     minSpacing?: number;
     warnings?: string[];
+    characterUpdates?: PartialCharacterNodeUpdate[];
   },
 ): StoryDirectorState {
   const spacingFloor = directorSpacingFloor(params.minSpacing);
@@ -173,12 +183,17 @@ export function applyDirectorSuccess(
       goalSetFloor = params.runFloor;
     }
   }
+  const nextMatrix =
+    params.characterUpdates && params.characterUpdates.length > 0
+      ? mergeCharacterMatrix(state.characterMatrix, params.characterUpdates, params.runFloor)
+      : state.characterMatrix;
   return {
     ...state,
     lastDirectorFloor: params.runFloor,
     nextDirectorFloor: params.runFloor + gap,
     ...(params.goals ? { goals: params.goals } : {}),
     ...(goalSetFloor !== undefined ? { goalSetFloor } : {}),
+    ...(nextMatrix && nextMatrix.length > 0 ? { characterMatrix: nextMatrix } : {}),
     directive: params.directive,
     directiveFloor: params.runFloor,
     // Receipts up to this floor have been reviewed by this run.
@@ -253,16 +268,31 @@ export function shiftDirectorStateOnRollback(
   };
 }
 
-/** Text block injected into the writer's context every turn (from the ledger the director keeps). */
+/** Text block injected into the writer's context every turn (Character Node Matrix + Phased Stage + Director Ledger). */
 export function formatDirectorLedgerText(state: StoryDirectorState | null | undefined): string {
-  const g = state?.goals;
-  if (!g) return '';
-  const lines: string[] = ['[Director Ledger]'];
-  if (g.long) lines.push(`长期目标: ${g.long}`);
-  if (g.mid) lines.push(`中期目标: ${g.mid}`);
-  if (g.short) lines.push(`短期目标: ${g.short}`);
-  if (g.next) lines.push(`下一步: ${g.next}`);
-  return lines.length > 1 ? lines.join('\n') : '';
+  if (!state) return '';
+  const blocks: string[] = [];
+
+  const matrixBlock = formatCharacterMatrixPromptBlock(state.characterMatrix);
+  if (matrixBlock) blocks.push(matrixBlock);
+
+  const stageBlock = formatActivePhasedStagePromptBlock(state.phasedPlan);
+  if (stageBlock) blocks.push(stageBlock);
+
+  const g = state.goals;
+  if (g) {
+    const lines: string[] = ['[Director Ledger]'];
+    if (g.long) lines.push(`长期目标: ${g.long}`);
+    if (g.mid) lines.push(`中期目标: ${g.mid}`);
+    if (g.short) lines.push(`短期目标: ${g.short}`);
+    if (g.next) lines.push(`下一步: ${g.next}`);
+    if (lines.length > 1) blocks.push(lines.join('\n'));
+  }
+
+  const tailContract = buildCharacterMatrixWriterTailContract(state.characterMatrix);
+  if (tailContract) blocks.push(tailContract);
+
+  return blocks.join('\n\n');
 }
 
 function parseDirectorFields(block: string): Record<string, string> {
@@ -303,9 +333,11 @@ export function parseDirectorOutput(
     stall?: DirectorStallInfo;
   },
 ): ParsedDirectorOutput {
-  const cleaned = stripThinkingBlocks(String(rawText ?? '')).trim();
-  const recalledCodes = opts.enableChronicleRecall ? extractRecalledChronicleCodes(cleaned) : [];
-  const promotedLoreCodes = extractPromotedLoreCodes(cleaned);
+  const rawCleaned = stripThinkingBlocks(String(rawText ?? '')).trim();
+  const { strippedText: cleaned, updates: characterUpdates } =
+    extractAndStripCharacterStateUpdates(rawCleaned);
+  const recalledCodes = opts.enableChronicleRecall ? extractRecalledChronicleCodes(rawCleaned) : [];
+  const promotedLoreCodes = extractPromotedLoreCodes(rawCleaned);
   if (!cleaned) {
     return {
       ok: false,
@@ -418,6 +450,7 @@ export function parseDirectorOutput(
     retryable: false,
     ...(phase ? { phase } : {}),
     ...(goals ? { goals } : {}),
+    ...(characterUpdates.length > 0 ? { characterUpdates } : {}),
     directive,
     ...(nextRefresh !== undefined ? { nextRefresh } : {}),
     warnings,

@@ -354,8 +354,8 @@ export function assembleSessionStart(params: {
     parts.push(`[Author's Note]\n${renderText(config.authorsNote.trim())}`);
   }
 
-  // Story director: the goal ledger is sent every turn; the directive only on a run's turn.
-  if (!advisorMeta && directorLedgerText && directorLedgerText.trim()) {
+  // Story director: Character Node Matrix + Phased Stage + Goal Ledger (shared across /rp, Auto-Director, Novel & Advisor)
+  if (directorLedgerText && directorLedgerText.trim()) {
     parts.push(directorLedgerText.trim());
   }
   if (!advisorMeta && plotPlanText && plotPlanText.trim()) {
@@ -421,7 +421,7 @@ export function assembleSessionStart(params: {
       '     * **✨ 潜在好处 / 收益**：能拿到什么具体进展、好感、情报、关系突破或感官/背德张力；',
       '     * **⚠️ 潜在代价 / 连锁后果**：写清真实代价、隐患或后续麻烦（**严禁把选项写成只有好处没有代价的纯爽文按钮，但也绝不要塞纯引发坏处/纯属找死的废选项**——好坏参半、收益大于或等价于代价的真实权衡才最有趣）。',
       '   - **④ 🎤 询问玩家意图**：在末尾询问玩家对哪个方向感兴趣、希望 {{user}} 采取什么态度或想微调哪个细节。',
-      `3. 将完整回复通过 \`call_mcp_tool(ServerName="tavern-in-agy_tavern-in-agy", ToolName="director_commit_reply", Arguments={${convIdArgSnippet}"reply": "...", "suggestedBranches": [{"label": "方案A：简短标题", "purpose": "推荐目的标签（如：最可能发生 / 背德色色 / 好感升温 / 推进主线）", "upside": "潜在好处与收益（简明1句）", "consequence": "潜在代价或连锁后果（简明1句）", "direction": "可直接执行的本幕方向", "guidelines": ["可选"], "redlines": ["可选"]}], "suggestedEventPool": [{"title": "...", "detail": "...", "polarity": "twist|boon|neutral"}]})\` 提交至侧边栏（提出多个分支时务必将全部 4~6 个分支填入 \`suggestedBranches\` 供玩家对比权衡并一键点选）。`,
+      `3. 将完整回复通过 \`call_mcp_tool(ServerName="tavern-in-agy_tavern-in-agy", ToolName="director_commit_reply", Arguments={${convIdArgSnippet}"reply": "...", "suggestedCharacterMatrix": [{"name": "角色名", "roleTag": "身份/定位", "longTermPursuit": "🏔️长线追求（主线脊梁）", "shortTermGoal": "🎯短期目的（主动在推进的事）", "immediateWorryAndGrudge": "🌧️眼下烦恼与未解开的小脾气/疙瘩", "dailyNeedsAndCircle": "☕日常需求与自有社交圈（去user中心化）", "knowledgeAndBlindSpots": "🔒认知视角与盲区", "unexpectedVariable": "🎲可选意外变数"}], "suggestedBranches": [{"label": "方案A：简短标题", "purpose": "推荐目的标签", "upside": "潜在好处与收益", "consequence": "潜在代价或连锁后果", "direction": "可直接执行的本幕/全卷方向", "guidelines": ["可选"], "redlines": ["可选"]}], "suggestedPhasedPlan": {"masterObjective": "全卷核心主轴（当规划分阶段小说/长线时填写）", "stages": [{"title": "第一幕标题", "objective": "本阶段各方追求碰撞焦点（严禁写死谁顺从谁）", "targetChapters": 3, "chapterBeats": ["仅第1阶段展开2~3章碰撞节拍，远期阶段留空待骰子与人物状态结算后再展开"]}]}, "suggestedEventPool": [{"title": "...", "detail": "...", "polarity": "twist|boon|neutral"}]})\` 提交至侧边栏（当玩家要求推演/结算全员状态卡时必填 \`suggestedCharacterMatrix\` 并自动同步到底层引擎；当规划分阶段长线/小说时同时填 \`suggestedBranches\` 与 \`suggestedPhasedPlan\`）。`,
       '4. 提交成功后，向左侧守门员仅回复一行极简确认：`🎬 导演参谋回复已送达侧边栏`。',
     ].join('\n');
   } else if (!autoTurnMeta && writerCommitMode === 'plain_text_stop_hook') {

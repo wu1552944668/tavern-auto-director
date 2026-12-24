@@ -8,6 +8,8 @@ export interface NovelChapterItem {
   paragraphs: string[];
   charCount: number;
   summary?: string;
+  stageIndex?: number;
+  stageTitle?: string;
 }
 
 export interface NovelBookInput {
@@ -114,6 +116,8 @@ export function extractNovelChapters(input: NovelBookInput): NovelChapterItem[] 
       paragraphs,
       charCount: cleaned.length,
       ...(input.includeChapterSummary && turn.memorySummary ? { summary: turn.memorySummary } : {}),
+      ...(turn.stageIndex !== undefined ? { stageIndex: turn.stageIndex } : {}),
+      ...(turn.stageTitle ? { stageTitle: turn.stageTitle } : {}),
     });
   });
 
@@ -254,12 +258,40 @@ p { text-indent: 2em; margin: 0.7em 0; text-align: justify; }
   </rootfiles>
 </container>`;
 
-  const navLinks = chapters
-    .map(
-      (c, i) =>
-        `        <li><a href="ch_${String(i + 1).padStart(3, '0')}.xhtml">${escapeXml(c.title)}</a> <span class="ch-meta">（${c.charCount}字）</span></li>`,
-    )
-    .join('\n');
+  const hasStages = chapters.some((c) => Boolean(c.stageTitle));
+  const stageGroups: Array<{ label: string | null; items: Array<{ chapter: NovelChapterItem; fileIdx: number }> }> = [];
+  chapters.forEach((c, i) => {
+    const label = c.stageTitle
+      ? `第${c.stageIndex ?? 1}幕 · ${c.stageTitle}`
+      : null;
+    const prev = stageGroups[stageGroups.length - 1];
+    if (!prev || prev.label !== label) {
+      stageGroups.push({ label, items: [{ chapter: c, fileIdx: i + 1 }] });
+    } else {
+      prev.items.push({ chapter: c, fileIdx: i + 1 });
+    }
+  });
+
+  const navLinks = hasStages
+    ? stageGroups
+        .map((g) => {
+          const inner = g.items
+            .map(
+              ({ chapter: c, fileIdx }) =>
+                `          <li><a href="ch_${String(fileIdx).padStart(3, '0')}.xhtml">${escapeXml(c.title)}</a> <span class="ch-meta">（${c.charCount}字）</span></li>`,
+            )
+            .join('\n');
+          if (!g.label) return inner;
+          const firstHref = `ch_${String(g.items[0].fileIdx).padStart(3, '0')}.xhtml`;
+          return `        <li><a href="${firstHref}"><strong>${escapeXml(g.label)}</strong></a>\n          <ol class="toc-list" style="padding-left:1.2em;">\n${inner}\n          </ol>\n        </li>`;
+        })
+        .join('\n')
+    : chapters
+        .map(
+          (c, i) =>
+            `        <li><a href="ch_${String(i + 1).padStart(3, '0')}.xhtml">${escapeXml(c.title)}</a> <span class="ch-meta">（${c.charCount}字）</span></li>`,
+        )
+        .join('\n');
 
   const navXhtml = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE html>
@@ -284,20 +316,43 @@ ${navLinks}
 </body>
 </html>`;
 
-  const ncxPoints = chapters
-    .map(
-      (c, i) => `    <navPoint id="navPoint-${i + 1}" playOrder="${i + 1}">
+  let playOrderSeq = 1;
+  const ncxPoints = hasStages
+    ? stageGroups
+        .map((g, gIdx) => {
+          if (!g.label) {
+            return g.items
+              .map(({ chapter: c, fileIdx }) => {
+                const po = playOrderSeq++;
+                return `    <navPoint id="navPoint-ch-${fileIdx}" playOrder="${po}">\n      <navLabel><text>${escapeXml(c.title)}</text></navLabel>\n      <content src="ch_${String(fileIdx).padStart(3, '0')}.xhtml"/>\n    </navPoint>`;
+              })
+              .join('\n');
+          }
+          const stagePo = playOrderSeq++;
+          const firstFile = `ch_${String(g.items[0].fileIdx).padStart(3, '0')}.xhtml`;
+          const children = g.items
+            .map(({ chapter: c, fileIdx }, cIdx) => {
+              const po = cIdx === 0 ? stagePo : playOrderSeq++;
+              return `      <navPoint id="navPoint-ch-${fileIdx}" playOrder="${po}">\n        <navLabel><text>${escapeXml(c.title)}</text></navLabel>\n        <content src="ch_${String(fileIdx).padStart(3, '0')}.xhtml"/>\n      </navPoint>`;
+            })
+            .join('\n');
+          return `    <navPoint id="navPoint-stage-${gIdx + 1}" playOrder="${stagePo}">\n      <navLabel><text>${escapeXml(g.label)}</text></navLabel>\n      <content src="${firstFile}"/>\n${children}\n    </navPoint>`;
+        })
+        .join('\n')
+    : chapters
+        .map(
+          (c, i) => `    <navPoint id="navPoint-${i + 1}" playOrder="${i + 1}">
       <navLabel><text>${escapeXml(c.title)}</text></navLabel>
       <content src="ch_${String(i + 1).padStart(3, '0')}.xhtml"/>
     </navPoint>`,
-    )
-    .join('\n');
+        )
+        .join('\n');
 
   const tocNcx = `<?xml version="1.0" encoding="UTF-8"?>
 <ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
   <head>
     <meta name="dtb:uid" content="${escapeXml(bookUuid)}"/>
-    <meta name="dtb:depth" content="1"/>
+    <meta name="dtb:depth" content="${hasStages ? '2' : '1'}"/>
     <meta name="dtb:totalPageCount" content="0"/>
     <meta name="dtb:maxPageNumber" content="0"/>
   </head>

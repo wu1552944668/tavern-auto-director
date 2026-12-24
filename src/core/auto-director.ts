@@ -38,6 +38,9 @@ export interface PrepareAutoRunParams {
   targetMinChars?: number;
   targetMaxChars?: number;
   styleGuidance?: string;
+  stageId?: string;
+  stageIndex?: number;
+  stageTitle?: string;
   startFloorIndex: number;
   preRunSnapshotId?: string;
 }
@@ -150,6 +153,9 @@ export function createAutoRunState(params: PrepareAutoRunParams): AutoRunState {
     ...(typeof params.targetMinChars === 'number' ? { targetMinChars: params.targetMinChars } : {}),
     ...(typeof params.targetMaxChars === 'number' ? { targetMaxChars: params.targetMaxChars } : {}),
     ...(params.styleGuidance?.trim() ? { styleGuidance: params.styleGuidance.trim() } : {}),
+    ...(params.stageId ? { stageId: params.stageId } : {}),
+    ...(typeof params.stageIndex === 'number' ? { stageIndex: params.stageIndex } : {}),
+    ...(params.stageTitle?.trim() ? { stageTitle: params.stageTitle.trim() } : {}),
     brakeReason: 'none',
     turnSummaries: [],
     createdAt: now,
@@ -228,6 +234,8 @@ export function buildAutoTurnMeta(params: {
     targetMaxChars: run.targetMaxChars,
     styleGuidance: run.styleGuidance,
     sandwichContext,
+    stageIndex: run.stageIndex,
+    stageTitle: run.stageTitle,
   };
 }
 
@@ -266,16 +274,19 @@ export function formatAutoTurnPromptBlock(meta: AutoTurnMeta): string {
   if (meta.runMode === 'novel') {
     const minC = meta.targetMinChars ?? 2000;
     const maxC = meta.targetMaxChars ?? 3500;
+    const stageBadge = meta.stageTitle
+      ? ` · 第 ${meta.stageIndex ?? 1} 幕《${meta.stageTitle}》`
+      : '';
     const novelLines: string[] = [
-      `[📖 Novel Chapter Simulation Brief · 小说推演模式 · 第 ${meta.turnIndex}/${meta.plannedTurns} 章]`,
-      `- 本卷总大纲 / 核心走向：${meta.direction}`,
-      `- 本章细纲任务：${meta.beatInstruction}`,
-      `- 本章主视角锚点：${meta.focusRole}（鼓励按剧情自然切换多视角、穿插幕后阵营/平行暗线）`,
+      `[📖 Novel Chapter Simulation Brief · 分阶段跑团小说模式${stageBadge} · 本阶段第 ${meta.turnIndex}/${meta.plannedTurns} 章]`,
+      `- 全卷总主轴 / 本阶段焦点：${meta.direction}`,
+      `- 本章处境与动机碰撞任务（严禁剧情大手强扭谁顺从谁）：${meta.beatInstruction}`,
+      `- 本章主视角锚点：${meta.focusRole}（极力鼓励切入无 {{user}} 在场的角色独立日常/社交圈/个人暗线视角，展现多线各自运转后自然擦碰！）`,
       `- 单章目标字数：**${minC} ~ ${maxC} 字**（正文字数须扎实饱满，严禁大纲式流水账缩写）`,
     ];
     if (meta.diceEvent) {
       novelLines.push(
-        `- 真随机命运变数（密码学真随机）：1d${meta.diceEvent.sides} = ${meta.diceEvent.roll}【${meta.diceEvent.label}】 → ${meta.diceEvent.directive}`,
+        `- 真随机命运/生活阻力变数（密码学真随机，直接作用于角色的短期目的、眼下烦恼或日常圈子）：1d${meta.diceEvent.sides} = ${meta.diceEvent.roll}【${meta.diceEvent.label}】 → ${meta.diceEvent.directive}`,
       );
     }
     if (meta.toneTags && meta.toneTags.length > 0) {
@@ -350,6 +361,7 @@ const BRAKE_LABELS: Record<AutoBrakeReason, string> = {
   critical_dice: '触发真随机极端事件',
   redline: '逼近红线/注意事项边界',
   max_turns: '已达设定轮数上限',
+  stage_checkpoint: '已完成当前阶段章节（进入阶段停靠复盘与全员状态结算）',
   user_stopped: '玩家手动中止',
 };
 

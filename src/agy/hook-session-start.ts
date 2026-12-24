@@ -531,7 +531,7 @@ export function buildWriterTicketInjection(
         })
       : null;
   const effectiveLorebooks = promotedLorebook ? [...lorebooks, promotedLorebook] : lorebooks;
-  const directorLedgerText = plotPlannerActive
+  const directorLedgerText = !isChapterRewrite
     ? formatDirectorLedgerText(storage.getStoryDirectorState(storyKey))
     : undefined;
   const bundle = assembleSessionStart({
@@ -800,6 +800,10 @@ export function handleSessionStart(
     }
   }
 
+  const nonDirectorStoryKey = resolveStoryKey(
+    card.id,
+    activeCtx.slotId || config.activeChatSlots?.[card.id] || 'default',
+  );
   const bundle = assembleSessionStart({
     config,
     card,
@@ -810,6 +814,7 @@ export function handleSessionStart(
     recentTurnTexts,
     slotId: activeCtx.slotId,
     commitConversationId: convId !== 'default' ? convId : undefined,
+    directorLedgerText: formatDirectorLedgerText(storage.getStoryDirectorState(nonDirectorStoryKey)),
   });
 
   session.variables = bundle.variables;

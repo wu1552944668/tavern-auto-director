@@ -1,0 +1,478 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import zlib from 'node:zlib';
+import { execSync, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { afterEach, describe, expect, it } from 'vitest';
+import {
+  extractAndStripCharacterStateUpdates,
+  formatActivePhasedStagePromptBlock,
+  formatCharacterMatrixPromptBlock,
+  mergeCharacterMatrix,
+  normalizePhasedStages,
+} from '../src/core/character-matrix.js';
+import {
+  applyDirectorSuccess,
+  createDirectorState,
+  formatDirectorLedgerText,
+  parseDirectorOutput,
+} from '../src/core/story-director.js';
+import { exportNovelAsEpub } from '../src/core/epub-exporter.js';
+import { StoryLogStore, resolveStoryKey } from '../src/core/story-log.js';
+import { TavernStorage } from '../src/core/storage.js';
+import { buildWriterTicketInjection } from '../src/agy/hook-session-start.js';
+
+const tempDirs: string[] = [];
+const children: ChildProcessWithoutNullStreams[] = [];
+
+function makeTempDir(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tavern-char-matrix-'));
+  tempDirs.push(dir);
+  return dir;
+}
+
+/** Minimal ZIP Central Directory reader to inspect EPUB XML contents without external dependencies. */
+function readZipEntriesUtf8(zipBuf: Buffer): Record<string, string> {
+  const out: Record<string, string> = {};
+  let offset = 0;
+  while (offset + 30 <= zipBuf.length) {
+    const sig = zipBuf.readUInt32LE(offset);
+    if (sig !== 0x04034b50) break;
+    const method = zipBuf.readUInt16LE(offset + 8);
+    const compSize = zipBuf.readUInt32LE(offset + 18);
+    const nameLen = zipBuf.readUInt16LE(offset + 26);
+    const extraLen = zipBuf.readUInt16LE(offset + 28);
+    const name = zipBuf.subarray(offset + 30, offset + 30 + nameLen).toString('utf8');
+    const dataStart = offset + 30 + nameLen + extraLen;
+    const compData = zipBuf.subarray(dataStart, dataStart + compSize);
+    const raw = method === 0 ? compData : zlib.inflateRawSync(compData);
+    out[name] = raw.toString('utf8');
+    offset = dataStart + compSize;
+  }
+  return out;
+}
+
+class StdioMcpClient {
+  private nextId = 1;
+  private buf = '';
+  private pending = new Map<number, (msg: Record<string, unknown>) => void>();
+
+  constructor(private readonly proc: ChildProcessWithoutNullStreams) {
+    proc.stdout.on('data', (chunk: Buffer) => {
+      this.buf += chunk.toString('utf8');
+      const lines = this.buf.split('\n');
+      this.buf = lines.pop() ?? '';
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        try {
+          const obj = JSON.parse(line) as Record<string, unknown>;
+          const id = obj.id as number | undefined;
+          if (typeof id === 'number' && this.pending.has(id)) {
+            const resolve = this.pending.get(id)!;
+            this.pending.delete(id);
+            resolve(obj);
+          }
+        } catch {
+          // ignore non-json log lines
+        }
+      }
+    });
+  }
+
+  request(method: string, params: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`MCP timeout waiting for ${method} (id=${id})`));
+      }, 6000);
+      this.pending.set(id, (msg) => {
+        clearTimeout(timer);
+        resolve(msg);
+      });
+      this.proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+    });
+  }
+
+  async callTool(
+    name: string,
+    args: Record<string, unknown> = {},
+  ): Promise<{ text: string; structured: Record<string, unknown> }> {
+    const resp = await this.request('tools/call', { name, arguments: args });
+    const result = (resp.result ?? {}) as {
+      content?: Array<{ type: string; text?: string }>;
+      structuredContent?: Record<string, unknown>;
+    };
+    return {
+      text: result.content?.[0]?.text ?? '',
+      structured: result.structuredContent ?? {},
+    };
+  }
+}
+
+afterEach(() => {
+  while (children.length > 0) {
+    try {
+      children.pop()!.kill();
+    } catch {
+      // ignore
+    }
+  }
+  while (tempDirs.length > 0) {
+    fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+describe('6-Layer Character Node Matrix & Phased Stage Blueprint (Underlying Engine)', () => {
+  it('merges partial 6-layer updates, enforces locked protection against AI overwrites, and strips <char_state_update>', () => {
+    const initial = mergeCharacterMatrix(
+      undefined,
+      [
+        {
+          name: '霞之丘诗羽',
+          roleTag: '核心女主 / 轻小说作家',
+          longTermPursuit: '写出超越《恋爱节拍器》的新卷并守住创作者尊严',
+          shortTermGoal: '周五截稿日前敲定第三章大纲，拒绝无关社团杂事',
+          immediateWorryAndGrudge: '上次提案被敷衍打断，心里压着火气没消',
+          dailyNeedsAndCircle: '每天下午去固定咖啡馆码字，晚上和町田苑子通电话对稿',
+          knowledgeAndBlindSpots: '只知道社团招新受阻，不知道英梨梨私下也在赶原画稿',
+          locked: true,
+        },
+        {
+          name: '泽村·斯潘塞·英梨梨',
+          roleTag: '同人画师',
+          longTermPursuit: '画技得到真正认可',
+          shortTermGoal: '赶完夏Comi新刊线稿',
+          immediateWorryAndGrudge: '熬夜犯困且嫌弃有人迟到',
+          dailyNeedsAndCircle: '放学先去美术室，周末泡同人圈群聊',
+          knowledgeAndBlindSpots: '不知道诗羽的新书题材与社团企划撞车',
+        },
+      ],
+      2,
+      { fromUserUi: true },
+    );
+
+    expect(initial).toHaveLength(2);
+    expect(initial[0].locked).toBe(true);
+
+    // Automated writer emits `<char_state_update>` attempting to overwrite BOTH locked Utaha and unlocked Eriri
+    const writerRaw = [
+      '美术室外的夕阳斜照在走廊上，英梨梨把画笔往桌上一拍，气鼓鼓地别过脸去。',
+      '<char_state_update>',
+      '[角色: 霞之丘诗羽]',
+      '眼下烦恼与情绪疙瘩: 自动原谅了一切（由于被锁定，此条绝不应覆盖用户设定！）',
+      '[角色: 泽村·斯潘塞·英梨梨]',
+      '眼下烦恼与情绪疙瘩: 发现对方居然忘了约好的看稿时间，正在耍小脾气冷战',
+      '认知视角与盲区: 偶然瞥见桌上的文稿封面，开始怀疑诗羽也在掺和企划',
+      '</char_state_update>',
+    ].join('\n');
+
+    const extracted = extractAndStripCharacterStateUpdates(writerRaw);
+    expect(extracted.strippedText).toBe(
+      '美术室外的夕阳斜照在走廊上，英梨梨把画笔往桌上一拍，气鼓鼓地别过脸去。',
+    );
+    expect(extracted.updates).toHaveLength(2);
+
+    const afterAiMerge = mergeCharacterMatrix(initial, extracted.updates, 3);
+    // Locked Utaha remains 100% untouched
+    expect(afterAiMerge[0].immediateWorryAndGrudge).toBe('上次提案被敷衍打断，心里压着火气没消');
+    // Unlocked Eriri updates touched layers while preserving untouched longTermPursuit & dailyNeedsAndCircle
+    expect(afterAiMerge[1].immediateWorryAndGrudge).toContain('耍小脾气冷战');
+    expect(afterAiMerge[1].knowledgeAndBlindSpots).toContain('开始怀疑诗羽也在掺和企划');
+    expect(afterAiMerge[1].longTermPursuit).toBe('画技得到真正认可');
+    expect(afterAiMerge[1].updatedAtFloor).toBe(3);
+
+    // Explicit user UI edit (`fromUserUi: true`) CAN update a locked character
+    const afterUserEdit = mergeCharacterMatrix(
+      afterAiMerge,
+      [{ name: '霞之丘诗羽', immediateWorryAndGrudge: '收到诚恳道歉与黑咖啡赔罪后火气消了一半' }],
+      3,
+      { fromUserUi: true },
+    );
+    expect(afterUserEdit[0].immediateWorryAndGrudge).toBe('收到诚恳道歉与黑咖啡赔罪后火气消了一半');
+  });
+
+  it('parses Two-Step <characters> -> <director> output and injects matrix + active phased stage into writer context', () => {
+    const rawDirectorText = [
+      '<think>先锚定人物各自的日程与情绪，再推导碰撞</think>',
+      '<characters>',
+      '### 安达樱（高一学生）',
+      '- 长线追求: 找到能让自己安心停留的归属位置',
+      '- 短期目的: 今天午休想独自在体育馆二楼占住安静角落喝茶',
+      '- 眼下烦恼与情绪疙瘩: 昨晚发出的消息没收到回复，嘴上不说但心里闷闷的',
+      '- 日常需求与自有圈子: 放学要去中华料理店打工，不想被临时拉去逛街',
+      '- 认知视角与盲区: 不知道岛村其实手机没电关机了',
+      '</characters>',
+      '<director>',
+      '阶段: 第一幕·二楼偶遇与打工冲突',
+      '长期目标: 两人在各自生活节奏碰撞中慢慢试探边界',
+      '中期目标: 处理放学打工与临时邀约的小摩擦',
+      '短期目标: 午休二楼重逢时带着隔夜小闷气试探彼此',
+      '下一步: 午休铃响后在二楼楼梯口碰面',
+      '本轮推进: 安达因隔夜未回消息而语气冷淡别扭，绝不轻易顺从临时改期要求',
+      '伏笔: 料理店排班表装在口袋里',
+      '禁则: 严禁一见面就自动消气贴贴',
+      '下次刷新: 8',
+      '</director>',
+    ].join('\n');
+
+    const parsed = parseDirectorOutput(rawDirectorText, {
+      enableChronicleRecall: false,
+      adaptive: true,
+      maxInterval: 40,
+    });
+    expect(parsed.ok).toBe(true);
+    expect(parsed.characterUpdates).toHaveLength(1);
+    expect(parsed.characterUpdates?.[0].name).toBe('安达樱');
+    expect(parsed.characterUpdates?.[0].dailyNeedsAndCircle).toContain('中华料理店打工');
+
+    let dirState = createDirectorState(0);
+    dirState = applyDirectorSuccess(dirState, {
+      runFloor: 4,
+      goals: parsed.goals,
+      directive: parsed.directive,
+      nextRefresh: parsed.nextRefresh,
+      interval: 10,
+      adaptive: true,
+      maxInterval: 40,
+      characterUpdates: parsed.characterUpdates,
+    });
+    dirState.phasedPlan = {
+      masterObjective: '双人日常拉扯与打工排班风波',
+      stages: normalizePhasedStages([
+        {
+          title: '隔夜闷气与二楼试探',
+          objective: '午休重逢时的情绪惯性碰撞',
+          targetChapters: 3,
+          completedChapters: 1,
+          status: 'active',
+          chapterBeats: ['第1章：体育馆二楼的沉默便当'],
+        },
+        {
+          title: '夏祭排班取舍',
+          objective: '远期粗纲占位',
+          targetChapters: 3,
+          status: 'pending',
+          chapterBeats: [],
+        },
+      ]),
+      updatedAt: new Date().toISOString(),
+    };
+
+    const ledgerText = formatDirectorLedgerText(dirState);
+    expect(ledgerText).toContain('当前节点全员分层状态矩阵');
+    expect(ledgerText).toContain('严禁隔轮/隔章自动清零原谅');
+    expect(ledgerText).toContain('中华料理店打工');
+    expect(ledgerText).toContain('当前推进阶段：第 1/2 幕《隔夜闷气与二楼试探》（进度 1/3 章）');
+    expect(ledgerText).toContain('[Director Ledger]');
+    expect(ledgerText).toContain('<char_state_update>');
+
+    // Verify normal `/rp` writer ticket injection (`hook-session-start.ts`) receives the underlying matrix!
+    const dir = makeTempDir();
+    const storage = new TavernStorage(dir);
+    storage.saveCard({
+      id: 'card_adachi',
+      name: '安达樱',
+      description: '高一女生',
+      personality: '清冷别扭',
+      scenario: '体育馆二楼',
+      firstMessage: '……你来了。',
+      alternateGreetings: [],
+      mesExample: '',
+      systemPrompt: '',
+      postHistoryInstructions: '',
+      tags: [],
+      importedAt: new Date().toISOString(),
+    });
+    storage.saveConfig({ enabled: true, activeCardId: 'card_adachi', directorMode: true });
+    storage.setWindowBinding('conv_rp_1', { cardId: 'card_adachi', slotId: 'default' });
+    const sess = storage.getSession('conv_rp_1');
+    sess.rpModeActive = true;
+    storage.saveSession(sess);
+
+    const storyKey = resolveStoryKey('card_adachi', 'default');
+    storage.saveStoryDirectorState(storyKey, dirState);
+
+    const ticket = storage.createDispatchTicket({
+      conversationId: 'conv_rp_1',
+      cardId: 'card_adachi',
+      slotId: 'default',
+      input: '我推门走上二楼，随口叫她放学陪我去买东西。',
+      dispatchedAt: Date.now(),
+    });
+    const writerOut = buildWriterTicketInjection(ticket, 'writer_conv_1', storage);
+    const writerPrompt = writerOut.injectSteps?.[0]?.systemMessage?.systemMessage ?? '';
+    expect(writerPrompt).toContain('当前节点全员分层状态矩阵');
+    expect(writerPrompt).toContain('中华料理店打工');
+    expect(writerPrompt).toContain('严禁媚 {{user}}');
+  });
+
+  it('runs Phased Stage auto-cruise via live MCP server, auto-brakes at stage_checkpoint, advances active stage, and exports 2-level EPUB TOC', async () => {
+    const serverEntry = path.resolve(process.cwd(), 'dist/agy/mcp-server.js');
+    if (!fs.existsSync(serverEntry)) {
+      execSync('npm run build:backend', { cwd: process.cwd(), stdio: 'pipe' });
+    }
+    expect(fs.existsSync(serverEntry)).toBe(true);
+
+    const dataDir = makeTempDir();
+    const storage = new TavernStorage(dataDir);
+    storage.saveCard({
+      id: 'card_phased',
+      name: '诗羽',
+      description: '新锐轻小说作家',
+      personality: '毒舌独立，看重截稿日与作品尊严',
+      scenario: '放学后的社团教室与咖啡馆',
+      firstMessage: '有话快说，我五点还要去和编辑对稿。',
+      alternateGreetings: [],
+      mesExample: '',
+      systemPrompt: '',
+      postHistoryInstructions: '',
+      tags: [],
+      importedAt: new Date().toISOString(),
+    });
+    storage.saveConfig({ activeCardId: 'card_phased', enabled: true, directorMode: true });
+    storage.setWindowBinding('conv_phased', { cardId: 'card_phased', slotId: 'default' });
+    const sess = storage.getSession('conv_phased');
+    sess.rpModeActive = true;
+    storage.saveSession(sess);
+
+    const proc = spawn('node', [serverEntry], {
+      env: { ...process.env, TAVERN_DATA_DIR: dataDir },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    children.push(proc);
+    const client = new StdioMcpClient(proc);
+
+    await client.request('initialize', {
+      protocolVersion: '2024-11-05',
+      capabilities: {},
+      clientInfo: { name: 'phased-e2e', version: '1.0' },
+    });
+
+    // Step 1 & Step 2: Director Advisor commits suggestedCharacterMatrix + suggestedPhasedPlan (2 stages, 2 chapters in Stage 1)
+    const dirReply = await client.callTool('director_commit_reply', {
+      conversationId: 'conv_phased',
+      reply: '已先锚定诗羽的截稿生活状态卡，再按近细远粗拆出两幕推演蓝图。',
+      suggestedCharacterMatrix: [
+        {
+          name: '诗羽',
+          roleTag: '轻小说作家',
+          longTermPursuit: '完成新卷转型力作',
+          shortTermGoal: '守住本周五的编辑部截稿线',
+          immediateWorryAndGrudge: '卡在第三章转折，心情烦躁不想被人打扰',
+          dailyNeedsAndCircle: '每天傍晚与责编町田苑子在咖啡馆碰头',
+          knowledgeAndBlindSpots: '还不知道学校场地申请被驳回',
+        },
+      ],
+      suggestedPhasedPlan: {
+        masterObjective: '新刊截稿危机与社团企划分歧的真实碰撞',
+        chosenRouteLabel: '独立创作优先线',
+        stopOnCriticalDice: false,
+        stages: [
+          {
+            stageId: 'st_1',
+            title: '截稿前夜的闭门羹',
+            objective: '社团催稿与个人出版截稿日的正面冲突',
+            targetChapters: 2,
+            status: 'active',
+            chapterBeats: [
+              '第1章：咖啡馆独自赶稿时遭遇不合时宜的催促，诗羽冷淡回绝',
+              '第2章：编辑部临时改期引发连锁摩擦，双方各自坚持底线',
+            ],
+          },
+          {
+            stageId: 'st_2',
+            title: '夏祭印厂风波',
+            objective: '根据第一幕碰撞结果与骰子变数待展开',
+            targetChapters: 2,
+            status: 'pending',
+            chapterBeats: [],
+          },
+        ],
+      },
+    });
+    expect(dirReply.structured.ok).toBe(true);
+    const storyKey = resolveStoryKey('card_phased', 'default');
+    const initialDirState = storage.getStoryDirectorState(storyKey);
+    expect(initialDirState?.characterMatrix).toHaveLength(1);
+    expect(initialDirState?.phasedPlan?.stages).toHaveLength(2);
+
+    // Start Stage 1 (`st_1`, 2 chapters)
+    const prepStage1 = await client.callTool('story_prepare_auto_run', {
+      conversationId: 'conv_phased',
+      direction: '第一幕：截稿前夜的闭门羹',
+      beats: [
+        '第1章：咖啡馆独自赶稿时遭遇催促',
+        '第2章：编辑部临时改期引发摩擦',
+      ],
+      turnMode: 'fixed',
+      requestedTurns: 2,
+      maxTurns: 2,
+      randomIntensity: 'off',
+      stopOnCriticalDice: false,
+      stageId: 'st_1',
+      stageIndex: 1,
+      stageTitle: '截稿前夜的闭门羹',
+    });
+    expect(prepStage1.structured.ok).toBe(true);
+
+    // Stage 1, Chapter 1
+    const s1 = await client.callTool('story_stage_auto_turn', { conversationId: 'conv_phased' });
+    expect(s1.structured.status).toBe('staged');
+    const c1 = await client.callTool('story_commit_turn', {
+      conversationId: 'conv_phased',
+      narrative:
+        '## 第1章 · 黑咖啡与闭门羹\n\n诗羽盯着笔记本屏幕，连头都没抬就把社团企划书推了回去。\n\n<char_state_update>\n[角色: 诗羽]\n眼下烦恼与情绪疙瘩: 赶稿被打断后冷脸下了逐客令，烦躁感升级\n</char_state_update>',
+      focusRole: '诗羽',
+      neutralBrief: '咖啡馆回绝企划',
+      brakeSignal: 'none',
+    });
+    expect(c1.text).toContain('AUTO-RUN CONTINUE: 1/2');
+
+    // Stage 1, Chapter 2 -> reaches targetChapters=2 -> MUST brake with `stage_checkpoint` & promote Stage 2 to `active`!
+    const s2 = await client.callTool('story_stage_auto_turn', { conversationId: 'conv_phased' });
+    expect(s2.structured.status).toBe('staged');
+    const c2 = await client.callTool('story_commit_turn', {
+      conversationId: 'conv_phased',
+      narrative:
+        '## 第2章 · 町田小姐的加急电话\n\n深夜的便利店外，诗羽挂断责编电话，独自决定先保住文库本终稿。',
+      focusRole: '诗羽',
+      neutralBrief: '深夜决定优先保住文库本',
+      brakeSignal: 'none',
+    });
+    expect(c2.text).toContain('AUTO-RUN BRAKE: stage_checkpoint');
+
+    const updatedDirState = storage.getStoryDirectorState(storyKey);
+    expect(updatedDirState?.characterMatrix?.[0].immediateWorryAndGrudge).toContain('冷脸下了逐客令');
+    expect(updatedDirState?.phasedPlan?.stages[0].status).toBe('completed');
+    expect(updatedDirState?.phasedPlan?.stages[0].completedChapters).toBe(2);
+    expect(updatedDirState?.phasedPlan?.stages[1].status).toBe('active');
+
+    // Append 1 chapter in Stage 2 and verify 2-level hierarchical EPUB TOC (`第1幕` -> `第1章/第2章`, `第2幕` -> `第3章`)
+    const storyLog = new StoryLogStore(dataDir);
+    storyLog.appendTurn(storyKey, {
+      narrative: '## 第3章 · 印厂清晨的意外重逢\n\n清晨细雨里，印厂门口排起了长队。',
+      stageIndex: 2,
+      stageTitle: '夏祭印厂风波',
+    });
+    const allTurns = storyLog.readTurns(storyKey);
+    expect(allTurns).toHaveLength(3);
+    expect(allTurns[0].narrative).not.toContain('<char_state_update>');
+    expect(allTurns[0].stageTitle).toBe('截稿前夜的闭门羹');
+    expect(allTurns[2].stageTitle).toBe('夏祭印厂风波');
+
+    const epub = exportNovelAsEpub({
+      bookTitle: '诗羽推演录',
+      includeOpeningAsPrologue: false,
+      turns: allTurns,
+    });
+    const files = readZipEntriesUtf8(epub.buffer);
+    expect(files['OEBPS/toc.ncx']).toContain('name="dtb:depth" content="2"');
+    expect(files['OEBPS/toc.ncx']).toContain('第1幕 · 截稿前夜的闭门羹');
+    expect(files['OEBPS/toc.ncx']).toContain('第2幕 · 夏祭印厂风波');
+    expect(files['OEBPS/nav.xhtml']).toContain('<strong>第1幕 · 截稿前夜的闭门羹</strong>');
+    expect(files['OEBPS/nav.xhtml']).toContain('第1章 · 黑咖啡与闭门羹');
+    expect(files['OEBPS/nav.xhtml']).toContain('<strong>第2幕 · 夏祭印厂风波</strong>');
+    expect(files['OEBPS/nav.xhtml']).toContain('第3章 · 印厂清晨的意外重逢');
+  }, 25_000);
+});

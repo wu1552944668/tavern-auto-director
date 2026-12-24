@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { cleanAnalyzerBodyText, extractAnalyzerBodyContent } from './analyzer-engine.js';
 import { scanLorebooks } from './lorebook-engine.js';
 import { stripThinkingBlocks } from './table-db-engine.js';
+import { formatCharacterMatrixPromptBlock } from './character-matrix.js';
 import type { PlotPlannerConfig } from './table-db-types.js';
 import type { CharacterCard, LiveCharacterState, Lorebook, StoryDirectorState, StoryTurn } from './types.js';
 import type { DirectorStallInfo } from './story-director.js';
@@ -434,6 +435,13 @@ export function buildPlotPlannerPrompt(params: {
   const directorSections: string[] = [];
   if (director) {
     const dstate = director.state;
+    if (dstate?.characterMatrix && dstate.characterMatrix.length > 0) {
+      directorSections.push(formatCharacterMatrixPromptBlock(dstate.characterMatrix));
+    } else {
+      directorSections.push(
+        '【当前节点全员分层状态矩阵】\n（尚未建立：请按「先人物状态、后推导剧情」两步法，先输出 `<characters>...</characters>` 建立在场及关联核心人物的 6 层状态卡，再输出 `<director>...</director>`！）',
+      );
+    }
     const g = dstate?.goals;
     directorSections.push(
       g
@@ -566,11 +574,13 @@ export function buildPlotPlannerPrompt(params: {
       parts.push(`【近期剧情（新增 ${newTurns.length} 轮）】\n${newLines.join('\n\n')}`);
     }
     parts.push(`【本轮玩家输入】\n${userInput}`);
-    parts.push('请输出 `<director>...</director>` 块（字段见输出规范）：');
+    parts.push(
+      '请严格按「先人物、后剧情」两步法输出：① `<characters>...</characters>`（更新有变动的角色 6 层状态：长线追求 / 短期目的 / 眼下烦恼与情绪疙瘩 / 日常需求与自有圈子 / 认知视角与盲区 / 突遭意外） → ② `<director>...</director>`（从各方追求与脾气的碰撞推导阶段目标与本轮处境推进，严禁剧情大手强扭角色顺从或媚 user）：',
+    );
     return {
       systemPrompt: [
         '[System Rule]',
-        '你是本故事的剧情导演（阶段目标生成器）。沿用此前已给出的输出规范：只输出一个 `<director>...</director>` 块（阶段 / 长期目标 / 中期目标 / 短期目标 / 下一步 / 本轮推进 / 伏笔 / 禁则），不写正文、不写场景提纲；以下是本轮新增或变化的信息。',
+        '你是本故事的底层剧情导演（人物状态结算与阶段目标生成器）。严格遵循两步法：先输出 `<characters>...</characters>` 结算/更新角色 6 层独立状态，再输出 `<director>...</director>`（阶段 / 长期目标 / 中期目标 / 短期目标 / 下一步 / 本轮推进 / 伏笔 / 禁则），不写小说正文；本轮推进只设处境与各方动机碰撞，绝不预先写死谁顺从谁。',
       ].join('\n'),
       userPrompt: parts.join('\n\n'),
       state: finishState(),
@@ -621,7 +631,9 @@ export function buildPlotPlannerPrompt(params: {
   }
 
   userParts.push(`【本轮玩家输入】\n${userInput}`);
-  userParts.push('请输出 `<director>...</director>` 块（字段见输出规范）：');
+  userParts.push(
+    '请严格按「先人物、后剧情」两步法输出：\n1. `<characters>` 块（每个核心角色用 `[角色: 名字]` 开头，依次列出 `长线追求:` / `短期目的:` / `眼下烦恼与情绪疙瘩:` / `日常需求与自有圈子:` / `认知视角与盲区:` / `突遭意外:`）；\n2. `<director>` 块（从上述人物各自的追求、烦恼与盲区的自然交集/冲突中推导阶段目标与本轮处境推进，严禁剧情大手强扭顺从或无脑媚 user）：',
+  );
 
   // Record what this full task showed so the next task of the same lease can be incremental.
   if (matchedLoreEntries) for (const e of matchedLoreEntries) addSeen(e.token);

@@ -76,6 +76,11 @@ import {
   selectFocusRoleForTurn,
 } from '../core/auto-director.js';
 import {
+  extractAndStripCharacterStateUpdates,
+  mergeCharacterMatrix,
+  normalizePhasedStages,
+} from '../core/character-matrix.js';
+import {
   createDefaultState,
   resolveDirectorSubagentTypes,
   resolveDirectorWriterModel,
@@ -87,8 +92,10 @@ import {
   type AutoBrakeReason,
   type BackgroundTaskStatus,
   type CharacterCard,
+  type CharacterNodeState,
   type ImBridgeConfig,
   type Lorebook,
+  type StoryPhasedPlan,
   type TavernConfig,
 } from '../core/types.js';
 import {
@@ -450,6 +457,9 @@ function buildBootstrapPayload(opts?: {
         ...(activeCardObj?.regexScripts ?? []),
       ].filter((r) => !r.disabled && (r.markdownOnly || !r.promptOnly));
 
+  const directorStateForBootstrap = activeCtx.cardId
+    ? storage.getStoryDirectorState(storyKey)
+    : null;
   let remainingAvatarBudget = 1_200_000;
   return {
     config: effectiveConfig,
@@ -647,6 +657,8 @@ function buildBootstrapPayload(opts?: {
     storyTurns: storyTurns.slice(-200).map(({ statData: _omitStat, ...slimTurn }) => slimTurn),
     chatSlots,
     activeChatSlot,
+    characterMatrix: directorStateForBootstrap?.characterMatrix ?? [],
+    phasedPlan: directorStateForBootstrap?.phasedPlan ?? null,
     imBridgeStatus: buildSanitizedImBridgeStatus(storage),
     dataDir: storage.rootDir,
   };
@@ -803,7 +815,21 @@ server.registerTool(
       focusRole: z.string().nullish(),
       neutralBrief: z.string().nullish(),
       brakeSignal: z
-        .enum(['none', 'goal_reached', 'major_choice', 'critical_dice', 'redline'])
+        .enum(['none', 'goal_reached', 'major_choice', 'critical_dice', 'redline', 'stage_checkpoint'])
+        .nullish(),
+      characterUpdates: z
+        .array(
+          z.object({
+            name: z.string().min(1),
+            roleTag: z.string().optional(),
+            longTermPursuit: z.string().optional(),
+            shortTermGoal: z.string().optional(),
+            immediateWorryAndGrudge: z.string().optional(),
+            dailyNeedsAndCircle: z.string().optional(),
+            knowledgeAndBlindSpots: z.string().optional(),
+            unexpectedVariable: z.string().optional(),
+          }),
+        )
         .nullish(),
       rewriteTurnId: z.string().nullish(),
       rewriteNote: z.string().nullish(),
@@ -918,8 +944,10 @@ server.registerTool(
     const storyKey = getActiveStoryKey(config, targetConvId);
     const cleanedNarrative = mvuRes.cleanedText || healedNarrativeInput;
     const extractedMem = extractMemorySummary(cleanedNarrative);
-    const persistedNarrative =
+    const afterMemNarrative =
       extractedMem.matchedTag === 'memory_summary' ? extractedMem.strippedText : cleanedNarrative;
+    const { strippedText: persistedNarrative, updates: tagCharUpdates } =
+      extractAndStripCharacterStateUpdates(afterMemNarrative);
     const resolvedMemorySummary =
       extractedMem.summary ||
       (args.summary && args.summary.trim()) ||
@@ -997,10 +1025,13 @@ server.registerTool(
       diceEvent: pendingAutoMeta?.diceEvent,
       neutralBrief: resolvedNeutralBrief,
       brakeReason: computedBrake !== 'none' ? computedBrake : undefined,
+      stageIndex: pendingAutoMeta?.stageIndex,
+      stageTitle: pendingAutoMeta?.stageTitle,
     });
 
     // Update Auto-Director run progression & evaluate brake condition
     let autoRunBrakeLine = '';
+    const isPhasedStageRun = Boolean(session.autoRun?.stageId || session.autoRun?.stageIndex);
     if (pendingAutoMeta && session.autoRun && session.autoRun.runId === pendingAutoMeta.runId) {
       const run = session.autoRun;
       run.completedTurns += 1;
@@ -1016,14 +1047,14 @@ server.registerTool(
         effectiveBrake = 'none';
       }
       if (effectiveBrake === 'none' && run.completedTurns >= run.maxTurns) {
-        effectiveBrake = 'max_turns';
+        effectiveBrake = isPhasedStageRun ? 'stage_checkpoint' : 'max_turns';
       }
       if (
         effectiveBrake === 'none' &&
         run.turnMode === 'fixed' &&
         run.completedTurns >= run.plannedTurns
       ) {
-        effectiveBrake = 'max_turns';
+        effectiveBrake = isPhasedStageRun ? 'stage_checkpoint' : 'max_turns';
       }
 
       const proseCharCount = persistedNarrative
@@ -1120,6 +1151,56 @@ server.registerTool(
       }
     }
 
+    // Settle 6-layer Character Node Matrix updates & Phased Stage progress on StoryDirectorState
+    const combinedCharUpdates = [...tagCharUpdates, ...(args.characterUpdates ?? [])];
+    if (
+      pendingAutoMeta?.diceEvent &&
+      pendingAutoMeta.diceEvent.tier !== 'normal' &&
+      resolvedFocusRole &&
+      resolvedFocusRole !== '旁白/环境' &&
+      !combinedCharUpdates.some((u) => u.name.trim() === resolvedFocusRole && u.unexpectedVariable)
+    ) {
+      combinedCharUpdates.push({
+        name: resolvedFocusRole,
+        unexpectedVariable: `[#${turn.index} 🎲${pendingAutoMeta.diceEvent.roll}] ${pendingAutoMeta.diceEvent.label}`,
+      });
+    }
+
+    let latestDirectorState = storage.getStoryDirectorState(storyKey);
+    if (combinedCharUpdates.length > 0 || (isPhasedStageRun && session.autoRun)) {
+      const dirBase = ensureDirectorState(latestDirectorState, allTurnsAfterCommit.length);
+      if (combinedCharUpdates.length > 0) {
+        dirBase.characterMatrix = mergeCharacterMatrix(dirBase.characterMatrix, combinedCharUpdates, turn.index);
+      }
+      if (isPhasedStageRun && session.autoRun && dirBase.phasedPlan?.stages?.length) {
+        const activeRun = session.autoRun;
+        const stIdx = dirBase.phasedPlan.stages.findIndex(
+          (s) =>
+            (activeRun.stageId && s.stageId === activeRun.stageId) ||
+            (activeRun.stageIndex && s.stageIndex === activeRun.stageIndex),
+        );
+        if (stIdx >= 0) {
+          const targetStage = dirBase.phasedPlan.stages[stIdx];
+          targetStage.completedChapters = Math.min(
+            targetStage.targetChapters,
+            Math.max(targetStage.completedChapters, activeRun.completedTurns),
+          );
+          if (targetStage.startFloor === undefined) targetStage.startFloor = turn.index;
+          targetStage.endFloor = turn.index;
+          if (activeRun.status !== 'running' && activeRun.completedTurns >= activeRun.plannedTurns) {
+            targetStage.status = 'completed';
+            const nextPending = dirBase.phasedPlan.stages.find(
+              (s, idx) => idx > stIdx && s.status === 'pending',
+            );
+            if (nextPending) nextPending.status = 'active';
+          }
+          dirBase.phasedPlan.updatedAt = new Date().toISOString();
+        }
+      }
+      dirBase.updatedAt = new Date().toISOString();
+      latestDirectorState = storage.saveStoryDirectorState(storyKey, dirBase);
+    }
+
     // Return a slim delta payload (~1 KB instead of full bootstrap) to keep conversation trajectory lean;
     // include window & storyKey identity so other open side-pane windows strictly ignore foreign deltas.
     const { statData: _omitTurnStat, ...slimCommittedTurn } = turn;
@@ -1141,6 +1222,8 @@ server.registerTool(
         statData: session.statData ?? {},
         latestOptions: session.latestOptions,
         autoRun: session.autoRun ?? null,
+        ...(latestDirectorState?.characterMatrix ? { characterMatrix: latestDirectorState.characterMatrix } : {}),
+        ...(latestDirectorState?.phasedPlan ? { phasedPlan: latestDirectorState.phasedPlan } : {}),
       },
     };
   },
@@ -1584,6 +1667,9 @@ server.registerTool(
       writerModel: z.enum(['inherit', 'flash_lite', 'flash', 'pro']).optional(),
       stopOnGoal: z.boolean().optional(),
       stopOnCriticalDice: z.boolean().optional(),
+      stageId: z.string().optional(),
+      stageIndex: z.number().int().min(1).optional(),
+      stageTitle: z.string().optional(),
     },
   },
   async (args) => {
@@ -1618,13 +1704,24 @@ server.registerTool(
       createdAt: new Date().toISOString(),
     });
 
+    const dirStateForRun = storage.getStoryDirectorState(storyKey);
+    const matrixRoles = (dirStateForRun?.characterMatrix ?? [])
+      .map((c) => c.name.trim())
+      .filter(Boolean);
+    const resolvedRoles =
+      args.activeRoles && args.activeRoles.length > 0
+        ? args.activeRoles
+        : matrixRoles.length > 0
+          ? matrixRoles
+          : undefined;
+
     const defaults = config.autoDirectorDefaults;
     const run = createAutoRunState({
       direction: args.direction,
       guidelines: args.guidelines,
       redlines: args.redlines,
       beats: args.beats,
-      activeRoles: args.activeRoles,
+      activeRoles: resolvedRoles,
       defaultCharName: card.name,
       turnMode: args.turnMode ?? defaults?.turnMode ?? 'auto',
       requestedTurns: args.requestedTurns,
@@ -1634,6 +1731,9 @@ server.registerTool(
       writerModel: args.writerModel ?? config.autoDirectorModel ?? 'inherit',
       stopOnGoal: args.stopOnGoal ?? defaults?.stopOnGoal ?? true,
       stopOnCriticalDice: args.stopOnCriticalDice ?? defaults?.stopOnCriticalDice ?? true,
+      stageId: args.stageId,
+      stageIndex: args.stageIndex,
+      stageTitle: args.stageTitle,
       startFloorIndex: existingTurns.length,
       preRunSnapshotId: snapId,
     });
@@ -1957,6 +2057,38 @@ server.registerTool(
           }),
         )
         .optional(),
+      suggestedCharacterMatrix: z
+        .array(
+          z.object({
+            name: z.string().min(1),
+            roleTag: z.string().optional(),
+            longTermPursuit: z.string().optional(),
+            shortTermGoal: z.string().optional(),
+            immediateWorryAndGrudge: z.string().optional(),
+            dailyNeedsAndCircle: z.string().optional(),
+            knowledgeAndBlindSpots: z.string().optional(),
+            unexpectedVariable: z.string().optional(),
+          }),
+        )
+        .optional(),
+      suggestedPhasedPlan: z
+        .object({
+          masterObjective: z.string().min(1),
+          chosenRouteLabel: z.string().optional(),
+          stopOnCriticalDice: z.boolean().optional(),
+          stages: z.array(
+            z.object({
+              stageId: z.string().optional(),
+              title: z.string().min(1),
+              objective: z.string().min(1),
+              targetChapters: z.number().int().min(1).max(8).optional(),
+              completedChapters: z.number().int().min(0).optional(),
+              status: z.enum(['pending', 'active', 'completed']).optional(),
+              chapterBeats: z.array(z.string()).optional(),
+            }),
+          ),
+        })
+        .optional(),
     },
   },
   async (args) => {
@@ -1989,6 +2121,47 @@ server.registerTool(
         redlines: b.redlines?.map((s) => s.trim()).filter(Boolean),
       }));
 
+    const storyKey = getActiveStoryKey(config, targetConvId);
+    const currentFloors = storyLog.countTurns(storyKey);
+    let mergedMatrixSnapshot: CharacterNodeState[] | undefined;
+    let savedPlanSnapshot: StoryPhasedPlan | undefined;
+
+    if (
+      (args.suggestedCharacterMatrix && args.suggestedCharacterMatrix.length > 0) ||
+      (args.suggestedPhasedPlan && args.suggestedPhasedPlan.stages.length > 0)
+    ) {
+      const dirBase = ensureDirectorState(storage.getStoryDirectorState(storyKey), currentFloors);
+      if (args.suggestedCharacterMatrix && args.suggestedCharacterMatrix.length > 0) {
+        dirBase.characterMatrix = mergeCharacterMatrix(
+          dirBase.characterMatrix,
+          args.suggestedCharacterMatrix,
+          currentFloors,
+        );
+        mergedMatrixSnapshot = dirBase.characterMatrix;
+      }
+      if (args.suggestedPhasedPlan && args.suggestedPhasedPlan.stages.length > 0) {
+        const prevPlan = dirBase.phasedPlan;
+        const nextPlan: StoryPhasedPlan = {
+          ...(prevPlan ?? {}),
+          masterObjective: args.suggestedPhasedPlan.masterObjective.trim(),
+          chosenRouteLabel: args.suggestedPhasedPlan.chosenRouteLabel?.trim() || prevPlan?.chosenRouteLabel,
+          possibilities: normalizedBranches.length > 0 ? normalizedBranches : prevPlan?.possibilities,
+          stopOnCriticalDice:
+            args.suggestedPhasedPlan.stopOnCriticalDice ?? prevPlan?.stopOnCriticalDice ?? false,
+          stages: normalizePhasedStages(args.suggestedPhasedPlan.stages),
+          updatedAt: now,
+        };
+        dirBase.phasedPlan = nextPlan;
+        savedPlanSnapshot = nextPlan;
+      }
+      dirBase.updatedAt = now;
+      storage.saveStoryDirectorState(storyKey, dirBase);
+    }
+
+    if (normalizedPool.length > 0) {
+      session.customEventPool = normalizedPool;
+    }
+
     const msg = {
       id: `dmsg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       role: 'director' as const,
@@ -1998,6 +2171,8 @@ server.registerTool(
       suggestedRedlines: args.suggestedRedlines?.map((s) => s.trim()).filter(Boolean),
       suggestedBranches: normalizedBranches.length > 0 ? normalizedBranches : undefined,
       suggestedEventPool: normalizedPool.length > 0 ? normalizedPool : undefined,
+      suggestedCharacterMatrix: mergedMatrixSnapshot,
+      suggestedPhasedPlan: savedPlanSnapshot,
       createdAt: now,
     };
 
@@ -5107,6 +5282,9 @@ registerAppAction(
       targetMinChars: z.number().int().min(500).max(15000).optional(),
       targetMaxChars: z.number().int().min(800).max(20000).optional(),
       styleGuidance: z.string().optional(),
+      stageId: z.string().optional(),
+      stageIndex: z.number().int().min(1).optional(),
+      stageTitle: z.string().optional(),
     },
     _meta: APP_ONLY_META,
   },
@@ -5141,6 +5319,17 @@ registerAppAction(
       createdAt: new Date().toISOString(),
     });
 
+    const dirStateForRun = storage.getStoryDirectorState(storyKey);
+    const matrixRoles = (dirStateForRun?.characterMatrix ?? [])
+      .map((c) => c.name.trim())
+      .filter(Boolean);
+    const resolvedRoles =
+      args.activeRoles && args.activeRoles.length > 0
+        ? args.activeRoles
+        : matrixRoles.length > 0
+          ? matrixRoles
+          : undefined;
+
     const defaults = config.autoDirectorDefaults;
     const run = createAutoRunState({
       runMode: args.runMode ?? 'rp',
@@ -5149,7 +5338,7 @@ registerAppAction(
       guidelines: args.guidelines,
       redlines: args.redlines,
       toneTags: args.toneTags ?? session.directorToneTags ?? [],
-      activeRoles: args.activeRoles,
+      activeRoles: resolvedRoles,
       defaultCharName: card.name,
       turnMode: args.turnMode ?? defaults?.turnMode ?? 'auto',
       requestedTurns: args.requestedTurns,
@@ -5166,6 +5355,9 @@ registerAppAction(
       targetMinChars: args.targetMinChars,
       targetMaxChars: args.targetMaxChars,
       styleGuidance: args.styleGuidance,
+      stageId: args.stageId,
+      stageIndex: args.stageIndex,
+      stageTitle: args.stageTitle,
       startFloorIndex: existingTurns.length,
       preRunSnapshotId: snapId,
     });
@@ -7154,6 +7346,132 @@ registerAppAction(
         totalChars,
         savedPath: savedPaths[0],
         savedPaths,
+      },
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_update_character_matrix',
+  {
+    title: 'Save or Mutate 6-Layer Character Node State Matrix',
+    description:
+      'Persists user edits, additions, deletions, or lock toggles on the underlying per-playthrough 6-layer Character Node Matrix (shared across /rp, Scheduled Director, Auto-Director, and Novel Simulation).',
+    inputSchema: {
+      conversationId: z.string().optional(),
+      replaceAll: z.boolean().optional(),
+      deleteCharacterName: z.string().optional(),
+      characters: z
+        .array(
+          z.object({
+            name: z.string().min(1),
+            roleTag: z.string().optional(),
+            longTermPursuit: z.string().optional(),
+            shortTermGoal: z.string().optional(),
+            immediateWorryAndGrudge: z.string().optional(),
+            dailyNeedsAndCircle: z.string().optional(),
+            knowledgeAndBlindSpots: z.string().optional(),
+            unexpectedVariable: z.string().optional(),
+            locked: z.boolean().optional(),
+          }),
+        )
+        .optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ conversationId, replaceAll, deleteCharacterName, characters }) => {
+    const config = storage.getConfig();
+    const targetConvId = resolvePanelConversationId(conversationId) || DEFAULT_SESSION_ID;
+    const storyKey = getActiveStoryKey(config, targetConvId);
+    const floors = storyLog.countTurns(storyKey);
+    const dirBase = ensureDirectorState(storage.getStoryDirectorState(storyKey), floors);
+
+    if (deleteCharacterName?.trim()) {
+      const targetNorm = deleteCharacterName.trim().toLowerCase();
+      dirBase.characterMatrix = (dirBase.characterMatrix ?? []).filter(
+        (c) => c.name.trim().toLowerCase() !== targetNorm,
+      );
+    } else if (characters) {
+      dirBase.characterMatrix = mergeCharacterMatrix(dirBase.characterMatrix, characters, floors, {
+        fromUserUi: true,
+        replaceAll: Boolean(replaceAll),
+      });
+    }
+    dirBase.updatedAt = new Date().toISOString();
+    storage.saveStoryDirectorState(storyKey, dirBase);
+
+    return {
+      content: [{ type: 'text', text: 'character matrix updated' }],
+      structuredContent: {
+        ok: true,
+        characterMatrix: dirBase.characterMatrix ?? [],
+      },
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_update_phased_plan',
+  {
+    title: 'Save or Mutate Underlying Phased Stage Blueprint',
+    description: 'Persists edits to the per-playthrough Phased Stage Blueprint (masterObjective, stages, beats, active stage, or clear).',
+    inputSchema: {
+      conversationId: z.string().optional(),
+      clear: z.boolean().optional(),
+      phasedPlan: z
+        .object({
+          masterObjective: z.string().min(1),
+          chosenRouteLabel: z.string().optional(),
+          stopOnCriticalDice: z.boolean().optional(),
+          originMode: z.enum(['from_scratch', 'canon_fork']).optional(),
+          canonSeriesId: z.string().optional(),
+          forkVolumeIndex: z.number().int().min(0).optional(),
+          forkChapterIndex: z.number().int().min(0).optional(),
+          includeForwardRadar: z.boolean().optional(),
+          targetMinChars: z.number().int().min(500).max(15000).optional(),
+          targetMaxChars: z.number().int().min(800).max(20000).optional(),
+          styleGuidance: z.string().optional(),
+          stages: z.array(
+            z.object({
+              stageId: z.string().optional(),
+              title: z.string().min(1),
+              objective: z.string().min(1),
+              targetChapters: z.number().int().min(1).max(8).optional(),
+              completedChapters: z.number().int().min(0).optional(),
+              status: z.enum(['pending', 'active', 'completed']).optional(),
+              chapterBeats: z.array(z.string()).optional(),
+            }),
+          ),
+        })
+        .optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ conversationId, clear, phasedPlan }) => {
+    const config = storage.getConfig();
+    const targetConvId = resolvePanelConversationId(conversationId) || DEFAULT_SESSION_ID;
+    const storyKey = getActiveStoryKey(config, targetConvId);
+    const floors = storyLog.countTurns(storyKey);
+    const dirBase = ensureDirectorState(storage.getStoryDirectorState(storyKey), floors);
+
+    if (clear) {
+      dirBase.phasedPlan = undefined;
+    } else if (phasedPlan) {
+      dirBase.phasedPlan = {
+        ...(dirBase.phasedPlan ?? {}),
+        ...phasedPlan,
+        stages: normalizePhasedStages(phasedPlan.stages),
+        updatedAt: new Date().toISOString(),
+      };
+    }
+    dirBase.updatedAt = new Date().toISOString();
+    storage.saveStoryDirectorState(storyKey, dirBase);
+
+    return {
+      content: [{ type: 'text', text: 'phased plan updated' }],
+      structuredContent: {
+        ok: true,
+        phasedPlan: dirBase.phasedPlan ?? null,
       },
     };
   },
