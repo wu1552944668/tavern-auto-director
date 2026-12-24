@@ -80,7 +80,8 @@ export function buildWriterTicketInjection(
                 : 'auto_writer'
               : 'writer';
     const label =
-      kind === 'forge'
+      ticket.taskLabel ||
+      (kind === 'forge'
         ? '🧪 工坊推演中'
         : kind === 'director'
           ? '🎬 导演分析中'
@@ -90,7 +91,7 @@ export function buildWriterTicketInjection(
               ? '📖 小说写作中'
               : kind === 'auto_writer'
                 ? '🎬 自动推进写作中'
-                : '✍️ 写手落笔中';
+                : '✍️ 写手落笔中');
     const prevStarted =
       pSess.activeTask && pSess.activeTask.phase !== 'done' && nowTs - pSess.activeTask.startedAt < 600_000
         ? pSess.activeTask.startedAt

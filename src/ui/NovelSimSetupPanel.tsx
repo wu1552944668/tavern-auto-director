@@ -9,6 +9,13 @@ import { callAppTool } from './app-rpc';
 import type { CanonSeriesSummaryItem } from './CanonShelfPanel';
 import { CharacterMatrixBoard } from './CharacterMatrixBoard';
 
+export interface DirectorDispatchOptions {
+  followUpMessage?: string;
+  displaySummary?: string;
+  taskLabel?: string;
+  followUpTaskLabel?: string;
+}
+
 interface NovelSimSetupPanelProps {
   app: App | null;
   windowConvId: string | null;
@@ -31,7 +38,7 @@ interface NovelSimSetupPanelProps {
   setWriterModel: (v: 'inherit' | 'flash_lite' | 'flash' | 'pro') => void;
   onMatrixUpdated: (next: CharacterNodeState[]) => void;
   onPhasedPlanUpdated: (next: StoryPhasedPlan | null) => void;
-  onDispatchDirectorPrompt?: (promptText: string) => Promise<void>;
+  onDispatchDirectorPrompt?: (promptText: string, opts?: DirectorDispatchOptions) => Promise<void>;
   onSwitchToDirectorChat?: () => void;
   onStarted: () => Promise<void>;
   onExportNovel?: (format: 'epub' | 'html') => void;
@@ -82,6 +89,8 @@ export function NovelSimSetupPanel({
   const [weaveCriticalDice, setWeaveCriticalDice] = useState<boolean>(
     phasedPlan?.stopOnCriticalDice === undefined ? true : !phasedPlan.stopOnCriticalDice,
   );
+  const [pauseAfterCharStep, setPauseAfterCharStep] = useState<boolean>(false);
+  const [showInlineMatrixDrawer, setShowInlineMatrixDrawer] = useState<boolean>(false);
 
   // Stage editor state
   const [editingStageId, setEditingStageId] = useState<string | null>(null);
@@ -129,35 +138,82 @@ export function NovelSimSetupPanel({
     onPhasedPlanUpdated(sc?.phasedPlan ?? null);
   }
 
-  function handleCoCreateMasterAndStages() {
-    if (!onDispatchDirectorPrompt) return;
+  function buildStep1CharacterOnlyPrompt(): string {
+    const canonReadNote =
+      originMode === 'canon_fork' && selectedSeries
+        ? `（请先调用 canon_read 核对该分叉章节及前后暗线事实！）`
+        : '';
+    return [
+      `【后台第 1 次独立调用：专心锚定当前节点全员独立生活状态卡（物理禁止构思后续剧情！）】`,
+      `- 起点基准：${forkContextHint}${canonReadNote}`,
+      '本步严禁构思后续剧情大纲、路线分支或阶段！请将 100% 算力用于深挖当前节点在场及场外关联核心人物的真实底盘（去 {{user}} 中心化，绝不把角色捏成配合剧情的工具人；若有久未出场角色同步按时间流逝推进场外时钟）：',
+      '1. 为每位核心角色建立/校准分层状态（长线追求 / 短期目的 / 眼下烦恼与情绪疙瘩 / 日常需求与自有圈子 / 认知视角与盲区 / 人际张力与对人态度 / 突遭意外）；',
+      '2. 将完整的全员状态卡填入 `director_commit_reply` 的 `suggestedCharacterMatrix` 直接写入底层账本，并在 `reply` 中简明总结各人物此刻的真实利益交集与暗藏摩擦点。',
+    ].join('\n');
+  }
+
+  function buildStep2PlotBlueprintPrompt(): string {
     const seedIdea = direction.trim()
       ? `我的初步念头/引子：${direction.trim()}`
-      : '我还没有锁死单一方向，请根据人物各自的长短线追求与矛盾自然碰撞出最有张力的主线方向。';
-    const prompt = [
-      `【第二步：基于底层全员 6 层状态矩阵，共创全卷总主轴、3~5 种可能性与「近细远粗」阶段蓝图】`,
-      `- 起点基准：${forkContextHint}${originMode === 'canon_fork' && selectedSeries ? `（请先调用 canon_read 核对该分叉章节及前后暗线！）` : ''}`,
+      : '我未预设固定套路，请纯粹顺着各角色各自的长短线追求、日常圈子与人际张力自然碰撞出最有张力的主线方向。';
+    return [
+      `【后台第 2 次独立调用：基于已锁死的人物生活状态卡，碰撞多路线与「近细远粗」阶段蓝图】`,
+      `- 起点基准：${forkContextHint}`,
       `- ${seedIdea}`,
-      '请严格以当前已建立的《全员 6 层状态矩阵》为根基（顺因推果，严禁剧情大手强扭角色顺从或围着 user 转），完成以下规划并通过 `director_commit_reply` 提交：',
+      '请严格以上下文刚刚落盘的《全员分层状态矩阵》为不可篡改的硬前提（顺因推果，严禁反向篡改角色目的去迎合套路），通过 `director_commit_reply` 提交：',
       '1. 在 `reply` 与 `suggestedBranches` 中给出 **3~5 条差异化全卷大方向可能性**（每条写明推荐目的、核心看点/情感或背德张力收益、潜在风险与代价）；',
-      '2. 挑选最契合的一条（或融合最优主轴）填入 `suggestedPhasedPlan`（拆为 **3~4 个阶段/幕**，每阶段默认 `targetChapters: 3`）：',
-      '   - **近细远粗铁律**：仅在 **第 1 阶段** 展开 `2~3` 条具体的「处境 + 各方动机碰撞式」`chapterBeats`（允许包含无 {{user}} 在场的角色独立生活/朋友圈视角，绝不预先写死谁妥协听谁的！），并同步生成 4~6 条贴合第 1 阶段的 `suggestedEventPool` 跑团变数；',
-      '   - **第 2~4 远期阶段**：只写 1~2 句阶段碰撞里程碑 `objective`，`chapterBeats` 保持留空 `[]`，留待第 1 阶段跑团骰子与人物状态结算后再动态展开！',
+      '2. 将最优主轴拆为 **3~4 个阶段/幕**（每幕默认 `targetChapters: 3`）填入 `suggestedPhasedPlan`：',
+      '   - **近细远粗铁律**：仅在 **第 1 阶段** 展开 `2~3` 条具体的「处境 + 各方动机碰撞式」`chapterBeats`（允许切入无 {{user}} 在场的角色独立生活/朋友圈视角，绝不预先写死谁妥协顺从谁！），并附上 4~6 条贴合第 1 阶段的 `suggestedEventPool` 跑团变数；',
+      '   - **第 2~4 远期阶段**：只写 1~2 句阶段碰撞里程碑 `objective`，`chapterBeats` 留空 `[]`，留待第 1 阶段跑团骰子与每层人物状态更新后再动态展开！',
     ].join('\n');
-    void onDispatchDirectorPrompt(prompt);
+  }
+
+  function handleCoCreateMasterAndStages(onlyStep2 = false) {
+    if (!onDispatchDirectorPrompt) return;
+    if (onlyStep2) {
+      void onDispatchDirectorPrompt(buildStep2PlotBlueprintPrompt(), {
+        displaySummary: `🎬 基于已确认的全员状态卡（${characterMatrix.length}人），生成多路线与近细远粗阶段蓝图`,
+        taskLabel: '② 正在碰撞多路线与阶段蓝图…',
+      });
+      onSwitchToDirectorChat?.();
+      return;
+    }
+    if (pauseAfterCharStep) {
+      setShowInlineMatrixDrawer(true);
+      void onDispatchDirectorPrompt(buildStep1CharacterOnlyPrompt(), {
+        displaySummary: '👥 先独立定盘当前节点全员生活状态卡（定完暂停供过目微调）',
+        taskLabel: '① 正在锚定全员生活状态…',
+      });
+      return;
+    }
+    void onDispatchDirectorPrompt(buildStep1CharacterOnlyPrompt(), {
+      followUpMessage: buildStep2PlotBlueprintPrompt(),
+      displaySummary: `🎬 两步人物驱动规划：① 锚定全员生活状态 → ② 碰撞全卷多路线与分阶段跑团蓝图${direction.trim() ? `（引子：${direction.trim()}）` : ''}`,
+      taskLabel: '① 正在锚定全员生活状态…',
+      followUpTaskLabel: '② 正在碰撞多路线与阶段蓝图…',
+    });
     onSwitchToDirectorChat?.();
   }
 
   function handleExpandNextStageViaDirector(stage: PhasedStageItem) {
     if (!onDispatchDirectorPrompt || !phasedPlan) return;
-    const prompt = [
-      `【阶段停靠复盘 → 动态展开第 ${stage.stageIndex} 幕《${stage.title}》碰撞细纲】`,
-      `- 全卷主轴：${phasedPlan.masterObjective}`,
-      `- 上一阶段刚刚跑完，请结合最新楼层里**跑团骰子实际引发的蝴蝶效应**与各角色的自主行动：`,
-      `1. 先检查并更新全员分层状态卡（谁的短期目的受阻或推进了？谁攒了新的小脾气或解开了旧疙瘩？谁的认知盲区被打破了？人际张力有何新摩擦？**对本幕未登场的已建档角色，同步按流逝时间把她们的场外生活时钟往前推进一格**），填入 \`suggestedCharacterMatrix\`；`,
-      `2. 基于最新人物状态，动态修正后续阶段走向（如有必要可调整远期目标），并为当前激活的 **第 ${stage.stageIndex} 幕《${stage.title}》**（原定焦点：${stage.objective}）展开 \`${stage.targetChapters}\` 章具体的「处境 + 动机碰撞式」\`chapterBeats\`（绝不强扭顺从，保留角色日常圈子与多视角呼吸感），连同完整 \`stages\` 填入 \`suggestedPhasedPlan\`，并刷新本幕专属 \`suggestedEventPool\`！`,
+    const step1Settle = [
+      `【阶段停靠 · 第 1 次独立调用：结算上一幕蝴蝶效应与推进场外角色时钟（本步禁排章纲！）】`,
+      `- 上一幕刚刚跑完，请结合最新楼层里**跑团骰子实际引发的变数**与已流逝的剧情时间：`,
+      `1. 全面校准全员状态卡（谁的短期目的受阻或达成了？谁攒了新脾气或真正解开了旧疙瘩？谁的认知盲区被打破了？人际张力有何新变化？**对上一幕未出场的已建档角色，按时间流逝把她们的场外生活时钟往前推进一格**）；`,
+      `2. 将最新全员状态卡填入 \`director_commit_reply\` 的 \`suggestedCharacterMatrix\` 写入底层账本，简要说明各角色最新处境。`,
     ].join('\n');
-    void onDispatchDirectorPrompt(prompt);
+    const step2Expand = [
+      `【阶段停靠 · 第 2 次独立调用：基于最新全员状态，动态展开第 ${stage.stageIndex} 幕《${stage.title}》碰撞细纲】`,
+      `- 全卷主轴：${phasedPlan.masterObjective}`,
+      `- 请严格基于刚刚校准落盘的《全员分层状态矩阵》，动态修正后续阶段走向（如有必要可调整远期里程碑），并为当前激活的 **第 ${stage.stageIndex} 幕《${stage.title}》**（原定焦点：${stage.objective}）展开 \`${stage.targetChapters}\` 章具体的「处境 + 动机碰撞式」\`chapterBeats\`（绝不强扭顺从，保留角色自有圈子与多视角切片），连同完整 \`stages\` 填入 \`suggestedPhasedPlan\`，并刷新本幕专属 \`suggestedEventPool\`！`,
+    ].join('\n');
+    void onDispatchDirectorPrompt(step1Settle, {
+      followUpMessage: step2Expand,
+      displaySummary: `🎬 阶段停靠两步复盘：① 结算人物状态与场外时钟 → ② 动态展开第 ${stage.stageIndex} 幕《${stage.title}》`,
+      taskLabel: `① 结算人物状态与场外时钟…`,
+      followUpTaskLabel: `② 展开第 ${stage.stageIndex} 幕碰撞细纲…`,
+    });
     onSwitchToDirectorChat?.();
   }
 
@@ -323,7 +379,7 @@ export function NovelSimSetupPanel({
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
       <div className="muted" style={{ fontSize: 11 }}>
-        <strong>两步人物驱动 · 分阶段跑团小说工作流</strong>：① 先锁定全员 6 层独立状态卡 → ② 基于人物长短线追求碰撞出总主轴与阶段（近细远粗） → ③ 按阶段（每幕 2~3 章）带跑团骰子推进，每幕结束自动停靠复盘、结算人物新状态！
+        <strong>分阶段跑团小说推演</strong>：点击下方「🎬 AI 共创大方向 & 拆分阶段蓝图」，后台会自动分<strong>两次独立调用</strong>串行完成（① 先专心定盘全员生活状态卡，禁凑剧情套路 → ② 再顺着人物追求碰撞总主轴与近细远粗阶段）；推进中每一章默认自动更新人物状态，每幕结束自动停靠复盘！
       </div>
 
       {/* 0. Origin Mode: From Scratch vs Canon Fork Node */}
@@ -427,22 +483,7 @@ export function NovelSimSetupPanel({
         </div>
       )}
 
-      {/* STEP 1: Underlying 6-Layer Character Node State Matrix */}
-      <CharacterMatrixBoard
-        app={app}
-        windowConvId={windowConvId}
-        characterMatrix={characterMatrix}
-        matrixGreetingStale={matrixGreetingStale}
-        canDispatchDirector={canDispatchDirector}
-        directorSending={directorSending}
-        forkContextHint={forkContextHint}
-        compact
-        onMatrixUpdated={onMatrixUpdated}
-        onDispatchDirectorPrompt={onDispatchDirectorPrompt}
-        onStatusMsg={onStatusMsg}
-      />
-
-      {/* STEP 2: Co-Create Master Possibilities & Near-Fine/Far-Coarse Stage Blueprint */}
+      {/* Unified Master Possibilities & Near-Fine/Far-Coarse Stage Blueprint (runs 2 serial backend calls automatically) */}
       <div
         style={{
           padding: 8,
@@ -456,17 +497,33 @@ export function NovelSimSetupPanel({
       >
         <div className="row" style={{ flexWrap: 'wrap', gap: 6 }}>
           <strong style={{ fontSize: 12 }}>
-            🗺️ 第二步：全卷总主轴 & 分阶段跑团蓝图（近细远粗）
+            🗺️ 全卷总主轴 & 分阶段跑团蓝图（近细远粗）
           </strong>
-          <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', alignItems: 'center' }}>
             {onDispatchDirectorPrompt && (
               <button
                 type="button"
                 className="btn btn-xs btn-primary"
                 disabled={!canDispatchDirector || directorSending}
-                onClick={handleCoCreateMasterAndStages}
+                onClick={() => handleCoCreateMasterAndStages(false)}
+                title="后台自动串行发起两次独立调用：① 先专心考据定盘全员生活状态卡 → ② 再基于已落盘状态卡碰撞 3~5 条路线与近细远粗阶段蓝图"
               >
-                {directorSending ? '规划中…' : '🎬 AI 共创多路线 & 拆分阶段蓝图'}
+                {directorSending
+                  ? '后台两步规划中…'
+                  : pauseAfterCharStep
+                    ? '👥 先定盘全员状态卡'
+                    : '🎬 AI 共创大方向 & 拆分阶段蓝图'}
+              </button>
+            )}
+            {onDispatchDirectorPrompt && pauseAfterCharStep && characterMatrix.length > 0 && (
+              <button
+                type="button"
+                className="btn btn-xs btn-primary"
+                disabled={!canDispatchDirector || directorSending}
+                onClick={() => handleCoCreateMasterAndStages(true)}
+                title="人物状态已确认，执行第 2 次调用碰撞路线与阶段蓝图"
+              >
+                ▶ 继续碰撞阶段蓝图
               </button>
             )}
             <button
@@ -516,7 +573,7 @@ export function NovelSimSetupPanel({
         <input
           className="input"
           style={{ fontSize: 11.5, padding: '4px 6px' }}
-          placeholder="初步念头 / 全卷总主轴（可留空直接点上方「🎬 AI 共创多路线 & 拆分阶段蓝图」，或在此输入你想看的核心冲突）"
+          placeholder="初步念头 / 全卷总主轴（可留空直接点上方「🎬 AI 共创大方向 & 拆分阶段蓝图」，或在此输入你想看的核心冲突）"
           value={phasedPlan ? phasedPlan.masterObjective : direction}
           onChange={(e) => {
             setDirection(e.target.value);
@@ -529,9 +586,46 @@ export function NovelSimSetupPanel({
           }}
         />
 
+        <div className="row" style={{ flexWrap: 'wrap', gap: 8, fontSize: 10.5 }}>
+          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, cursor: 'pointer' }} className="muted">
+            <input
+              type="checkbox"
+              checked={pauseAfterCharStep}
+              onChange={(e) => setPauseAfterCharStep(e.target.checked)}
+            />
+            ⏸ 定完人物状态先暂停让我过目（默认不勾：后台自动串行跑完两次调用一气呵成）
+          </label>
+          <button
+            type="button"
+            className="btn btn-xs"
+            style={{ fontSize: 10, padding: '1px 6px' }}
+            onClick={() => setShowInlineMatrixDrawer((v) => !v)}
+          >
+            🧭 底层人物状态已自动同步（{characterMatrix.length} 人）{showInlineMatrixDrawer || matrixGreetingStale ? '▲ 收起' : '▼ 查看/微调'}
+          </button>
+        </div>
+
+        {(showInlineMatrixDrawer || matrixGreetingStale) && (
+          <CharacterMatrixBoard
+            app={app}
+            windowConvId={windowConvId}
+            characterMatrix={characterMatrix}
+            matrixGreetingStale={matrixGreetingStale}
+            canDispatchDirector={canDispatchDirector}
+            directorSending={directorSending}
+            forkContextHint={forkContextHint}
+            compact
+            onMatrixUpdated={onMatrixUpdated}
+            onDispatchDirectorPrompt={(p) =>
+              onDispatchDirectorPrompt ? onDispatchDirectorPrompt(p) : Promise.resolve()
+            }
+            onStatusMsg={onStatusMsg}
+          />
+        )}
+
         {stages.length === 0 ? (
           <div className="muted" style={{ fontSize: 11 }}>
-            建议先点上方第一步生成全员 6 层状态卡，再点 <strong>「🎬 AI 共创多路线 & 拆分阶段蓝图」</strong>：总编剧会给出 3~5 种可能性并自动拆出 3~4 个阶段（第 1 阶段含具体碰撞节拍与跑团事件池，远期阶段留白给骰子发挥）。
+            直接点击上方 <strong>「🎬 AI 共创大方向 & 拆分阶段蓝图」</strong> 即可：后台第 1 次调用先专心锚定人物生活状态卡，第 2 次调用自动碰撞出 3~5 种可能性并拆出 3~4 个阶段（第 1 阶段含具体碰撞节拍与跑团事件池，远期阶段留白给骰子发挥）。
           </div>
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>

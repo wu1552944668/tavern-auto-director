@@ -549,7 +549,9 @@ export function handlePreInvocation(
     );
     if (!hasFreshStagedInput && advisorTriggerMatch) {
       const ticketId = advisorTriggerMatch[1] || session.pendingDirectorAdvisorTicket;
+      const followUpTicketId = session.pendingDirectorAdvisorFollowUpTicket;
       session.pendingDirectorAdvisorTicket = undefined;
+      session.pendingDirectorAdvisorFollowUpTicket = undefined;
       session.lastUserInputHash = inputHash;
       session.lastDispatchedUserStep = currentUserStepStamp ?? undefined;
       storage.saveSession(session);
@@ -557,6 +559,21 @@ export function handlePreInvocation(
         return {};
       }
       const modelTier = config.autoDirectorModel ?? 'inherit';
+      if (followUpTicketId) {
+        return {
+          injectSteps: [
+            {
+              systemMessage: {
+                systemMessage: [
+                  `[Gatekeeper · Two-Step Serial Director Router] Execute this two-call character-first planning pipeline strictly IN SERIAL (NEVER in parallel):`,
+                  `1. Call 1 (Character State Settlement ONLY): invoke_subagent(TypeName="director-advisor", Model="${modelTier}", Role="Character State Analyst", Prompt="开始 [turn:${ticketId}]，请专心考据并锚定当前节点全员独立生活状态卡（本步物理禁止构思后续剧情大纲或分支），通过 director_commit_reply 提交 suggestedCharacterMatrix。"). Wait for Call 1 to complete, then immediately call manage_subagents(Action="kill") on Call 1's subagent.`,
+                  `2. Call 2 (Motivation Collision & Phased Blueprint): ONLY AFTER Call 1 has finished and been killed, call invoke_subagent(TypeName="director-advisor", Model="${modelTier}", Role="Phased Plot Director", Prompt="开始 [turn:${followUpTicketId}]，请严格基于刚刚落盘的底层全员生活状态卡作为不可篡改的前提，碰撞推导多路线可能性与近细远粗阶段蓝图，通过 director_commit_reply 提交。"). Wait for Call 2 to complete, call manage_subagents(Action="kill"), and reply with ONLY: 🎬 两步人物驱动规划已送达侧边栏.`,
+                ].join('\n'),
+              },
+            },
+          ],
+        };
+      }
       return {
         injectSteps: [
           {

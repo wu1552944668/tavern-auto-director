@@ -449,7 +449,7 @@ export function AppView() {
   const [toolbarMenu, setToolbarMenu] = useState<'none' | 'slots' | 'jump'>('none');
   const [jumpFloorInput, setJumpFloorInput] = useState<string>('');
   const [highlightedFloor, setHighlightedFloor] = useState<number | null>(null);
-  const [directorTab, setDirectorTab] = useState<'cruise' | 'novel' | 'matrix' | 'chat'>('cruise');
+  const [directorTab, setDirectorTab] = useState<'cruise' | 'novel' | 'chat'>('cruise');
   const [rewritingTurnId, setRewritingTurnId] = useState<string | null>(null);
   const [rewriteNoteDraft, setRewriteNoteDraft] = useState<string>('');
   const [rewriteSending, setRewriteSending] = useState<boolean>(false);
@@ -814,7 +814,10 @@ export function AppView() {
           const sc = bootRes?.structuredContent as BootstrapData | undefined;
           if (!cancelled && sc && sc.config) {
             setData(sc);
-            if (hasDirectorChatChange) {
+            if (
+              hasDirectorChatChange &&
+              !(sc.activeTask?.kind === 'director' && sc.activeTask.phase !== 'done')
+            ) {
               setDirectorSending(false);
             }
             if (hasNewFloor) {
@@ -1045,20 +1048,36 @@ export function AppView() {
     };
   }, [imEnabled, imInboundMode]);
 
-  async function dispatchDirectorAdvisorPrompt(promptText: string) {
+  async function dispatchDirectorAdvisorPrompt(
+    promptText: string,
+    opts?: {
+      followUpMessage?: string;
+      displaySummary?: string;
+      taskLabel?: string;
+      followUpTaskLabel?: string;
+    },
+  ) {
     const app = appRef.current;
     if (!app || !canMessage || directorSending || !promptText.trim()) return;
     setDirectorSending(true);
     const res = (await callTool('story_app_stage_director_chat', {
       message: promptText.trim(),
-    })) as (BootstrapData & { directorTicket?: string }) | undefined;
+      ...(opts?.followUpMessage?.trim() ? { followUpMessage: opts.followUpMessage.trim() } : {}),
+      ...(opts?.displaySummary?.trim() ? { displaySummary: opts.displaySummary.trim() } : {}),
+      ...(opts?.taskLabel?.trim() ? { taskLabel: opts.taskLabel.trim() } : {}),
+      ...(opts?.followUpTaskLabel?.trim() ? { followUpTaskLabel: opts.followUpTaskLabel.trim() } : {}),
+    })) as (BootstrapData & { directorTicket?: string; followUpDirectorTicket?: string }) | undefined;
     const ticket = res?.directorTicket;
     if (ticket) {
       await app.sendMessage({
         role: 'user',
         content: [{ type: 'text', text: '[Gatekeeper] 派发已就绪的导演参谋' }],
       } as Parameters<App['sendMessage']>[0]);
-      setStatusMsg('🎬 已唤醒全上下文导演参谋，推演结果将自动同步至底层状态矩阵与本面板…');
+      setStatusMsg(
+        opts?.followUpMessage
+          ? '🎬 已启动后台两次串行调用：① 先定盘全员生活状态 → ② 再碰撞路线与阶段蓝图…'
+          : '🎬 已唤醒全上下文导演参谋，推演结果将自动同步至本面板…',
+      );
     } else {
       setDirectorSending(false);
     }
@@ -2539,13 +2558,6 @@ export function AppView() {
                   <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                     <span style={{ fontWeight: 600, color: '#c7d2fe' }}>🎬 导演控制台</span>
                     <button
-                      className={`btn btn-xs ${directorTab === 'matrix' ? 'btn-primary' : ''}`}
-                      onClick={() => setDirectorTab('matrix')}
-                      title="查看与编辑底层全员 6 层节点状态卡（普通 RP / 定时导演 / 自动推进 / 小说推演共用）"
-                    >
-                      🧭 全员状态{(data.characterMatrix?.length ?? 0) > 0 ? ` (${data.characterMatrix!.length})` : ''}
-                    </button>
-                    <button
                       className={`btn btn-xs ${directorTab === 'cruise' ? 'btn-primary' : ''}`}
                       onClick={() => setDirectorTab('cruise')}
                     >
@@ -2574,9 +2586,22 @@ export function AppView() {
                     <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
                       {[
                         {
-                          label: '👥 推演全员6层状态卡',
+                          label: '🧭 讨论下一步走向',
                           prompt:
-                            '请紧扣当前定格现场与世界书设定，为当前在场及场外关联的所有核心人物推演 6 层独立状态卡（长线追求 / 短期目的 / 眼下烦恼与情绪疙瘩 / 日常需求与自有圈子 / 认知视角与盲区 / 突遭意外，去 user 中心化，严禁工具人），并通过 suggestedCharacterMatrix 直接同步到底层引擎！',
+                            '请严格从前一幕末尾（或第 #0 楼开场白）的现场与底层《角色分层状态卡》出发按五步法分析：① 讲明白当前定格现状与处境；② 在场及关联主要人物此刻的长短线目的、未消化的情绪疙瘩、自有日常圈子、人际张力与知识边界，以及她们接下来基于自身利益最可能主动采取的行动（若有变动或场外角色时钟推进，请同步填入 suggestedCharacterMatrix）；③ 给出 4~6 个差异化剧情分支（每个写清【推荐目的】【潜在好处】与【代价/后果】，同步完整填入 suggestedBranches）；④ 询问我对哪个方向感兴趣或想怎么微调。',
+                        },
+                        {
+                          label: '📖 共创分阶段小说蓝图',
+                          prompt:
+                            '【后台第 1 次独立调用：专心锚定当前节点全员独立生活状态卡（物理禁止构思后续剧情！）】请紧扣当前现场（或 #0 楼开场白/原著书架）与世界书设定，深挖所有在场及关联核心人物的分层状态（长线追求 / 短期目的 / 眼下烦恼与情绪疙瘩 / 日常需求与自有圈子 / 认知视角与盲区 / 人际张力与对人态度），填入 suggestedCharacterMatrix 写入底层账本！',
+                          opts: {
+                            followUpMessage:
+                              '【后台第 2 次独立调用：基于已锁死的人物生活状态卡，碰撞多路线与「近细远粗」阶段蓝图】请严格以上下文刚刚落盘的《全员分层状态矩阵》为硬前提：① 给出 3~5 条全卷大方向可能性（填入 suggestedBranches）；② 按「近细远粗」原则拆出 3~4 个阶段填入 suggestedPhasedPlan（仅第 1 阶段展开 2~3 章处境+动机碰撞节拍，远期阶段留空待骰子结算后再展开，并附上第 1 阶段专属 suggestedEventPool）！',
+                            displaySummary:
+                              '🎬 两步人物驱动规划：① 先独立定盘全员生活状态卡 → ② 再碰撞全卷多路线与分阶段跑团蓝图',
+                            taskLabel: '① 正在锚定全员生活状态…',
+                            followUpTaskLabel: '② 正在碰撞多路线与阶段蓝图…',
+                          },
                         },
                         {
                           label: '🎲 生成专属事件池',
@@ -2584,43 +2609,16 @@ export function AppView() {
                             '请紧扣前一幕定格现场与当前世界书设定，生成 5 个自然衔接此刻处境与人物生活线的专属随机事件（涵盖暗流变数与意外契机，禁止脱离当前场景瞎编），并通过 suggestedEventPool 提交给我一键导入。',
                         },
                         {
-                          label: '🧭 讨论下一步走向',
+                          label: '🔍 伏笔与状态体检',
                           prompt:
-                            '请严格从前一幕末尾（或第 #0 楼开场白）的现场与底层《全员 6 层状态卡》出发按五步法分析：① 讲明白当前定格现状与处境；② 在场及关联主要人物此刻的长短线目的、未消化的情绪疙瘩、自有日常圈子与知识边界，以及她们接下来基于自身利益最可能主动采取的行动（若有变动请同步填入 suggestedCharacterMatrix）；③ 给出 4~6 个差异化剧情分支（每个写清【推荐目的】【潜在好处】与【代价/后果】，同步完整填入 suggestedBranches）；④ 询问我对哪个方向感兴趣或想怎么微调。',
-                        },
-                        {
-                          label: '📖 共创分阶段跑团小说蓝图',
-                          prompt:
-                            '我想开启【分阶段跑团小说模式】。请结合底层《全员 6 层状态矩阵》、角色卡、世界书与原著书架（如有可调用 canon_read 核对前后文）：① 给出 3~5 条全卷大方向可能性（填入 suggestedBranches）；② 按「近细远粗」原则拆出 3~4 个阶段填入 suggestedPhasedPlan（仅第 1 阶段展开 2~3 章处境+动机碰撞节拍，远期阶段留空待骰子结算后再展开，并附上第 1 阶段专属 suggestedEventPool）！',
-                        },
-                        {
-                          label: '🔍 伏笔与 MVU 体检',
-                          prompt:
-                            '请检查当前 MVU 状态变量、全员 6 层状态卡与近期楼层，列出尚未回收的伏笔、潜在逻辑风险以及各角色当前的信息差。',
+                            '请检查当前 MVU 状态变量、全员分层状态卡（含场外角色时钟是否需要推进）与近期楼层，列出尚未回收的伏笔、潜在逻辑风险以及各角色当前的信息差。',
                         },
                       ].map((q) => (
                         <button
                           key={q.label}
                           className="btn btn-xs"
                           disabled={!canMessage || directorSending}
-                          onClick={async () => {
-                            const app = appRef.current;
-                            if (!app) return;
-                            setDirectorSending(true);
-                            const res = (await callTool('story_app_stage_director_chat', {
-                              message: q.prompt,
-                            })) as (BootstrapData & { directorTicket?: string }) | undefined;
-                            const ticket = res?.directorTicket;
-                            if (ticket) {
-                              await app.sendMessage({
-                                role: 'user',
-                                content: [{ type: 'text', text: '[Gatekeeper] 派发已就绪的导演参谋' }],
-                              } as Parameters<App['sendMessage']>[0]);
-                              setStatusMsg('已唤醒全上下文对话导演，回复将自动送达本面板…');
-                            } else {
-                              setDirectorSending(false);
-                            }
-                          }}
+                          onClick={() => void dispatchDirectorAdvisorPrompt(q.prompt, q.opts)}
                         >
                           {q.label}
                         </button>
@@ -2913,22 +2911,6 @@ export function AppView() {
                       </button>
                     </div>
                   </div>
-                ) : directorTab === 'matrix' ? (
-                  <CharacterMatrixBoard
-                    app={appRef.current}
-                    windowConvId={windowConvIdRef.current}
-                    characterMatrix={data.characterMatrix ?? []}
-                    matrixGreetingStale={Boolean(data.matrixGreetingStale)}
-                    canDispatchDirector={canMessage}
-                    directorSending={directorSending}
-                    onMatrixUpdated={(next) =>
-                      setData((prev) =>
-                        prev ? { ...prev, characterMatrix: next, matrixGreetingStale: false } : prev,
-                      )
-                    }
-                    onDispatchDirectorPrompt={dispatchDirectorAdvisorPrompt}
-                    onStatusMsg={setStatusMsg}
-                  />
                 ) : directorTab === 'novel' ? (
                   <NovelSimSetupPanel
                     app={appRef.current}
@@ -5430,6 +5412,24 @@ export function AppView() {
                   </details>
                 </div>
               )}
+
+              <div className="card-box">
+                <CharacterMatrixBoard
+                  app={appRef.current}
+                  windowConvId={windowConvIdRef.current}
+                  characterMatrix={data.characterMatrix ?? []}
+                  matrixGreetingStale={Boolean(data.matrixGreetingStale)}
+                  canDispatchDirector={canMessage}
+                  directorSending={directorSending}
+                  onMatrixUpdated={(next) =>
+                    setData((prev) =>
+                      prev ? { ...prev, characterMatrix: next, matrixGreetingStale: false } : prev,
+                    )
+                  }
+                  onDispatchDirectorPrompt={(p) => dispatchDirectorAdvisorPrompt(p)}
+                  onStatusMsg={setStatusMsg}
+                />
+              </div>
 
               <div className="card-box">
                 <div className="row">

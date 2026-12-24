@@ -377,7 +377,11 @@ export function formatDirectorLedgerText(
   state: StoryDirectorState | null | undefined,
   matrixOpts?: CharacterMatrixFormatOptions,
 ): string {
-  if (!state) return '';
+  if (!state) {
+    return matrixOpts?.audience === 'writer'
+      ? formatCharacterMatrixPromptBlock(undefined, matrixOpts)
+      : '';
+  }
   const blocks: string[] = [];
 
   const matrixBlock = formatCharacterMatrixPromptBlock(state.characterMatrix, matrixOpts);
@@ -409,8 +413,7 @@ export function computeDirectorLedgerDeliveryDigests(
   state: StoryDirectorState | null | undefined,
   matrixOpts?: CharacterMatrixFormatOptions,
 ): Record<string, string> {
-  if (!state) return {};
-  return computeCharacterMatrixDeliveryDigests(state.characterMatrix, matrixOpts);
+  return computeCharacterMatrixDeliveryDigests(state?.characterMatrix, matrixOpts);
 }
 
 /**
@@ -423,7 +426,10 @@ export function formatDirectorLedgerDeltaText(
   matrixOpts: CharacterMatrixFormatOptions,
   prevDigests?: Record<string, string>,
 ): { text: string; nextDigests: Record<string, string> } {
-  if (!state) return { text: '', nextDigests: {} };
+  if (!state) {
+    const seedDelta = formatCharacterMatrixDeltaBlock(undefined, matrixOpts, prevDigests);
+    return { text: seedDelta.text, nextDigests: seedDelta.nextDigests };
+  }
   const blocks: string[] = [];
 
   const matrixDelta = formatCharacterMatrixDeltaBlock(state.characterMatrix, matrixOpts, prevDigests);

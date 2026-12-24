@@ -673,7 +673,7 @@ export class TavernStorage {
   }
 
   // --- One-Time Per-Turn Dispatch Tickets (`dispatches/<ticket>.json`) ---
-  private pruneExpiredDispatches(maxAgeMs = 300_000): DispatchTicket[] {
+  private pruneExpiredDispatches(maxAgeMs = 900_000): DispatchTicket[] {
     const dir = this.subPath('dispatches');
     if (!fs.existsSync(dir)) return [];
     const now = Date.now();
@@ -692,18 +692,24 @@ export class TavernStorage {
       }
       fresh.push(item);
     }
+    fresh.sort((a, b) => a.dispatchedAt - b.dispatchedAt);
     return fresh;
   }
 
-  createDispatchTicket(payload: Omit<DispatchTicket, 'ticket'>): DispatchTicket {
+  createDispatchTicket(
+    payload: Omit<DispatchTicket, 'ticket'>,
+    opts?: { preserveExistingForConversation?: boolean },
+  ): DispatchTicket {
     // Prune stale/duplicate tickets for the same conversation so a re-dispatched turn never leaves orphans
     const existing = this.pruneExpiredDispatches();
-    for (const item of existing) {
-      if (item.conversationId === payload.conversationId) {
-        try {
-          fs.unlinkSync(this.subPath('dispatches', `${safeId(item.ticket)}.json`));
-        } catch {
-          // ignore
+    if (!opts?.preserveExistingForConversation) {
+      for (const item of existing) {
+        if (item.conversationId === payload.conversationId) {
+          try {
+            fs.unlinkSync(this.subPath('dispatches', `${safeId(item.ticket)}.json`));
+          } catch {
+            // ignore
+          }
         }
       }
     }
@@ -713,7 +719,7 @@ export class TavernStorage {
     return record;
   }
 
-  claimDispatchTicket(ticketId: string, maxAgeMs = 300_000): DispatchTicket | null {
+  claimDispatchTicket(ticketId: string, maxAgeMs = 900_000): DispatchTicket | null {
     const clean = ticketId.trim();
     if (!clean) return null;
     const p = this.subPath('dispatches', `${safeId(clean)}.json`);
@@ -736,7 +742,7 @@ export class TavernStorage {
    * claims a ticket ONLY when there is unambiguously a single fresh pending dispatch.
    * When 2+ windows have pending dispatches concurrently, returns null to avoid cross-window misrouting.
    */
-  claimSoleDispatchTicket(maxAgeMs = 300_000): DispatchTicket | null {
+  claimSoleDispatchTicket(maxAgeMs = 900_000): DispatchTicket | null {
     const fresh = this.pruneExpiredDispatches(maxAgeMs);
     if (fresh.length !== 1) return null;
     return this.claimDispatchTicket(fresh[0].ticket, maxAgeMs);
@@ -746,7 +752,7 @@ export class TavernStorage {
    * Claims the fresh dispatch ticket belonging to a specific parent `conversationId`
    * (e.g. verified from AGY's host-injected `sender=<parentConvId>` in subagent transcript step 0).
    */
-  claimDispatchByConversation(parentConversationId: string, maxAgeMs = 300_000): DispatchTicket | null {
+  claimDispatchByConversation(parentConversationId: string, maxAgeMs = 900_000): DispatchTicket | null {
     const clean = parentConversationId.trim();
     if (!clean) return null;
     const fresh = this.pruneExpiredDispatches(maxAgeMs);
@@ -755,7 +761,7 @@ export class TavernStorage {
     return this.claimDispatchTicket(match.ticket, maxAgeMs);
   }
 
-  hasPendingDispatchForConversation(conversationId: string, maxAgeMs = 300_000): boolean {
+  hasPendingDispatchForConversation(conversationId: string, maxAgeMs = 900_000): boolean {
     const fresh = this.pruneExpiredDispatches(maxAgeMs);
     return fresh.some((item) => item.conversationId === conversationId);
   }

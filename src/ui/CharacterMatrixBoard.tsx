@@ -258,18 +258,18 @@ export function CharacterMatrixBoard({
     >
       <div className="row" style={{ flexWrap: 'wrap', gap: 6 }}>
         <strong style={{ fontSize: 12 }}>
-          🧭 底层全员分层状态矩阵（{characterMatrix.length} 人 · 普通 RP / 定时导演 / 小说推演共用）
+          🧭 角色分层状态卡（{characterMatrix.length} 人 · 每层落笔默认自动建卡与同步）
         </strong>
         <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
           {onDispatchDirectorPrompt && (
             <button
               type="button"
-              className="btn btn-xs btn-primary"
+              className="btn btn-xs"
               disabled={!canDispatchDirector || directorSending}
               onClick={handleInferMatrixViaDirector}
-              title="让全上下文导演根据当前现场、世界书与分叉节点自动推演/刷新所有核心人物的 6 层独立状态卡"
+              title="让全上下文导演根据当前现场、世界书与分叉节点校准所有核心人物的独立生活状态卡"
             >
-              {directorSending ? '推演中…' : '👥 第一步：AI 推演/刷新全员状态卡'}
+              {directorSending ? '推演中…' : '🔄 AI 校准全员状态'}
             </button>
           )}
           <button
@@ -326,7 +326,7 @@ export function CharacterMatrixBoard({
 
       {characterMatrix.length === 0 && !addingNew ? (
         <div className="muted" style={{ fontSize: 11 }}>
-          尚未建立当前周目的人物状态矩阵。点击上方 <strong>「👥 第一步：AI 推演/刷新全员状态卡」</strong>（或手动添加），即可在底层锁死每个角色的长线追求、短期目的、情绪疙瘩、自有朋友圈与认知盲区，彻底杜绝工具人与无脑媚 user。
+          当前尚未跑楼建卡：从第 <strong>#1 楼</strong>落笔起，系统每层会默认自动为在场核心角色建卡并增量更新（退楼自动回退）；启动分阶段小说规划时也会在后台第 1 次调用自动定盘全员状态。你也可随时手动添加或点上方按钮提前校准。
         </div>
       ) : (
         <div

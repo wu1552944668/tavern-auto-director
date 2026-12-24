@@ -2275,14 +2275,26 @@ server.registerTool(
     };
 
     session.directorChat = [...(session.directorChat ?? []), msg].slice(-60);
-    session.activeTask = {
-      kind: 'director',
-      phase: 'done',
-      label: '✓ 导演回复已送达',
-      startedAt: session.activeTask?.startedAt ?? Date.now(),
-      updatedAt: Date.now(),
-      committedChars: args.reply.trim().length,
-    };
+    const remainingPipelineSteps = Math.max(0, (session.directorPipelinePendingSteps ?? 1) - 1);
+    session.directorPipelinePendingSteps = remainingPipelineSteps;
+    session.activeTask =
+      remainingPipelineSteps > 0
+        ? {
+            kind: 'director',
+            phase: 'running',
+            label: '✓ ① 人物状态已定盘 → ⏳ ② 正在碰撞阶段蓝图…',
+            startedAt: session.activeTask?.startedAt ?? Date.now(),
+            updatedAt: Date.now(),
+            committedChars: args.reply.trim().length,
+          }
+        : {
+            kind: 'director',
+            phase: 'done',
+            label: '✓ 导演回复已送达',
+            startedAt: session.activeTask?.startedAt ?? Date.now(),
+            updatedAt: Date.now(),
+            committedChars: args.reply.trim().length,
+          };
     storage.saveSession(session);
 
     return {
@@ -5502,16 +5514,27 @@ registerAppAction(
 registerAppAction(
   'story_app_stage_director_chat',
   {
-    title: 'Stage Interactive Director Console Query',
+    title: 'Stage Interactive Director Console Query (Single or Two-Call Serial Pipeline)',
     description:
-      'Saves the user query privately into the side-pane Director Console history and issues a read-only `director_advisor` DispatchTicket so the main Gatekeeper only sees a minimal trigger token.',
+      'Saves the user query privately into the side-pane Director Console history and issues one (or two serial) read-only `director_advisor` DispatchTickets so the main Gatekeeper only sees a minimal trigger token.',
     inputSchema: {
       conversationId: z.string().optional(),
       message: z.string().min(1),
+      followUpMessage: z.string().optional(),
+      displaySummary: z.string().optional(),
+      taskLabel: z.string().optional(),
+      followUpTaskLabel: z.string().optional(),
     },
     _meta: APP_ONLY_META,
   },
-  async ({ conversationId, message }) => {
+  async ({
+    conversationId,
+    message,
+    followUpMessage,
+    displaySummary,
+    taskLabel,
+    followUpTaskLabel,
+  }) => {
     const config = storage.getConfig();
     const targetConvId = (conversationId && conversationId.trim()) || DEFAULT_SESSION_ID;
     const activeCtx = storage.resolveActiveContext(targetConvId, config);
@@ -5528,15 +5551,17 @@ registerAppAction(
         ? storage.getSession(targetConvId)
         : storage.getSession(DEFAULT_SESSION_ID);
 
+    const hasFollowUp = Boolean(followUpMessage && followUpMessage.trim());
     const userMsg = {
       id: `dmsg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       role: 'user' as const,
-      content: message.trim(),
+      content: (displaySummary && displaySummary.trim()) || message.trim(),
       createdAt: new Date().toISOString(),
     };
     session.directorChat = [...(session.directorChat ?? []), userMsg].slice(-60);
     storage.saveSession(session);
 
+    const nowTs = Date.now();
     const ticket = storage.createDispatchTicket({
       ticketKind: 'director_advisor',
       conversationId: targetConvId,
@@ -5544,16 +5569,37 @@ registerAppAction(
       slotId: activeCtx.slotId || 'default',
       presetId: activeCtx.presetId ?? null,
       input: message.trim(),
-      dispatchedAt: Date.now(),
+      dispatchedAt: nowTs,
+      taskLabel: taskLabel?.trim() || (hasFollowUp ? '① 正在锚定全员生活状态…' : undefined),
     });
 
+    let followUpTicketId: string | undefined;
+    if (hasFollowUp) {
+      const followUpTicket = storage.createDispatchTicket(
+        {
+          ticketKind: 'director_advisor',
+          conversationId: targetConvId,
+          cardId: card.id,
+          slotId: activeCtx.slotId || 'default',
+          presetId: activeCtx.presetId ?? null,
+          input: followUpMessage!.trim(),
+          dispatchedAt: nowTs + 1,
+          taskLabel: followUpTaskLabel?.trim() || '② 正在碰撞多路线与阶段蓝图…',
+        },
+        { preserveExistingForConversation: true },
+      );
+      followUpTicketId = followUpTicket.ticket;
+    }
+
     session.pendingDirectorAdvisorTicket = ticket.ticket;
+    session.pendingDirectorAdvisorFollowUpTicket = followUpTicketId;
+    session.directorPipelinePendingSteps = hasFollowUp ? 2 : 1;
     session.activeTask = {
       kind: 'director',
       phase: 'dispatched',
-      label: '⏳ 派发导演参谋…',
-      startedAt: Date.now(),
-      updatedAt: Date.now(),
+      label: hasFollowUp ? '⏳ ① 派发人物状态定盘…' : '⏳ 派发导演参谋…',
+      startedAt: nowTs,
+      updatedAt: nowTs,
     };
     storage.saveSession(session);
 
@@ -5562,6 +5608,7 @@ registerAppAction(
       structuredContent: {
         ...buildBootstrapPayload({ conversationId }),
         directorTicket: ticket.ticket,
+        ...(followUpTicketId ? { followUpDirectorTicket: followUpTicketId } : {}),
       },
     };
   },

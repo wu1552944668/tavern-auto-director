@@ -652,11 +652,38 @@ function renderFullCharacterCardLines(
   return cardLines.join('\n');
 }
 
+/**
+ * Emitted to `story-writer` on Floor #1 (or whenever `characterMatrix` is still empty `0 人`)
+ * so every playthrough automatically obeys the 4 character-agency laws and auto-creates initial
+ * state cards for on-screen characters on Floor #1 without any manual UI button click!
+ */
+export function buildAutoSeedCharacterAgencyAndContractBlock(): string {
+  return [
+    '[🧭 角色主体性、独立生活与逻辑硬锁（每层默认自动建卡与同步）]',
+    '落笔时必须 100% 遵守以下四条底层人物主体性铁律：',
+    '1. **去中心化独立圆心（严禁媚 {{user}} / 严禁工具人）**：每个角色都以自己的【长线追求】【短期目的】与【日常需求/自有圈子】为圆心运转，绝非围着 {{user}} 公转的附庸；不符合其自身目的或占用其既有约定的要求，默认按其真实性格敷衍、谈条件、推脱或拒绝，绝不说啥听啥。',
+    '2. **情绪惯性与小脾气硬锁**：委屈、烦躁、吃醋或戒备在未被具体行动真正解开前，**严禁隔轮/隔章自动清零原谅**，必须自然表现为冷脸、没耐心、夹枪带棒或耍小脾气。',
+    '3. **认知盲区与人际张力硬锁**：严格受限于每人的知情边界（严禁上帝全知配合演戏），在多角对手戏中贯彻真实人际张力。',
+    '4. **本层默认自动建卡结算**：当前周目尚未建立在场人物分层状态卡——请在全文最末尾（所有正文与 `<memory_summary>` 之后）为**本层实际在场/出场的核心人物**自动建立初始状态卡（系统会自动存入底层状态账本并从显示正文剥离；未出场角色无需建卡）：',
+    '<char_state_update>',
+    '[角色: 角色名]',
+    '长线追求: ...',
+    '短期目的: ...',
+    '眼下烦恼与情绪疙瘩: ...',
+    '日常需求与自有圈子: ...',
+    '认知视角与盲区: ...',
+    '人际张力与对人态度: ...',
+    '</char_state_update>',
+  ].join('\n');
+}
+
 export function formatCharacterMatrixPromptBlock(
   matrix: ReadonlyArray<CharacterNodeState> | undefined,
   opts?: CharacterMatrixFormatOptions,
 ): string {
-  if (!matrix || matrix.length === 0) return '';
+  if (!matrix || matrix.length === 0) {
+    return opts?.audience === 'writer' ? buildAutoSeedCharacterAgencyAndContractBlock() : '';
+  }
 
   const { active, offscreen } = classifyCharacterMatrixForWriter(matrix, opts);
   if (active.length === 0 && offscreen.length === 0) return '';
@@ -708,7 +735,9 @@ export function computeCharacterMatrixDeliveryDigests(
   matrix: ReadonlyArray<CharacterNodeState> | undefined,
   opts?: CharacterMatrixFormatOptions,
 ): Record<string, string> {
-  if (!matrix || matrix.length === 0) return {};
+  if (!matrix || matrix.length === 0) {
+    return opts?.audience === 'writer' ? { __seed_contract__: '1' } : {};
+  }
   const { active, offscreen } = classifyCharacterMatrixForWriter(matrix, opts);
   const digests: Record<string, string> = {};
   for (const c of active) {
@@ -736,7 +765,13 @@ export function formatCharacterMatrixDeltaBlock(
   prevDigests?: Record<string, string>,
 ): { text: string; nextDigests: Record<string, string> } {
   if (!matrix || matrix.length === 0) {
-    return { text: '', nextDigests: {} };
+    if (opts.audience === 'writer' && !prevDigests?.['__seed_contract__']) {
+      return {
+        text: buildAutoSeedCharacterAgencyAndContractBlock(),
+        nextDigests: { __seed_contract__: '1' },
+      };
+    }
+    return { text: '', nextDigests: prevDigests ?? {} };
   }
   if (!prevDigests || Object.keys(prevDigests).length === 0) {
     const full = formatCharacterMatrixPromptBlock(matrix, opts);

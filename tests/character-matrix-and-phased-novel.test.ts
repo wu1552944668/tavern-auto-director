@@ -26,6 +26,7 @@ import { exportNovelAsEpub } from '../src/core/epub-exporter.js';
 import { StoryLogStore, resolveStoryKey } from '../src/core/story-log.js';
 import { TavernStorage } from '../src/core/storage.js';
 import { buildWriterTicketInjection } from '../src/agy/hook-session-start.js';
+import { handlePreInvocation } from '../src/agy/hook-pre-invocation.js';
 import { buildTurnDelta, markTurnDeltaDelivered } from '../src/agy/turn-delta.js';
 
 const tempDirs: string[] = [];
@@ -986,5 +987,109 @@ describe('6-Layer Character Node Matrix & Phased Stage Blueprint (Underlying Eng
       params: { conversationId: 'conv_life', slotId: importedSlotId },
     });
     expect(storage.getStoryDirectorState(importedStoryKey)).toBeNull();
+
+    // 4. Verify Floor-#1 Zero-Config Auto-Seed Contract (0 人 -> automatic card creation on Floor #1)
+    // Create a brand-new empty slot (`0 人`, no director state file yet) and check writer ticket injection!
+    const newSlotRes = await client.callTool('story_app_call', {
+      action: 'story_app_new_chat_slot',
+      params: { conversationId: 'conv_life' },
+    });
+    const freshSlotId = newSlotRes.structured.activeChatSlot as string;
+    const freshStoryKey = resolveStoryKey('card_lifecycle', freshSlotId);
+    expect(storage.getStoryDirectorState(freshStoryKey)).toBeNull();
+
+    const freshTicket = storage.createDispatchTicket({
+      conversationId: 'conv_life',
+      cardId: 'card_lifecycle',
+      slotId: freshSlotId,
+      input: '推开第二音乐室的门',
+      dispatchedAt: Date.now(),
+    });
+    const freshWriterPrompt =
+      buildWriterTicketInjection(freshTicket, 'writer_fresh_slot', storage).injectSteps?.[0]
+        ?.systemMessage?.systemMessage ?? '';
+    expect(freshWriterPrompt).toContain('每层默认自动建卡与同步');
+    expect(freshWriterPrompt).toContain('<char_state_update>');
+
+    // 5. Verify Two-Call Serial Director Planning Pipeline (`story_app_stage_director_chat` with `followUpMessage`):
+    // Call 1 commits `characterMatrix` while keeping pipeline running -> Call 2 boots up AFTER Call 1 and automatically receives Call 1's committed `characterMatrix`!
+    const stageTwoCallRes = await client.callTool('story_app_call', {
+      action: 'story_app_stage_director_chat',
+      params: {
+        conversationId: 'conv_life',
+        message: '【Call 1】只锚定冬马和纱的生活状态卡，物理禁止构思剧情',
+        followUpMessage: '【Call 2】基于刚落盘的状态卡碰撞阶段蓝图',
+        displaySummary: '🎬 两步人物驱动规划',
+      },
+    });
+    const call1TicketId = stageTwoCallRes.structured.directorTicket as string;
+    const call2TicketId = stageTwoCallRes.structured.followUpDirectorTicket as string;
+    expect(call1TicketId).toBeTruthy();
+    expect(call2TicketId).toBeTruthy();
+    expect(call1TicketId).not.toBe(call2TicketId);
+
+    const gatekeeperHook = handlePreInvocation(
+      {
+        conversationId: 'conv_life',
+        lastUserInput: '[Gatekeeper] 派发已就绪的导演参谋',
+        invocationNum: 1,
+      },
+      storage,
+    );
+    const routerMsg = gatekeeperHook.injectSteps?.[0]?.systemMessage?.systemMessage ?? '';
+    expect(routerMsg).toContain('[Gatekeeper · Two-Step Serial Director Router]');
+    expect(routerMsg).toContain(`turn:${call1TicketId}`);
+    expect(routerMsg).toContain(`turn:${call2TicketId}`);
+
+    // Simulate Call 1 subagent starting & committing `suggestedCharacterMatrix`
+    const call1Ticket = storage.claimDispatchTicket(call1TicketId)!;
+    buildWriterTicketInjection(call1Ticket, 'sub_call_1', storage);
+    expect(storage.getSession('conv_life').activeTask?.label).toContain('①');
+
+    await client.callTool('director_commit_reply', {
+      conversationId: 'conv_life',
+      reply: '已完成第 1 步全员生活状态定盘。',
+      suggestedCharacterMatrix: [
+        {
+          name: '冬马和纱',
+          longTermPursuit: 'Call1独立考据出的维也纳钢琴家执念',
+          shortTermGoal: '独自留在第二音乐室加练肖邦练习曲',
+          immediateWorryAndGrudge: '害怕有人闯入打破平静',
+          dailyNeedsAndCircle: '母亲曜子的跨洋电话与乐谱手稿',
+          knowledgeAndBlindSpots: '不知道门外已经有人驻足倾听',
+          relationalStance: '孤高戒备下藏着渴望知音的脆弱',
+        },
+      ],
+    });
+    // Pipeline still has Step 2 pending -> `activeTask.phase` MUST stay 'running' so UI spinner doesn't drop early!
+    expect(storage.getSession('conv_life').activeTask?.phase).toBe('running');
+    expect(storage.getSession('conv_life').activeTask?.label).toContain('②');
+
+    // Simulate Call 2 subagent booting AFTER Call 1 -> MUST see Call 1's newly committed `characterMatrix`!
+    const call2Ticket = storage.claimDispatchTicket(call2TicketId)!;
+    const call2Prompt =
+      buildWriterTicketInjection(call2Ticket, 'sub_call_2', storage).injectSteps?.[0]?.systemMessage
+        ?.systemMessage ?? '';
+    expect(call2Prompt).toContain('Call1独立考据出的维也纳钢琴家执念');
+    expect(call2Prompt).toContain('孤高戒备下藏着渴望知音的脆弱');
+
+    await client.callTool('director_commit_reply', {
+      conversationId: 'conv_life',
+      reply: '已完成第 2 步多路线与分阶段蓝图碰撞。',
+      suggestedPhasedPlan: {
+        masterObjective: '第二音乐室的琴声试探与冬日合奏碰撞',
+        stages: [
+          {
+            title: '隔门琴声与试探',
+            objective: '各自执念在音乐室交汇',
+            targetChapters: 3,
+            status: 'active',
+            chapterBeats: ['第1章：放学后的肖邦练习曲与意外推门'],
+          },
+        ],
+      },
+    });
+    expect(storage.getSession('conv_life').activeTask?.phase).toBe('done');
+    expect(storage.getStoryDirectorState(freshStoryKey)?.phasedPlan?.stages).toHaveLength(1);
   }, 25_000);
 });

@@ -532,6 +532,8 @@ export interface DispatchTicket {
   presetId?: string | null;
   input: string;
   dispatchedAt: number;
+  /** Optional custom telemetry pill label shown in the side pane while this ticket executes */
+  taskLabel?: string;
   /** Optional Auto-Director metadata attached when staged via story_stage_auto_turn */
   autoTurnMeta?: AutoTurnMeta;
   /** Optional Forge Console task payload (kept strictly private from main chat) */
@@ -905,6 +907,10 @@ export interface SessionRuntime {
   customEventPool?: CustomRandomEvent[];
   /** Staged director_advisor ticket ID awaiting Gatekeeper dispatch (keeps ticket ID out of main chat user input) */
   pendingDirectorAdvisorTicket?: string;
+  /** Optional second serial `director_advisor` ticket ID for Two-Call Character-First -> Plot-Second planning */
+  pendingDirectorAdvisorFollowUpTicket?: string;
+  /** Remaining serial `director_advisor` steps in flight so UI spinner stays active across Call 1 -> Call 2 */
+  directorPipelinePendingSteps?: number;
   /** Isolated Side-Pane Forge Console conversation history (zero main-window NSFW leak) */
   forgeChat?: ForgeConsoleMessage[];
   /** Currently staged incremental patch from world-forge awaiting side-pane approval */
