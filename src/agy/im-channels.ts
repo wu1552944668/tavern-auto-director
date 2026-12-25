@@ -1827,3 +1827,100 @@ export async function answerTelegramCallbackQuery(
     // Best-effort ack
   }
 }
+
+export const DEFAULT_TELEGRAM_BOT_COMMANDS: Array<{ command: string; description: string }> = [
+  { command: 'menu', description: '🎛️ 打开手机全按钮总控台' },
+  { command: 'toc', description: '📋 楼层目录与自由跳楼' },
+  { command: 'recent', description: '📜 前情脉络提要与最新楼层' },
+  { command: 'cards', description: '🎭 角色卡列表（按钮一键切卡）' },
+  { command: 'slots', description: '💾 存档管理（切档/新建周目）' },
+  { command: 'mvu', description: '📊 查看当前 MVU 变量与状态' },
+  { command: 'matrix', description: '🧭 查看角色分层内心状态卡' },
+  { command: 'auto', description: '▶️ 自动推进（如 /auto 3）' },
+  { command: 'stop', description: '⏹️ 紧急暂停当前生成或自动推进' },
+  { command: 'rollback', description: '⏪ 撤回上一楼或退回指定楼层' },
+  { command: 'export', description: '📚 一键导出 EPUB 电子书' },
+  { command: 'windows', description: '🪟 查看或切换绑定的 RP 窗口' },
+  { command: 'help', description: '❓ 查看全部指令说明' },
+];
+
+export async function registerTelegramBotCommands(
+  config: ImBridgeConfig,
+  secrets: ImBridgeSecrets,
+  fetchImpl: typeof fetch = fetch,
+): Promise<boolean> {
+  const token = secrets.telegramBotToken?.trim();
+  if (!token) return false;
+  const baseCheck = resolveTelegramBaseUrl(config.telegram.apiBaseUrl);
+  if (!baseCheck.ok) return false;
+  try {
+    const res = await fetchImpl(`${baseCheck.baseUrl}/bot${token}/setMyCommands`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ commands: DEFAULT_TELEGRAM_BOT_COMMANDS }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    const body = (await res.json().catch(() => ({}))) as { ok?: boolean };
+    return Boolean(res.ok && body.ok === true);
+  } catch {
+    return false;
+  }
+}
+
+export async function sendTelegramTextChunksWithFinalKeyboard(
+  params: {
+    config: ImBridgeConfig;
+    secrets: ImBridgeSecrets;
+    chatId: string;
+    chunks: string[];
+    inlineKeyboard?: TelegramInlineButton[][];
+  },
+  fetchImpl: typeof fetch = fetch,
+): Promise<ImSendResult> {
+  const { config, secrets, chatId, chunks, inlineKeyboard } = params;
+  const nonEmptyChunks = chunks.map((c) => c.trim()).filter(Boolean);
+  if (nonEmptyChunks.length === 0) {
+    return { ok: false, chunksSent: 0, detail: '待发送内容为空' };
+  }
+  const token = secrets.telegramBotToken?.trim();
+  if (!token) {
+    return { ok: false, chunksSent: 0, detail: '未配置 Telegram Bot Token' };
+  }
+  const baseCheck = resolveTelegramBaseUrl(config.telegram.apiBaseUrl);
+  if (!baseCheck.ok) {
+    return { ok: false, chunksSent: 0, detail: `Telegram API 地址无效: ${baseCheck.reason}` };
+  }
+  const endpoint = `${baseCheck.baseUrl}/bot${token}/sendMessage`;
+  const hasKb = Boolean(inlineKeyboard && inlineKeyboard.length > 0);
+  let sent = 0;
+
+  for (let idx = 0; idx < nonEmptyChunks.length; idx++) {
+    const isLast = idx === nonEmptyChunks.length - 1;
+    const res = await fetchImpl(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        chat_id: chatId,
+        text: nonEmptyChunks[idx],
+        disable_web_page_preview: true,
+        ...(isLast && hasKb ? { reply_markup: { inline_keyboard: inlineKeyboard } } : {}),
+      }),
+      signal: AbortSignal.timeout(20_000),
+    });
+    const body = (await res.json().catch(() => ({}))) as { ok?: boolean; description?: string };
+    if (!res.ok || body.ok === false) {
+      return {
+        ok: false,
+        chunksSent: sent,
+        detail: `Telegram 发送失败 (第 ${sent + 1}/${nonEmptyChunks.length} 段): ${body.description || `HTTP ${res.status}`}`,
+      };
+    }
+    sent += 1;
+  }
+
+  return {
+    ok: true,
+    chunksSent: sent,
+    detail: `已发送至 Telegram (${chatId})，共 ${sent} 段`,
+  };
+}

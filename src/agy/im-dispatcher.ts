@@ -3,7 +3,11 @@ import {
   decodeAvatarDataUrl,
   resolveDiscordDisplayStyle,
 } from '../core/discord-formatter.js';
-import { formatImTurnOutput } from '../core/im-formatter.js';
+import {
+  formatImTurnOutput,
+  extractTurnOptions,
+  extractThinkingBlocks,
+} from '../core/im-formatter.js';
 import type { TavernStorage } from '../core/storage.js';
 import {
   resolveImBridgeConfig,
@@ -18,10 +22,13 @@ import {
 import {
   addDiscordReaction,
   ImInboundListener,
+  registerTelegramBotCommands,
   removeDiscordOwnReaction,
   sendDiscordOutboundPayloads,
   sendImTextChunks,
+  sendTelegramTextChunksWithFinalKeyboard,
   type ImSendResult,
+  type TelegramInlineButton,
 } from './im-channels.js';
 import {
   handleDiscordComponentInteraction,
@@ -160,19 +167,83 @@ export function stageImInboundTurn(
   nextFloorNumber: number,
 ): string {
   const shared = storage.getSession('default');
+  const boundConvId = shared.activeRpConversationId?.trim();
   const now = Date.now();
-  shared.stagedSidePaneInput = msg.text.trim();
-  shared.stagedSidePaneInputAt = now;
-  shared.stagedSubmissionId = undefined;
-  shared.lastTurnSource = 'im';
-  shared.lastTurnImTarget = {
+  const text = msg.text.trim();
+  const imTarget: ImTargetRef = {
     provider: msg.provider,
     chatId: msg.chatId,
     receiveIdType: msg.receiveIdType,
     replyToMessageId: msg.messageId,
   };
+
+  if (/^\[Auto-Director\]/i.test(text)) {
+    shared.stagedSidePaneInput = undefined;
+    shared.stagedSidePaneInputAt = undefined;
+    shared.lastTurnSource = 'im';
+    shared.lastTurnImTarget = imTarget;
+    storage.saveSession(shared);
+    if (boundConvId && boundConvId !== 'default') {
+      const boundSess = storage.getSession(boundConvId);
+      boundSess.stagedSidePaneInput = undefined;
+      boundSess.stagedSidePaneInputAt = undefined;
+      boundSess.lastTurnSource = 'im';
+      boundSess.lastTurnImTarget = imTarget;
+      storage.saveSession(boundSess);
+    }
+    return text;
+  }
+
+  shared.stagedSidePaneInput = text;
+  shared.stagedSidePaneInputAt = now;
+  shared.stagedSubmissionId = undefined;
+  shared.lastTurnSource = 'im';
+  shared.lastTurnImTarget = imTarget;
   storage.saveSession(shared);
+  if (boundConvId && boundConvId !== 'default') {
+    const boundSess = storage.getSession(boundConvId);
+    boundSess.stagedSidePaneInput = text;
+    boundSess.stagedSidePaneInputAt = now;
+    boundSess.stagedSubmissionId = undefined;
+    boundSess.lastTurnSource = 'im';
+    boundSess.lastTurnImTarget = imTarget;
+    storage.saveSession(boundSess);
+  }
   return `第 #${Math.max(1, nextFloorNumber)} 楼 · 开始演绎`;
+}
+
+export function buildTelegramTurnFooterKeyboard(
+  turn: Pick<StoryTurn, 'index' | 'options' | 'narrative' | 'displayNarrative' | 'thought'>,
+): TelegramInlineButton[][] {
+  const rows: TelegramInlineButton[][] = [];
+  const opts = extractTurnOptions(turn).slice(0, 4);
+  opts.forEach((opt, idx) => {
+    const cleanText = opt.text.replace(/\s+/g, ' ').trim();
+    const preview = cleanText.length > 24 ? `${cleanText.slice(0, 23)}…` : cleanText;
+    rows.push([
+      {
+        text: `${idx + 1}. ${preview}`,
+        callback_data: `tg:opt:${turn.index}:${idx}`,
+      },
+    ]);
+  });
+
+  const hasThinking =
+    Boolean(turn.thought?.trim()) ||
+    extractThinkingBlocks(turn.displayNarrative ?? turn.narrative ?? '').thinking.length > 0;
+  const utilRow: TelegramInlineButton[] = [
+    { text: '📊 MVU', callback_data: `tg:mvu:${turn.index}` },
+    { text: '🧭 人物卡', callback_data: `tg:mat:${turn.index}` },
+  ];
+  if (hasThinking) {
+    utilRow.push({ text: '💭 思考', callback_data: `tg:thk:${turn.index}` });
+  }
+  utilRow.push(
+    { text: '↻ 重Roll', callback_data: `tg:reroll:${turn.index}` },
+    { text: '📋 跳楼', callback_data: 'tg:toc:0' },
+  );
+  rows.push(utilRow);
+  return rows;
 }
 
 export function buildSanitizedImBridgeStatus(storage: TavernStorage) {
@@ -348,10 +419,23 @@ export async function dispatchImTurnOutput(
     }
 
     try {
-      result = await sendImTextChunks(
-        { config, secrets, target, chunks: formatted.chunks },
-        fetchImpl,
-      );
+      if (target.provider === 'telegram') {
+        result = await sendTelegramTextChunksWithFinalKeyboard(
+          {
+            config,
+            secrets,
+            chatId: target.chatId,
+            chunks: formatted.chunks,
+            inlineKeyboard: buildTelegramTurnFooterKeyboard(params.turn),
+          },
+          fetchImpl,
+        );
+      } else {
+        result = await sendImTextChunks(
+          { config, secrets, target, chunks: formatted.chunks },
+          fetchImpl,
+        );
+      }
     } catch (err) {
       const raw = err instanceof Error ? err.message : String(err);
       result = {
@@ -483,6 +567,7 @@ export async function sendImTestMessage(
 export class ImRelayManager {
   private readonly listener: ImInboundListener;
   private syncTimer: ReturnType<typeof setInterval> | null = null;
+  private registeredTgCommandsTokenHash = '';
 
   constructor(private readonly storage: TavernStorage) {
     this.listener = new ImInboundListener({
@@ -565,6 +650,14 @@ export class ImRelayManager {
     if (!hasImProviderCredentials(config, secrets)) {
       if (this.listener.isRunning()) this.listener.stop();
       return;
+    }
+
+    if (config.provider === 'telegram' && secrets.telegramBotToken) {
+      const tokSlice = secrets.telegramBotToken.slice(-8);
+      if (this.registeredTgCommandsTokenHash !== tokSlice) {
+        this.registeredTgCommandsTokenHash = tokSlice;
+        void registerTelegramBotCommands(config, secrets).catch(() => undefined);
+      }
     }
 
     this.listener.start(config, secrets, {

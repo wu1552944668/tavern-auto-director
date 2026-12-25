@@ -958,7 +958,7 @@ export function AppView() {
     );
     try {
       let outboundText = text;
-      if (useDirector) {
+      if (useDirector && !/^\[Auto-Director\]/i.test(text.trim())) {
         try {
           const stageRes = await callAppTool(
             app,

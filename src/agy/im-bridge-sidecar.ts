@@ -9,6 +9,7 @@ import { StoryLogStore, resolveStoryKey } from '../core/story-log.js';
 import { resolveImBridgeConfig, type ImQueuedInboundMessage } from '../core/types.js';
 import {
   ImInboundListener,
+  registerTelegramBotCommands,
   sendImTextChunks,
   triggerDiscordTyping,
 } from './im-channels.js';
@@ -117,6 +118,7 @@ export class ImBridgeSidecarRunner {
   private typingTimer: ReturnType<typeof setInterval> | null = null;
   private pumping = false;
   private heartbeatPublished = false;
+  private registeredTgCommandsTokenHash = '';
 
   constructor(
     private readonly storage: TavernStorage,
@@ -138,7 +140,11 @@ export class ImBridgeSidecarRunner {
           });
         },
         onTelegramCallback: async (cb) => {
-          await handleTelegramCallbackQuery(this.storage, cb, this.fetchImpl);
+          await handleTelegramCallbackQuery(this.storage, cb, this.fetchImpl, {
+            onEnqueued: () => {
+              void this.pumpOnce();
+            },
+          });
         },
         onStateChange: (state, error) => {
           this.storage.updateImRuntime((cur) => ({
@@ -244,6 +250,14 @@ export class ImBridgeSidecarRunner {
       return;
     }
 
+    if (config.provider === 'telegram' && secrets.telegramBotToken && this.fetchImpl === fetch) {
+      const tokSlice = secrets.telegramBotToken.slice(-8);
+      if (this.registeredTgCommandsTokenHash !== tokSlice) {
+        this.registeredTgCommandsTokenHash = tokSlice;
+        void registerTelegramBotCommands(config, secrets, this.fetchImpl).catch(() => undefined);
+      }
+    }
+
     this.listener.start(config, secrets, {
       telegramLastUpdateId: runtime.telegramLastUpdateId ?? 0,
       matrixNextBatch: runtime.matrixNextBatch,
@@ -284,8 +298,9 @@ export class ImBridgeSidecarRunner {
       }
 
       const rootCfg = this.storage.getConfig();
-      const cardId = rootCfg.activeCardId || 'default';
-      const slotId = rootCfg.activeChatSlots?.[cardId] || 'default';
+      const activeCtx = this.storage.resolveActiveContext(convId, rootCfg);
+      const cardId = activeCtx.cardId || 'default';
+      const slotId = activeCtx.slotId || 'default';
       const nextFloor = this.storyLog.countTurns(resolveStoryKey(cardId, slotId)) + 1;
       const placeholder = stageImInboundTurn(this.storage, msg, nextFloor);
 
