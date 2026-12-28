@@ -37,6 +37,7 @@ const DIRECTOR_HISTORY_MAX = 20;
 const RECEIPT_MAX = 12;
 const DIRECTOR_BLOCK_RE = /<\s*director\b[^>]*>([\s\S]*?)<\/\s*director\s*>/i;
 const PLOT_BLOCK_RE = /<\s*plot\b[^>]*>([\s\S]*?)<\/\s*plot\s*>/i;
+const SPARK_BLOCK_RE = /<\s*spark\b[^>]*>[\s\S]*?<\/\s*spark\s*>/gi;
 
 /** Lower bound a `minSpacing` setting imposes on the gap between two director runs (0 = none). */
 export function directorSpacingFloor(minSpacing: unknown): number {
@@ -490,8 +491,9 @@ export function parseDirectorOutput(
   },
 ): ParsedDirectorOutput {
   const rawCleaned = stripThinkingBlocks(String(rawText ?? '')).trim();
-  const { strippedText: cleaned, updates: characterUpdates } =
+  const { strippedText: withoutChars, updates: characterUpdates } =
     extractAndStripCharacterStateUpdates(rawCleaned);
+  const cleaned = withoutChars.replace(SPARK_BLOCK_RE, '').trim();
   const recalledCodes = opts.enableChronicleRecall ? extractRecalledChronicleCodes(rawCleaned) : [];
   const promotedLoreCodes = extractPromotedLoreCodes(rawCleaned);
   if (!cleaned) {
@@ -520,16 +522,22 @@ export function parseDirectorOutput(
   const mid = pick(fields, ['中期目标', '中期']);
   const short = pick(fields, ['短期目标', '短期']);
   const next = pick(fields, ['下一步', '下一步行动']);
+  const camera = pick(fields, ['叙事机位', '机位', '视角机位']);
+  const friction = pick(fields, ['冲突切口', '摩擦点', '各方算盘', '冲突与弧光']);
+  const arc = pick(fields, ['弧光推进', '弧光', '人物弧光']);
   const advance = pick(fields, ['本轮推进', '推进', '指令']);
   const foreshadow = pick(fields, ['伏笔']);
   const forbid = pick(fields, ['禁则']);
   const nextRefreshRaw = pick(fields, ['下次刷新', '下次刷新间隔', '下次间隔']);
 
-  const hasStructuredDirective = Boolean(advance || foreshadow || forbid);
+  const hasStructuredDirective = Boolean(advance || friction || arc || camera || foreshadow || forbid);
   const legacyText = plotMatch ? plotMatch[1].trim() : '';
   let directive = '';
   if (hasStructuredDirective) {
     directive = [
+      camera ? `【叙事机位】${camera}` : '',
+      friction ? `【冲突与算盘分歧】${friction}` : '',
+      arc ? `【人物弧光支点】${arc}` : '',
       advance ? `【本轮推进】${advance}` : '',
       foreshadow ? `【伏笔】${foreshadow}` : '',
       forbid ? `【禁则】${forbid}` : '',

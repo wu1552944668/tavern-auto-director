@@ -201,7 +201,9 @@ export interface CharacterNodeState {
   knowledgeAndBlindSpots: string;
   /** 6. 🤝 人际张力与对人态度：对其他核心角色及对 {{user}} 的真实态度、暗地较劲或利用/护短关系（多向化学反应锚点） */
   relationalStance?: string;
-  /** 7. 🎲 突遭意外 / 命运变数：跑团骰子或局势新砸进她计划里的意外插曲（默认3楼未续写自动代谢消解） */
+  /** 7. 🎭 面具与弧光张力：表层防卫面具 vs 深层软肋/不可告人私欲 + 当前弧光刻度（固守防线 / 裂痕初显 / 动摇失衡 / 临界破防或沉沦 / 余震重构） */
+  arcTension?: string;
+  /** 8. 🎲 突遭意外 / 命运变数：跑团骰子或局势新砸进她计划里的意外插曲（默认3楼未续写自动代谢消解） */
   unexpectedVariable?: string;
   /** Floor index when `unexpectedVariable` was set/refreshed, used for automatic TTL decay */
   unexpectedVariableFloor?: number;
@@ -250,6 +252,12 @@ export interface StoryPhasedPlan {
   updatedAt: string;
 }
 
+export type DirectorCameraMode =
+  | 'ensemble_live'
+  | 'external_gaze'
+  | 'offscreen_interlude'
+  | 'cross_cut';
+
 export interface AutoTurnMeta {
   runId: string;
   runMode?: AutoRunMode;
@@ -259,6 +267,12 @@ export interface AutoTurnMeta {
   pacingMode: AutoPacingMode;
   focusRole: string;
   isNarratorTurn: boolean;
+  /** Dynamic camera / POV mode scheduled for multi-perspective richness */
+  cameraMode?: DirectorCameraMode;
+  /** Concrete camera instruction for this turn */
+  cameraHint?: string;
+  /** Character arc / asymmetric agenda friction highlight pulled from live Character Matrix & Director Ledger */
+  frictionFocus?: string;
   direction: string;
   beatInstruction: string;
   guidelines: string[];

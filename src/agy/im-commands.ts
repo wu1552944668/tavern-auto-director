@@ -566,6 +566,7 @@ function formatCharacterMatrixForIm(
       `• ☕ 日常：${c.dailyNeedsAndCircle}`,
       `• 🔒 盲区：${c.knowledgeAndBlindSpots}`,
       ...(c.relationalStance ? [`• 🤝 张力：${c.relationalStance}`] : []),
+      ...(c.arcTension ? [`• 🎭 弧光：${c.arcTension}`] : []),
       ...(c.unexpectedVariable ? [`• 🎲 变数：${c.unexpectedVariable}`] : []),
     ];
     blocks.push(lines.join('\n'));
@@ -779,7 +780,10 @@ function startImAutoRun(
   });
 
   const dirState = storage.getStoryDirectorState(ctx.storyKey);
-  const matrixRoles = (dirState?.characterMatrix ?? []).map((c) => c.name.trim()).filter(Boolean);
+  const matrixRoles = (dirState?.characterMatrix ?? [])
+    .filter((c) => c.presenceMode !== 'dormant')
+    .map((c) => c.name.trim())
+    .filter(Boolean);
   const defaults = ctx.config.autoDirectorDefaults;
   const run = createAutoRunState({
     direction: directionText.trim() || '顺着当前现场处境与各角色自身短期目的自然推进剧情碰撞',

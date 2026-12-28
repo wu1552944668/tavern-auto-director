@@ -26,6 +26,7 @@ const EMPTY_DRAFT: CharacterNodeState = {
   dailyNeedsAndCircle: '',
   knowledgeAndBlindSpots: '',
   relationalStance: '',
+  arcTension: '',
   unexpectedVariable: '',
 };
 
@@ -134,6 +135,7 @@ export function CharacterMatrixBoard({
       '   - ☕ 日常需求与自有圈子（dailyNeedsAndCircle）：她的日常作息、私密需求/喘息习惯，以及独立于 {{user}} 的闺蜜/同僚/家人社交约定；',
       '   - 🔒 认知视角与盲区（knowledgeAndBlindSpots）：她此刻知道什么、不知道什么、误会了什么（硬切断全知视角）；',
       '   - 🤝 人际张力与对人态度（relationalStance）：对其他核心角色及对 {{user}} 的双向真实态度、暗地较劲或利用/护短关系；',
+      '   - 🎭 面具与弧光张力（arcTension）：表层防卫面具/体面伪装 vs 深层软肋/不可告人私欲，以及当前弧光刻度（固守防线 / 裂痕初显 / 动摇失衡 / 临界破防或沉沦 / 余震重构）；',
       '   - 🎲 突遭意外/变数（unexpectedVariable，如有；已过去的临时插曲写 [已消解]）；',
       '2. 在 reply 中简要说明各角色当前的利益交集与潜在摩擦点，并将完整的全员状态卡填入 `director_commit_reply` 的 `suggestedCharacterMatrix` 参数直接同步到底层引擎！最后询问我是否需要微调某个角色的状态，以便进入第二步推导剧情。',
     ].join('\n');
@@ -212,6 +214,13 @@ export function CharacterMatrixBoard({
           placeholder="🤝 人际张力与对人态度（对其他角色及对 user 的真实态度、较劲或护短/利用关系）"
           value={draft.relationalStance ?? ''}
           onChange={(e) => setDraft({ ...draft, relationalStance: e.target.value })}
+        />
+        <input
+          className="input"
+          style={{ fontSize: 11, padding: '3px 6px' }}
+          placeholder="🎭 面具与弧光张力（表层伪装防线 vs 深层软肋/私欲 + 当前刻度：固守防线/裂痕初显/动摇失衡/临界破防…）"
+          value={draft.arcTension ?? ''}
+          onChange={(e) => setDraft({ ...draft, arcTension: e.target.value })}
         />
         <input
           className="input"
@@ -419,6 +428,9 @@ export function CharacterMatrixBoard({
                 <div>🔒 <strong>认知与盲区</strong>：{c.knowledgeAndBlindSpots}</div>
                 {c.relationalStance && (
                   <div>🤝 <strong>人际张力</strong>：{c.relationalStance}</div>
+                )}
+                {c.arcTension && (
+                  <div style={{ color: '#e9d5ff' }}>🎭 <strong>面具与弧光</strong>：{c.arcTension}</div>
                 )}
                 {c.unexpectedVariable && (
                   <div style={{ color: '#fde68a' }}>🎲 <strong>突遭变数</strong>：{c.unexpectedVariable}</div>

@@ -869,6 +869,7 @@ server.registerTool(
             dailyNeedsAndCircle: z.string().optional(),
             knowledgeAndBlindSpots: z.string().optional(),
             relationalStance: z.string().optional(),
+            arcTension: z.string().optional(),
             unexpectedVariable: z.string().optional(),
           }),
         )
@@ -1793,6 +1794,7 @@ server.registerTool(
 
     const dirStateForRun = storage.getStoryDirectorState(storyKey);
     const matrixRoles = (dirStateForRun?.characterMatrix ?? [])
+      .filter((c) => c.presenceMode !== 'dormant')
       .map((c) => c.name.trim())
       .filter(Boolean);
     const resolvedRoles =
@@ -1915,6 +1917,21 @@ server.registerTool(
     }
 
     const nextTurnIndex = run.completedTurns + 1;
+    const storyKeyForAuto = getActiveStoryKey(config, targetConvId);
+    const liveDirState = storage.getStoryDirectorState(storyKeyForAuto);
+    const liveMatrixRoles = (liveDirState?.characterMatrix ?? [])
+      .filter((c) => c.presenceMode !== 'dormant')
+      .map((c) => c.name.trim())
+      .filter(Boolean);
+    // Auto-expand single-card placeholder role pool as soon as multi-character cards exist in the matrix!
+    if (
+      liveMatrixRoles.length > 1 &&
+      run.activeRoles.length <= 1 &&
+      (!run.activeRoles[0] || run.activeRoles[0] === card.name || run.activeRoles[0] === '主角团')
+    ) {
+      run.activeRoles = liveMatrixRoles;
+    }
+
     const rawDiceEvent = rollAutoTurnEvent(run.randomIntensity, {
       stopOnCriticalDice: run.stopOnCriticalDice,
     });
@@ -1953,6 +1970,11 @@ server.registerTool(
       beatInstruction,
       diceEvent,
       sandwichContext,
+      directorContext: {
+        characterMatrix: liveDirState?.characterMatrix,
+        goals: liveDirState?.goals,
+        directive: liveDirState?.directive,
+      },
     });
 
     const stagedNow = Date.now();
@@ -2156,6 +2178,7 @@ server.registerTool(
             dailyNeedsAndCircle: z.string().optional(),
             knowledgeAndBlindSpots: z.string().optional(),
             relationalStance: z.string().optional(),
+            arcTension: z.string().optional(),
             unexpectedVariable: z.string().optional(),
           }),
         )
@@ -5458,6 +5481,7 @@ registerAppAction(
 
     const dirStateForRun = storage.getStoryDirectorState(storyKey);
     const matrixRoles = (dirStateForRun?.characterMatrix ?? [])
+      .filter((c) => c.presenceMode !== 'dormant')
       .map((c) => c.name.trim())
       .filter(Boolean);
     const resolvedRoles =
@@ -7559,6 +7583,7 @@ registerAppAction(
             dailyNeedsAndCircle: z.string().optional(),
             knowledgeAndBlindSpots: z.string().optional(),
             relationalStance: z.string().optional(),
+            arcTension: z.string().optional(),
             unexpectedVariable: z.string().optional(),
             locked: z.boolean().optional(),
             presenceMode: z.enum(['auto', 'pinned', 'dormant']).optional(),

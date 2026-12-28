@@ -18,6 +18,7 @@ export interface PartialCharacterNodeUpdate {
   dailyNeedsAndCircle?: string;
   knowledgeAndBlindSpots?: string;
   relationalStance?: string;
+  arcTension?: string;
   unexpectedVariable?: string;
   unexpectedVariableFloor?: number;
   locked?: boolean;
@@ -388,6 +389,12 @@ export function mergeCharacterMatrix(
         nextStance = isClearedStateValue(rs) ? undefined : rs;
       }
 
+      let nextArc = prev.arcTension;
+      if (raw.arcTension !== undefined) {
+        const at = raw.arcTension.trim();
+        nextArc = isClearedStateValue(at) ? undefined : at;
+      }
+
       base[idx] = {
         ...prev,
         name: cleanName,
@@ -407,6 +414,7 @@ export function mergeCharacterMatrix(
           ? { knowledgeAndBlindSpots: raw.knowledgeAndBlindSpots.trim() }
           : {}),
         relationalStance: nextStance,
+        arcTension: nextArc,
         unexpectedVariable: nextUnexpected,
         unexpectedVariableFloor: nextUnexpected ? nextUnexpectedFloor : undefined,
         ...(raw.locked !== undefined ? { locked: raw.locked } : {}),
@@ -419,6 +427,8 @@ export function mergeCharacterMatrix(
       if (hasUv) updatedKeysThisCall.add(key);
       const rsRaw = raw.relationalStance?.trim();
       const hasRs = Boolean(rsRaw && !isClearedStateValue(rsRaw));
+      const arcRaw = raw.arcTension?.trim();
+      const hasArc = Boolean(arcRaw && !isClearedStateValue(arcRaw));
       const worryRaw = raw.immediateWorryAndGrudge?.trim();
       base.push({
         name: cleanName,
@@ -431,6 +441,7 @@ export function mergeCharacterMatrix(
         dailyNeedsAndCircle: raw.dailyNeedsAndCircle?.trim() || '维持自有日常作息与人际圈',
         knowledgeAndBlindSpots: raw.knowledgeAndBlindSpots?.trim() || '仅知晓亲历事件，不知场外隐情',
         ...(hasRs ? { relationalStance: rsRaw } : {}),
+        ...(hasArc ? { arcTension: arcRaw } : {}),
         ...(hasUv
           ? {
               unexpectedVariable: uvRaw,
@@ -465,7 +476,7 @@ export function mergeCharacterMatrix(
 const CHAR_BLOCK_TAG_RE = /<\s*(?:characters|char_state_update)\b[^>]*>([\s\S]*?)<\/\s*(?:characters|char_state_update)\s*>/gi;
 
 function mapFieldKey(rawKey: string): keyof PartialCharacterNodeUpdate | null {
-  const k = rawKey.replace(/[\s🏔️🎯🌧️☕🔒🤝🎲*•\-]/g, '').toLowerCase();
+  const k = rawKey.replace(/[\s🏔️🎯🌧️☕🔒🤝🎭🎲*•\-]/g, '').toLowerCase();
   if (k === '角色' || k === '姓名' || k === '名字' || k === 'name') return 'name';
   if (k === '定位' || k === '身份' || k === '标签' || k === 'roletag') return 'roleTag';
   if (k.includes('长线') || k.includes('长期追求') || k.includes('核心执念') || k === 'longtermpursuit') {
@@ -502,6 +513,16 @@ function mapFieldKey(rawKey: string): keyof PartialCharacterNodeUpdate | null {
     return 'knowledgeAndBlindSpots';
   }
   if (
+    k.includes('弧光') ||
+    k.includes('面具') ||
+    k.includes('软肋') ||
+    k.includes('防线') ||
+    k.includes('伪装') ||
+    k === 'arctension'
+  ) {
+    return 'arcTension';
+  }
+  if (
     k.includes('人际') ||
     k.includes('张力') ||
     k.includes('态度') ||
@@ -532,6 +553,7 @@ export function parseCharacterUpdatesFromBlockBody(body: string): PartialCharact
           current.dailyNeedsAndCircle ||
           current.knowledgeAndBlindSpots ||
           current.relationalStance !== undefined ||
+          current.arcTension !== undefined ||
           current.unexpectedVariable !== undefined ||
           current.roleTag,
       );
@@ -647,6 +669,7 @@ function renderFullCharacterCardLines(
     `- ☕ 日常需求与自有圈子：${c.dailyNeedsAndCircle}`,
     `- 🔒 认知视角与盲区：${c.knowledgeAndBlindSpots}`,
     c.relationalStance ? `- 🤝 人际张力与对人态度：${c.relationalStance}` : '',
+    c.arcTension ? `- 🎭 面具与弧光张力：${c.arcTension}` : '',
     showUv ? `- 🎲 突遭意外/变数：${c.unexpectedVariable}` : '',
   ].filter(Boolean);
   return cardLines.join('\n');
@@ -659,12 +682,13 @@ function renderFullCharacterCardLines(
  */
 export function buildAutoSeedCharacterAgencyAndContractBlock(): string {
   return [
-    '[🧭 角色主体性、独立生活与逻辑硬锁（每层默认自动建卡与同步）]',
-    '落笔时必须 100% 遵守以下四条底层人物主体性铁律：',
-    '1. **去中心化独立圆心（严禁媚 {{user}} / 严禁工具人）**：每个角色都以自己的【长线追求】【短期目的】与【日常需求/自有圈子】为圆心运转，绝非围着 {{user}} 公转的附庸；不符合其自身目的或占用其既有约定的要求，默认按其真实性格敷衍、谈条件、推脱或拒绝，绝不说啥听啥。',
-    '2. **情绪惯性与小脾气硬锁**：委屈、烦躁、吃醋或戒备在未被具体行动真正解开前，**严禁隔轮/隔章自动清零原谅**，必须自然表现为冷脸、没耐心、夹枪带棒或耍小脾气。',
-    '3. **认知盲区与人际张力硬锁**：严格受限于每人的知情边界（严禁上帝全知配合演戏），在多角对手戏中贯彻真实人际张力。',
-    '4. **本层默认自动建卡结算**：当前周目尚未建立在场人物分层状态卡——请在全文最末尾（所有正文与 `<memory_summary>` 之后）为**本层实际在场/出场的核心人物**自动建立初始状态卡（系统会自动存入底层状态账本并从显示正文剥离；未出场角色无需建卡）：',
+    '[🧭 角色主体性、人物弧光、多视角与反媚博弈硬锁（每层默认自动建卡与同步）]',
+    '落笔时必须 100% 遵守以下五条底层戏剧与人物铁律：',
+    '1. **去中心化独立圆心 · 议程不对称与态度代价守恒（严禁媚 {{user}} · 深度反媚博弈 / 严禁工具人）**：每个角色都带着自己的【长线追求】【短期目的】【日常圈子】与私心底线上桌，绝非围着 {{user}} 公转的附庸！不是无脑冷脸怼人，而是诉求不完全重合——允许角色**护短、嘴硬心虚、藏私心、阳奉阴违、借机向 {{user}} 讨价还价、反向试探/拿捏 {{user}}，或为了自己的事临时把 {{user}} 晾在一边**；好感、退让或越界沉沦必须靠精准戳中其软肋或实打实的代价交换换来。',
+    '2. **面具 vs 真软肋与人物弧光挖掘**：刻画角色【表层防卫面具】与【深层渴求/软肋】的反差（如体面克制下的隐秘私欲、傲慢防备下的患得患失），在冲突与两难中推进其弧光刻度（`固守防线 → 裂痕初显 → 动摇失衡 → 临界破防/蜕变或背德沉沦 → 余震重构`）。',
+    '3. **情绪惯性与小脾气硬锁**：委屈、烦躁、吃醋或戒备在未被具体行动真正解开前，**严禁隔轮/隔章自动清零原谅**，必须自然表现为冷脸、敷衍、夹枪带棒或耍小脾气。',
+    '4. **多视角群像与「幕间场外切镜」许可**：严格受限于每人的知情边界（严禁上帝全知配合演戏）；主现场禁止写成单调的一对一问答，须带出旁观者的微表情、他者带滤镜反看 {{user}} 的主观判断与暗流动作；**当场外暗线发酵、离场角色私下有强烈反差反应或第三方即将搅局时，允许在正文末尾用分隔线自然切出一小段 `150~300 字` 无 {{user}} 在场的「幕间场外切镜」**（制造读者知情但剧内 {{user}} 绝不知情的戏剧反讽；有戏可挖时点睛使用，不必每层硬塞）。',
+    '5. **本层默认自动建卡结算**：当前周目尚未建立在场人物分层状态卡——请在全文最末尾（所有正文与 `<memory_summary>` 之后）为**本层实际在场/切镜出场的核心人物**自动建立初始状态卡（系统会自动存入底层状态账本并从显示正文剥离；未出场角色无需建卡）：',
     '<char_state_update>',
     '[角色: 角色名]',
     '长线追求: ...',
@@ -673,6 +697,7 @@ export function buildAutoSeedCharacterAgencyAndContractBlock(): string {
     '日常需求与自有圈子: ...',
     '认知视角与盲区: ...',
     '人际张力与对人态度: ...',
+    '面具与弧光张力: 表层伪装防线 vs 深层软肋/私欲（当前刻度：固守防线/裂痕初显/...）',
     '</char_state_update>',
   ].join('\n');
 }
@@ -691,12 +716,12 @@ export function formatCharacterMatrixPromptBlock(
   const isDirectorView = !opts || opts.audience !== 'writer';
 
   const lines: string[] = [
-    '[🧭 当前节点全员分层状态矩阵 · 角色主体性、独立生活与逻辑硬锁]',
+    '[🧭 当前节点全员分层状态矩阵 · 角色主体性、人物弧光、多视角与反媚博弈硬锁]',
     '以下为当前剧情节点人物的实时状态账本。落笔与推演时必须 100% 遵守以下四条底层铁律：',
-    '1. **去中心化独立圆心（严禁媚 {{user}} / 严禁工具人）**：每个角色都以自己的【长线追求】【短期目的】与【日常需求/自有圈子】为圆心运转，绝非围着 {{user}} 公转的附庸；凡是不符合其自身目的、占用其既有约定的要求，默认按其真实性格敷衍、谈条件、推脱或拒绝，绝不说啥听啥。',
-    '2. **情绪惯性与小脾气硬锁**：【眼下烦恼与情绪疙瘩】中的委屈、烦躁、吃醋或戒备在未被具体行动真正解开前，**严禁隔轮/隔章自动清零原谅**！必须自然表现为冷脸、没耐心、夹枪带棒、耍小脾气、唱反调或翻旧账；若本轮确实通过行动解开了疙瘩，则在末尾结算块显式更新消解。',
-    '3. **认知盲区与人际张力硬锁**：严格受限于每人的【认知视角与盲区】（不在场或被隐瞒的事实绝不可未卜先知），并在多角对手戏中贯彻其【人际张力与对人态度】。',
-    '4. **场外时间真实流动**：未与 {{user}} 同场的角色也在过自己的日子、推进自己的短期目的与社交圈；允许自然擦碰，也允许在小说/群像段落切入无 {{user}} 在场的角色独立视角。',
+    '1. **去中心化独立圆心 · 议程不对称与态度代价守恒（严禁媚 {{user}} · 深度反媚博弈 / 严禁工具人）**：每个角色都带着自己的【长线追求】【短期目的】【日常圈子】与私心算盘上桌；凡与自身目的或自尊冲突的要求，默认按真实性格**护短、藏私、敷衍、阳奉阴违、借机讨价还价、反向试探/拿捏 {{user}} 或忙自己的正事**，绝不说啥听啥；退让与沉沦必须靠戳中软肋或代价交换触发。',
+    '2. **面具反差、情绪惯性与弧光递进**：紧扣【面具与弧光张力】深挖表层体面/防卫与深层软肋/私欲的拉扯；【眼下烦恼与情绪疙瘩】在未被具体行动真正解开前**严禁隔轮/隔章自动清零原谅**，必须自然流露为冷脸、夹枪带棒或小脾气。',
+    '3. **认知盲区与他者滤镜**：严格受限于每人的【认知视角与盲区】（不在场或被瞒之事绝不未卜先知），鼓励切入角色带偏见/私心/暗涌的视角反过来审视和误读 {{user}} 的言行。',
+    '4. **场外活人运转与「幕间场外切镜」许可**：未同场角色也在推进自己的短期目的与圈子；**当某位离场角色私下有强烈反差失态、两人背着 {{user}} 密谈、或场外暗线/第三方即将切入时，允许在正文末尾自然带出一小段 `150~300 字` 无 {{user}} 在场的「幕间场外切镜」**（增强群像纵深与戏剧反讽；仅在有戏可挖时点睛使用，不必每层机械附带，且剧内 {{user}} 严禁隔空获知切镜信息！）。',
   ];
 
   for (const c of active) {
@@ -723,6 +748,7 @@ function serializeActiveCharFields(c: CharacterNodeState, currentFloor?: number)
     dailyNeedsAndCircle: c.dailyNeedsAndCircle,
     knowledgeAndBlindSpots: c.knowledgeAndBlindSpots,
     relationalStance: c.relationalStance ?? '',
+    arcTension: c.arcTension ?? '',
     unexpectedVariable: showUv ? (c.unexpectedVariable ?? '') : '',
   };
 }
@@ -793,6 +819,7 @@ export function formatCharacterMatrixDeltaBlock(
     ['dailyNeedsAndCircle', '☕ 日常需求与自有圈子'],
     ['knowledgeAndBlindSpots', '🔒 认知视角与盲区'],
     ['relationalStance', '🤝 人际张力与对人态度'],
+    ['arcTension', '🎭 面具与弧光张力'],
     ['unexpectedVariable', '🎲 突遭意外/变数'],
   ];
 
@@ -895,12 +922,13 @@ export function buildCharacterMatrixWriterTailContract(
   }
   return [
     '[Character Node Matrix Incremental Settlement]',
-    '若本轮/本章剧情实际改变了任意角色的【短期目的进展】【眼下烦恼与情绪疙瘩（新增不满/委屈，或原有疙瘩确实通过具体行动解开时写 `[已消解]` 或新心态）】【日常日程/圈子变动】【认知视角与盲区】【人际张力与对人态度】或【突遭意外（临时突发状况已过去时写 `[已消解]`）】，请在全文最末尾（所有正文与 `<memory_summary>` 之后）附带增量结算块（未变字段无需写出，系统会自动更新底层状态卡并从显示正文剥离）：',
+    '若本轮/本章剧情实际改变了任意角色的【短期目的进展】【眼下烦恼与情绪疙瘩（新增不满/委屈，或原有疙瘩确实通过具体行动解开时写 `[已消解]` 或新心态）】【日常日程/圈子变动】【认知视角与盲区】【人际张力与对人态度】【面具与弧光张力（防线裂痕加深、软肋暴露或弧光阶段跃迁）】或【突遭意外（临时突发状况已过去时写 `[已消解]`）】，请在全文最末尾（所有正文与 `<memory_summary>` 之后）附带增量结算块（未变字段无需写出，系统会自动更新底层状态卡并从显示正文剥离）：',
     '<char_state_update>',
     '[角色: 角色名]',
     '短期目的: ...',
     '眼下烦恼与情绪疙瘩: ...（若旧疙瘩真正解开可写 [已消解] 或转化后的新情绪）',
     '人际张力与对人态度: ...',
+    '面具与弧光张力: ...（防线与软肋反差 / 最新弧光刻度变化，无变化可省略）',
     '</char_state_update>',
   ].join('\n');
 }

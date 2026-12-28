@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { normalizeCharNameKey } from './character-matrix.js';
 import type {
   AutoBrakeReason,
   AutoPacingMode,
@@ -7,8 +8,11 @@ import type {
   AutoTurnMeta,
   AutoTurnMode,
   AutoWriterModel,
+  CharacterNodeState,
   CustomRandomEvent,
   DiceEventRecord,
+  DirectorCameraMode,
+  DirectorGoalSet,
   RandomIntensity,
 } from './types.js';
 
@@ -192,6 +196,170 @@ export function selectFocusRoleForTurn(
   return { focusRole: roles[idx], isNarratorTurn: false };
 }
 
+export interface AutoTurnDirectorContext {
+  characterMatrix?: ReadonlyArray<CharacterNodeState>;
+  goals?: DirectorGoalSet;
+  directive?: string;
+}
+
+const CAMERA_MODE_LABELS: Record<DirectorCameraMode, string> = {
+  ensemble_live: '🎥 主现场群像博弈机位',
+  external_gaze: '🎥 他者滤镜机位（反看 User 与暗算盘）',
+  offscreen_interlude: '🎥 幕间暗线/独处破防机位（穿插无 User 视角）',
+  cross_cut: '🎥 平行双线交叉剪辑机位（暗线汇流碰撞）',
+};
+
+/**
+ * Schedules a dynamic Camera / POV mode across Auto-Director turns so multi-turn runs
+ * never get stuck in a single over-the-shoulder perspective.
+ */
+export function selectCameraForAutoTurn(params: {
+  run: AutoRunState;
+  turnIndex: number;
+  focusRole: string;
+  isNarratorTurn: boolean;
+  characterMatrix?: ReadonlyArray<CharacterNodeState>;
+  diceEvent?: DiceEventRecord;
+}): { cameraMode: DirectorCameraMode; cameraHint: string; secondaryRole?: string } {
+  const { run, turnIndex, focusRole, isNarratorTurn, characterMatrix, diceEvent } = params;
+  const isNovel = run.runMode === 'novel';
+  const activeCards = (characterMatrix ?? []).filter((c) => c.presenceMode !== 'dormant');
+  const focusKey = normalizeCharNameKey(focusRole);
+  const peerCards = activeCards.filter((c) => normalizeCharNameKey(c.name) !== focusKey);
+  const peer = peerCards.length > 0 ? peerCards[(turnIndex - 1) % peerCards.length] : undefined;
+
+  if (isNarratorTurn || diceEvent?.suggestNarratorTurn) {
+    return {
+      cameraMode: 'cross_cut',
+      secondaryRole: peer?.name,
+      cameraHint:
+        '【🎥 平行双线交叉剪辑 · 全局变数轮】切开单一房间限制，平行展现主现场与场外关联方/环境突变的连锁反应（读者看见山雨欲来的全貌，但剧内各角色仅知晓自己眼前的一角）。',
+    };
+  }
+
+  let cameraMode: DirectorCameraMode;
+  if (run.plannedTurns <= 1) {
+    cameraMode = peer ? 'ensemble_live' : 'external_gaze';
+  } else if (turnIndex === 1) {
+    // Turn 1 (起): Lead with biased character lens (external gaze) or multi-party live friction
+    cameraMode = 'external_gaze';
+  } else if (turnIndex === run.plannedTurns) {
+    // Final planned turn (合): Converge threads on the live stage and freeze on decisive character action
+    cameraMode = peer && run.plannedTurns >= 3 ? 'cross_cut' : 'ensemble_live';
+  } else {
+    // Middle turns (承 / 转): Rotate off-screen interlude, cross-cut, and ensemble live
+    const midCycle: DirectorCameraMode[] = ['offscreen_interlude', 'cross_cut', 'ensemble_live', 'external_gaze'];
+    cameraMode = midCycle[(turnIndex - 2) % midCycle.length];
+  }
+
+  switch (cameraMode) {
+    case 'external_gaze':
+      return {
+        cameraMode,
+        secondaryRole: peer?.name,
+        cameraHint: `【${CAMERA_MODE_LABELS.external_gaze}】把叙事重心切入「${focusRole}」带私心、防备、偏见或隐秘暗涌的主观滤镜，去审视、揣测甚至误读 {{user}}${peer ? ` 与「${peer.name}」` : ''}的言行；着力写出她表层体面应付与内心真实算盘的反差（若场外暗线有戏，末尾可附 150~300 字无 {{user}} 在场的幕间切镜）。`,
+      };
+    case 'offscreen_interlude':
+      return {
+        cameraMode,
+        secondaryRole: peer?.name,
+        cameraHint: isNovel
+          ? `【${CAMERA_MODE_LABELS.offscreen_interlude}】本章大胆将大片镜头切到**无 {{user}} 在场**的私密空间或他人社交圈（聚焦「${peer?.name || focusRole}」独处时的面具松动/隐秘失态，或角色之间背着 {{user}} 的私下交锋与筹划），与主线形成强烈戏剧反讽！`
+          : `【${CAMERA_MODE_LABELS.offscreen_interlude}】拒绝全程黏在 {{user}} 身边！除推进当前现场外，必须用鲜明篇幅（或转场切镜）演出**无 {{user}} 在场**的一幕（如「${peer?.name || focusRole}」背着 {{user}} 的私下行动、独处时卸下伪装的真实反应、或与他人私下通气/较劲），制造读者知情但剧内 {{user}} 绝不知情的暗流张力！`,
+      };
+    case 'cross_cut':
+      return {
+        cameraMode,
+        secondaryRole: peer?.name,
+        cameraHint: `【${CAMERA_MODE_LABELS.cross_cut}】采用双线平行蒙太奇：一边推进「${focusRole}」所在现场的博弈拉扯，另一边交叉切入「${peer?.name || '场外关联方/第三方'}」同一时间正在逼近的行动或信息差错位，让两条线在本轮产生因果擦碰或悬念挤压！`,
+      };
+    case 'ensemble_live':
+    default:
+      return {
+        cameraMode: 'ensemble_live',
+        secondaryRole: peer?.name,
+        cameraHint: `【${CAMERA_MODE_LABELS.ensemble_live}】多方同场立体调度（严禁退化成单人客服式一问一答）：以「${focusRole}」为主轴的同时，同步写出在场${peer ? `「${peer.name}」或` : ''}旁观者的微表情、插话拆台、暗中吃味或利益算计；有场外暗线发酵时允许在末尾自然带出 150~300 字幕间场外切镜。`,
+      };
+  }
+}
+
+function buildAutoFrictionFocus(params: {
+  focusRole: string;
+  secondaryRole?: string;
+  directorContext?: AutoTurnDirectorContext;
+}): string | undefined {
+  const { focusRole, secondaryRole, directorContext } = params;
+  if (!directorContext) return undefined;
+  const matrix = (directorContext.characterMatrix ?? []).filter((c) => c.presenceMode !== 'dormant');
+  const focusCard = matrix.find((c) => normalizeCharNameKey(c.name) === normalizeCharNameKey(focusRole));
+  const peerCard = secondaryRole
+    ? matrix.find((c) => normalizeCharNameKey(c.name) === normalizeCharNameKey(secondaryRole))
+    : matrix.find((c) => normalizeCharNameKey(c.name) !== normalizeCharNameKey(focusRole));
+
+  const bits: string[] = [];
+  if (focusCard) {
+    const fParts = [
+      `短期算盘「${focusCard.shortTermGoal}」`,
+      focusCard.arcTension ? `面具与软肋「${focusCard.arcTension}」` : '',
+      focusCard.immediateWorryAndGrudge && !/^暂无|^无明显|^原有情绪疙瘩已消解/.test(focusCard.immediateWorryAndGrudge)
+        ? `未消疙瘩「${focusCard.immediateWorryAndGrudge}」`
+        : '',
+      focusCard.relationalStance ? `对人态度「${focusCard.relationalStance}」` : '',
+    ].filter(Boolean);
+    if (fParts.length > 0) {
+      bits.push(`【${focusCard.name}】${fParts.join(' ｜ ')}`);
+    }
+  }
+  if (peerCard) {
+    const pParts = [
+      `异向目的「${peerCard.shortTermGoal}」`,
+      peerCard.arcTension ? `弧光「${peerCard.arcTension}」` : '',
+      peerCard.knowledgeAndBlindSpots ? `信息边界「${peerCard.knowledgeAndBlindSpots}」` : '',
+    ].filter(Boolean);
+    if (pParts.length > 0) {
+      bits.push(`【对照/暗线 · ${peerCard.name}】${pParts.join(' ｜ ')}`);
+    }
+  }
+  if (directorContext.goals?.short) {
+    bits.push(`【底层导演短期靶点】${directorContext.goals.short}`);
+  }
+  if (directorContext.directive) {
+    const compactDir = directorContext.directive.replace(/\s+/g, ' ').trim().slice(0, 220);
+    if (compactDir) bits.push(`【近期导演切口】${compactDir}`);
+  }
+  return bits.length > 0 ? bits.join('\n  ') : undefined;
+}
+
+function buildSmartFallbackBeat(params: {
+  run: AutoRunState;
+  turnIndex: number;
+  focusRole: string;
+  secondaryRole?: string;
+}): string {
+  const { run, turnIndex, focusRole, secondaryRole } = params;
+  const isNovel = run.runMode === 'novel';
+  const total = Math.max(1, run.plannedTurns);
+  const peerMention = secondaryRole ? `与「${secondaryRole}」/场外因素` : '与周围人事';
+
+  if (isNovel) {
+    if (turnIndex === 1 && total >= 2) {
+      return `【起 · 算盘错位与防线试探】围绕「${run.direction}」撰写第 1/${total} 章：先主动毙掉平淡顺推的套路开局，从「${focusRole}」的私心算盘${peerMention}的不兼容处切入，在具体生活/冲突细节中撬出表层面具的第一道裂痕，章末留暗流钩子`;
+    }
+    if (turnIndex === total) {
+      return `【合 · 临界碰撞与弧光定格】围绕「${run.direction}」撰写第 ${turnIndex}/${total} 章：汇聚前文积累的信息差与情感/利益挤压，迫使「${focusRole}」等人在两难中按真实本性做出越界、反击或破防抉择，定格在余震未平的高张力文学悬念处`;
+    }
+    return `【承/转 · 多线发酵与面具撕扯】围绕「${run.direction}」撰写第 ${turnIndex}/${total} 章：拒绝原地重复上一章模式，引入「${focusRole}」${peerMention}的信息差误判、场外暗线汇入或体面防线与隐秘私欲的正面拉扯，把矛盾推深一层`;
+  }
+
+  if (turnIndex === 1 && total >= 2) {
+    return `【第 1/${total} 拍 · 起：算盘分歧与反套路切入】围绕「${run.direction}」破题：先淘汰全员顺从附和的温吞走向，让「${focusRole}」带着自己的短期算盘、自尊防线或小脾气主动出招/试探（允许阳奉阴违、谈条件或反向拿捏），挑起真实戏剧张力`;
+  }
+  if (turnIndex === total) {
+    return `【第 ${turnIndex}/${total} 拍 · 合：暗线汇流与自主拍板定格】收束本幕「${run.direction}」：让前几拍铺垫的信息差或各方算盘正面擦碰，「${focusRole}」依自身性格与私心直接做出独立行动或越界举动，定格在极具悬念与拉扯感的瞬间（严禁角色口头报菜单请示 User）`;
+  }
+  return `【第 ${turnIndex}/${total} 拍 · 承/转：多视角破局与弧光施压】围绕「${run.direction}」升级局势：严禁停在原地干聊，通过场外暗线切入、信息差错位或直击「${focusRole}」面具下的真软肋${peerMention}产生新化学反应，迫使关系或局势发生实质位移`;
+}
+
 /**
  * Builds the concise, isolated per-turn directive injected into the disposable story-writer subagent.
  * Strictly scopes to the current beat so later plot beats are not spoiled prematurely.
@@ -204,16 +372,30 @@ export function buildAutoTurnMeta(params: {
   beatInstruction?: string;
   diceEvent?: DiceEventRecord;
   sandwichContext?: string;
+  directorContext?: AutoTurnDirectorContext;
 }): AutoTurnMeta {
-  const { run, turnIndex, focusRole, isNarratorTurn, diceEvent, sandwichContext } = params;
-  const isNovel = run.runMode === 'novel';
+  const { run, turnIndex, focusRole, isNarratorTurn, diceEvent, sandwichContext, directorContext } = params;
+  const cam = selectCameraForAutoTurn({
+    run,
+    turnIndex,
+    focusRole,
+    isNarratorTurn,
+    characterMatrix: directorContext?.characterMatrix,
+    diceEvent,
+  });
+  const frictionFocus = buildAutoFrictionFocus({
+    focusRole,
+    secondaryRole: cam.secondaryRole,
+    directorContext,
+  });
   const fallbackBeat =
     run.beats[turnIndex - 1] ||
-    (isNovel
-      ? `围绕总大纲「${run.direction}」撰写第 ${turnIndex}/${run.plannedTurns} 章完整小说正文，把人物行动、暗线因果与情绪/感官张力扎实写透，章末自然留钩子承接下一章`
-      : turnIndex === run.plannedTurns
-        ? `收束本幕方向「${run.direction}」，让剧中人物依自身性格直接做出独立行动或推动局势自然演化，定格在富有悬念与动态张力的瞬间（禁止角色口头列菜单询问 User 安排）`
-        : `围绕「${run.direction}」自然推进第 ${turnIndex}/${run.plannedTurns} 拍，由剧中人物主动推动互动、多角度展开或引入合理客观变数，避免原地踏步`);
+    buildSmartFallbackBeat({
+      run,
+      turnIndex,
+      focusRole,
+      secondaryRole: cam.secondaryRole,
+    });
 
   return {
     runId: run.runId,
@@ -224,6 +406,9 @@ export function buildAutoTurnMeta(params: {
     pacingMode: run.pacingMode,
     focusRole,
     isNarratorTurn,
+    cameraMode: cam.cameraMode,
+    cameraHint: cam.cameraHint,
+    ...(frictionFocus ? { frictionFocus } : {}),
     direction: run.direction,
     beatInstruction: params.beatInstruction?.trim() || fallbackBeat,
     guidelines: run.guidelines,
@@ -281,7 +466,9 @@ export function formatAutoTurnPromptBlock(meta: AutoTurnMeta): string {
       `[📖 Novel Chapter Simulation Brief · 分阶段跑团小说模式${stageBadge} · 本阶段第 ${meta.turnIndex}/${meta.plannedTurns} 章]`,
       `- 全卷总主轴 / 本阶段焦点：${meta.direction}`,
       `- 本章处境与动机碰撞任务（严禁剧情大手强扭谁顺从谁）：${meta.beatInstruction}`,
-      `- 本章主视角锚点：${meta.focusRole}（极力鼓励切入无 {{user}} 在场的角色独立日常/社交圈/个人暗线视角，展现多线各自运转后自然擦碰！）`,
+      `- 本章主视角锚点：${meta.focusRole}`,
+      ...(meta.cameraHint ? [`- 本章导演机位调度：${meta.cameraHint}`] : []),
+      ...(meta.frictionFocus ? [`- 本章各方算盘分歧与人物弧光支点：\n  ${meta.frictionFocus}`] : []),
       `- 单章目标字数：**${minC} ~ ${maxC} 字**（正文字数须扎实饱满，严禁大纲式流水账缩写）`,
     ];
     if (meta.diceEvent) {
@@ -322,6 +509,8 @@ export function formatAutoTurnPromptBlock(meta: AutoTurnMeta): string {
     `[Auto-Director Turn Brief · 第 ${meta.turnIndex}/${meta.plannedTurns} 轮（上限 ${meta.maxTurns} 轮）]`,
     `- 本幕总方向：${meta.direction}`,
     `- 本轮主锚点：${meta.focusRole}${perspectiveHint}`,
+    ...(meta.cameraHint ? [`- 本轮导演机位调度：${meta.cameraHint}`] : []),
+    ...(meta.frictionFocus ? [`- 本轮算盘分歧与人物弧光支点：\n  ${meta.frictionFocus}`] : []),
     `- 本轮节拍任务：${meta.beatInstruction}`,
   ];
 
@@ -343,9 +532,9 @@ export function formatAutoTurnPromptBlock(meta: AutoTurnMeta): string {
   }
 
   lines.push(
-    '- 叙事与群像推演准则：',
-    '  1. **多视角与多人物联动**：围绕长线主线与人物核心冲突从多角度推进，避免单视角原地打转；鼓励提出有趣、有戏剧张力且合乎世界观的新剧情发展，并适当引入合理客观的意外变数或平行事件。',
-    '  2. **角色主观能动性（严禁客服式端菜单 OOC）**：**绝对禁止**让角色在结尾列举 A/B/C 选项、以迎合或请示口吻询问“您看接下来怎么安排/去哪我都陪您”！除非剧情逻辑上**确实只有 User 能做决定且角色身份合乎请示**，否则角色必须按自身性格、偏好与利益**直接拍板、直接采取行动或表达明确倾向**（如直接去点餐、直接揭下某张委托、径直走向感兴趣之处）。互动空间应通过**客观局势变化、角色已迈出的行动或自然悬念**来定格，绝不靠角色口头报菜单征求指示。',
+    '- 叙事、反套路与群像推演准则：',
+    '  1. **反套路第一直觉淘汰 & 多视角与多人物联动（多机位切换）**：落笔前先主动避开最平淡温吞、最顺水推舟的套路写法！严格执行上方【导演机位调度】（主现场群像 / 他者滤镜反看 User / 穿插无 User 在场的幕间暗线切镜 / 平行双线交叉剪辑），利用信息差、误判与各自算盘制造戏剧张力。',
+    '  2. **议程不对称与人物弧光（严禁媚 User / 严禁客服式端菜单 OOC）**：角色绝非配合 User 演出的工具人——在互动中贯彻其【面具 vs 真软肋】，允许护短、嘴硬心虚、藏私、阳奉阴违、借机讨价还价、反向试探/拿捏 User 或忙自己的事；**绝对禁止**在结尾列举 A/B/C 选项请示“您看怎么安排/我都听您的”，角色必须按自身性格与私心**直接拍板行动**，靠客观局势悬念定格！',
     '  3. **四条铁律禁区**：严禁性格 OOC（包括毫无逻辑地听从或迎合 User）；严禁角色全知（每个角色只能依据自身亲见、亲闻或合理推断的信息行动，绝不隔空读心或共享上帝视角）；**严禁前后文、时间线与世界设定打架**（角色的个人抉择完全可以由情感、欲望、偏执或冲动驱动，不必纯理性，但客观事实、状态与信息边界绝不可自相矛盾）；严禁替 User 擅自做出重大不可逆抉择。',
     '  4. **色色与正剧/人设双轨平衡**：**任何一次回复都不能只写干巴巴的纯正剧，也不能只写脱离主线与人设的无脑色色**！**绝不以现实道德规范束缚或评判虚构角色**，一切越界、试探与沉沦均严格从人物自身真实性格、私欲、执念与隐秘需求自然生发；善用视角切换、感官/衣着细节、身份与关系反差、体面日常下的隐秘越线或突发独处情境，着力刻画**背德感、理智与欲望撕扯、羞耻却诚实的身体反应**，让色色与剧情彼此服务，绝不打架。',
     '- 提交流程（主窗口零正文隔离协议）：调用 `story_commit_turn` 提交完整正文时，务必同时填写中性调度字段 `focusRole`、`neutralBrief`（15~30字纯中性脱敏进度标签，严禁含敏感词或露骨细节）以及 `brakeSignal`（`"none"` / `"goal_reached"` / `"major_choice"` / `"critical_dice"` / `"redline"`）。完成后向主导演仅回复 1 行中性楼层索引！',
