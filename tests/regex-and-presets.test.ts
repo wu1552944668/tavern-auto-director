@@ -6,6 +6,7 @@ import { compilePreset, parsePresetJson } from '../src/core/preset-parser.js';
 import { applyRegexScripts, foldUnknownCustomTags, splitFloorSegments } from '../src/core/regex-engine.js';
 import { applyMvuUpdates } from '../src/core/mvu-engine.js';
 import { buildSandboxedSrcDoc, parseSlashCommandAction, parseSlashCommandToMessage } from '../src/ui/sandbox-shim.js';
+import { applyHideImagesToSrcDoc, normalizeInlineHtmlForHideImages } from '../src/ui/FloorRenderer.js';
 import { renderEjsTemplate } from '../src/core/ejs-engine.js';
 
 describe('extended ST macros & depth/prefill preset compilation', () => {
@@ -362,5 +363,28 @@ describe('synthetic multi-preset compilation & regex pipeline regression', () =>
     expect(bareSegs.map((s) => s.kind)).toEqual(['text', 'widget', 'text']);
     expect((bareSegs[0] as { kind: 'text'; content: string }).content).toBe('前文段落');
     expect((bareSegs[2] as { kind: 'text'; content: string }).content).toBe('后文段落');
+  });
+
+  it('unifies inline-style HTML status cards (kind="html") and late body <style> blocks when hideImages is enabled', () => {
+    const inlineCardHtml =
+      '<div style="background:linear-gradient(135deg,#fff5f7,#ffeef2);border:1px solid #f4b8c8;border-radius:14px;padding:14px;box-shadow:0 6px 18px rgba(224,132,158,0.18);">' +
+      '<div style="display:flex;border-bottom:1px dashed rgba(224,132,158,0.4);"><span style="font-weight:700;color:#b84566;">🌸 新婚日常手账</span></div>' +
+      '<div style="background:rgba(244,164,186,0.22);color:#9f3454 !important;border-left:3px solid #e48eab;padding:4px 10px;">💬 小司心声</div>' +
+      '</div>';
+
+    const cleaned = normalizeInlineHtmlForHideImages(inlineCardHtml, true);
+    expect(cleaned).not.toContain('linear-gradient');
+    expect(cleaned).not.toContain('#fff5f7');
+    expect(cleaned).not.toContain('#b84566');
+    expect(cleaned).not.toContain('#9f3454');
+    expect(cleaned).not.toContain('#e48eab');
+    expect(cleaned).toContain('display: flex');
+    expect(cleaned).toContain('border-radius: 14px');
+    expect(cleaned).toContain('border-left: 3px solid rgba(255,255,255,0.16)');
+
+    // srcDoc injection places __tavern_hide_img right before </body> so it overrides <style> blocks inside <body>
+    const doc = '<!DOCTYPE html><html><head></head><body><style>.card{background:#fff!important}</style><div class="card">Hi</div></body></html>';
+    const hiddenDoc = applyHideImagesToSrcDoc(doc, true);
+    expect(hiddenDoc.indexOf('__tavern_hide_img')).toBeGreaterThan(hiddenDoc.indexOf('.card{background:#fff!important}'));
   });
 });

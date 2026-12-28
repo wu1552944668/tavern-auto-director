@@ -798,6 +798,53 @@ body {
   background-image: none !important;
 }
 
+.app-shell.hide-images .story-html-block > div,
+.app-shell.hide-images .story-html-block > section,
+.app-shell.hide-images .story-html-block > aside,
+.app-shell.hide-images .story-html-block > article,
+.app-shell.hide-images .story-html-block > blockquote,
+.app-shell.hide-images .story-html-block > table,
+.app-shell.hide-images .story-html-block > details {
+  background: #1c1916 !important;
+  background-color: #1c1916 !important;
+  background-image: none !important;
+  color: #dcd6cc !important;
+  border: 1px solid rgba(255, 255, 255, 0.14) !important;
+  box-shadow: none !important;
+  text-shadow: none !important;
+  font-family: var(--font-sans, system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif) !important;
+}
+
+.app-shell.hide-images .story-html-block > * *,
+.app-shell.hide-images .story-html-block > * *::before,
+.app-shell.hide-images .story-html-block > * *::after,
+.app-shell.hide-images .story-prose div,
+.app-shell.hide-images .story-prose section,
+.app-shell.hide-images .story-prose aside,
+.app-shell.hide-images .story-prose span[style],
+.app-shell.hide-images .story-prose p[style],
+.app-shell.hide-images .story-prose blockquote {
+  background: transparent !important;
+  background-color: transparent !important;
+  background-image: none !important;
+  color: #dcd6cc !important;
+  border-color: rgba(255, 255, 255, 0.14) !important;
+  box-shadow: none !important;
+  text-shadow: none !important;
+  font-family: inherit !important;
+}
+
+.app-shell.hide-images .story-html-block strong,
+.app-shell.hide-images .story-html-block b,
+.app-shell.hide-images .story-html-block h1,
+.app-shell.hide-images .story-html-block h2,
+.app-shell.hide-images .story-html-block h3,
+.app-shell.hide-images .story-html-block h4,
+.app-shell.hide-images .story-html-block th,
+.app-shell.hide-images .story-html-block summary {
+  color: #ece6da !important;
+}
+
 .task-heartbeat-pill {
   display: inline-flex;
   align-items: center;

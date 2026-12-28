@@ -26,16 +26,60 @@ import {
 const HIDE_IMAGES_SNIPPET = `<style id="__tavern_hide_img">
 html,body{background:#1c1916!important;background-color:#1c1916!important;background-image:none!important;color:#dcd6cc!important;font-family:system-ui,-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif!important;}
 *,*::before,*::after{background-image:none!important;box-shadow:none!important;text-shadow:none!important;font-family:inherit!important;color:#dcd6cc!important;border-color:rgba(255,255,255,0.14)!important;outline-color:rgba(255,255,255,0.14)!important;}
-body *,body *::before,body *::after{background-color:transparent!important;}
+body *,body *::before,body *::after{background:transparent!important;background-color:transparent!important;}
 button,input,select,textarea,summary,[role="tab"]{background-color:#26221d!important;color:#e8e2d5!important;border-color:rgba(255,255,255,0.2)!important;}
 h1,h2,h3,h4,strong,b,th{color:#ece6da!important;}
 svg{color:#a89f91!important;}
 img,picture,video,canvas,svg image{display:none!important;}
-</style><script>(function(){try{if(typeof CanvasRenderingContext2D!=='undefined'&&CanvasRenderingContext2D.prototype){CanvasRenderingContext2D.prototype.drawImage=function(){};}}catch(e){}function strip(){try{var els=document.querySelectorAll('*');for(var i=0;i<els.length;i++){var el=els[i];var bg=getComputedStyle(el).backgroundImage;if(bg&&bg!=='none'){el.style.setProperty('background-image','none','important');}}}catch(e){}}if(document.readyState==='loading'){document.addEventListener('DOMContentLoaded',strip);}else{strip();}try{new MutationObserver(strip).observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:['style','class']});}catch(e){}})();</script>`;
+</style><script>(function(){try{if(typeof CanvasRenderingContext2D!=='undefined'&&CanvasRenderingContext2D.prototype){CanvasRenderingContext2D.prototype.drawImage=function(){};}}catch(e){}var PROPS=['background','background-color','background-image','color','box-shadow','text-shadow','font-family','border-color'];function strip(){try{var st=document.getElementById('__tavern_hide_img');if(st&&st.parentNode&&st.nextElementSibling){st.parentNode.appendChild(st);}var els=document.querySelectorAll('*');for(var i=0;i<els.length;i++){var el=els[i];if(el.id==='__tavern_hide_img'||el.tagName==='STYLE'||el.tagName==='SCRIPT')continue;if(el.hasAttribute&&el.hasAttribute('style')){for(var j=0;j<PROPS.length;j++){if(el.style.getPropertyPriority(PROPS[j])==='important'||el.style.getPropertyValue(PROPS[j])){el.style.removeProperty(PROPS[j]);}}}var bg=getComputedStyle(el).backgroundImage;if(bg&&bg!=='none'){el.style.setProperty('background-image','none','important');}}}catch(e){}}if(document.readyState==='loading'){document.addEventListener('DOMContentLoaded',strip);}else{strip();}try{new MutationObserver(strip).observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:['style','class']});}catch(e){}})();</script>`;
 
 export function applyHideImagesToSrcDoc(doc: string, hideImages?: boolean): string {
   if (!hideImages || !doc) return doc;
-  return doc.includes('</head>') ? doc.replace('</head>', `${HIDE_IMAGES_SNIPPET}</head>`) : `${HIDE_IMAGES_SNIPPET}${doc}`;
+  if (/<\/body>/i.test(doc)) {
+    return doc.replace(/<\/body>(?![\s\S]*<\/body>)/i, `${HIDE_IMAGES_SNIPPET}</body>`);
+  }
+  if (/<\/html>/i.test(doc)) {
+    return doc.replace(/<\/html>(?![\s\S]*<\/html>)/i, `${HIDE_IMAGES_SNIPPET}</html>`);
+  }
+  return `${doc}${HIDE_IMAGES_SNIPPET}`;
+}
+
+const VISUAL_STYLE_PROP_RE =
+  /^(?:background(?:-color|-image)?|color|box-shadow|text-shadow|font-family|border(?:-(?:top|right|bottom|left))?-color|-webkit-text-fill-color)$/i;
+
+const BORDER_SHORTHAND_PROP_RE = /^(:?border(?:-(?:top|right|bottom|left))?|outline)$/i;
+
+/**
+ * Strips hardcoded inline color/background/font declarations (including `!important`) and inline `<style>` tags
+ * from non-iframe `kind: 'html'` / `story-prose` fragments when `hideImages` (unified low-key theme) is enabled,
+ * while preserving layout geometry (`display:flex`, `padding`, `border-radius`, `1px dashed` / `3px solid` borders).
+ */
+export function normalizeInlineHtmlForHideImages(html: string, hideImages?: boolean): string {
+  if (!hideImages || !html) return html;
+  return html
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style\s*>/gi, '')
+    .replace(/\bstyle\s*=\s*(?:"([^"]*)"|'([^']*)')/gi, (_full, dq?: string, sq?: string) => {
+      const rawStyle = dq ?? sq ?? '';
+      const kept: string[] = [];
+      for (const rawDecl of rawStyle.split(';')) {
+        const decl = rawDecl.trim();
+        if (!decl) continue;
+        const colonIdx = decl.indexOf(':');
+        if (colonIdx <= 0) continue;
+        const prop = decl.slice(0, colonIdx).trim();
+        let val = decl.slice(colonIdx + 1).replace(/\s*!important\b/gi, '').trim();
+        if (VISUAL_STYLE_PROP_RE.test(prop)) continue;
+        if (/url\s*\(|linear-gradient|radial-gradient/i.test(val)) continue;
+        if (BORDER_SHORTHAND_PROP_RE.test(prop)) {
+          val = val.replace(
+            /#[0-9a-f]{3,8}\b|rgba?\s*\([^)]*\)|hsla?\s*\([^)]*\)/gi,
+            'rgba(255,255,255,0.16)',
+          );
+        }
+        kept.push(`${prop}: ${val}`);
+      }
+      return kept.length > 0 ? `style="${kept.join('; ')}"` : '';
+    });
 }
 
 interface FloorRendererProps {
@@ -588,14 +632,22 @@ export function FloorRenderer({
             );
           }
           if (!enableRegex) return renderProseText(seg.content, `txt-${idx}`);
-          return <div key={`txt-${idx}`} className="story-prose" dangerouslySetInnerHTML={{ __html: proseTextToStMesHtml(seg.content, true) }} />;
+          return (
+            <div
+              key={`txt-${idx}`}
+              className="story-prose"
+              dangerouslySetInnerHTML={{
+                __html: normalizeInlineHtmlForHideImages(proseTextToStMesHtml(seg.content, true), hideImages),
+              }}
+            />
+          );
         }
         if (seg.kind === 'html') {
           return (
             <div
               key={`html-${idx}`}
               className="story-html-block"
-              dangerouslySetInnerHTML={{ __html: seg.html }}
+              dangerouslySetInnerHTML={{ __html: normalizeInlineHtmlForHideImages(seg.html, hideImages) }}
             />
           );
         }
