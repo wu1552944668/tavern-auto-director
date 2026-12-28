@@ -310,4 +310,57 @@ describe('synthetic multi-preset compilation & regex pipeline regression', () =>
     const segments = splitFloorSegments(afterFallback);
     expect(segments.map((s) => s.kind)).toEqual(['html', 'text', 'widget']);
   });
+
+  it('prevents unbounded paired-quote card regexes from eating prose or ripping open preset <!DOCTYPE html> widgets', () => {
+    const scripts = [
+      {
+        scriptName: '前端综合面板',
+        findRegex: '/<options>([\\s\\S]*?)<\\/options>/gi',
+        replaceString:
+          "```html\n<!DOCTYPE html>\n<html><head><style>\n/* —— 暗黑主题（跟随小猫之神控制台） —— */\n:root[data-theme='dark'] { --rose: #e48eab; }\n</style></head><body><script>const raw = `$1`;</script></body></html>\n```",
+        disabled: false,
+        placement: [2],
+        markdownOnly: true,
+        promptOnly: false,
+      },
+      {
+        scriptName: '一键双语转中文对话',
+        findRegex: '/「[\\s\\S]*?（([\\s\\S]*?)）」/gm',
+        replaceString: '「$1」',
+        disabled: false,
+        placement: [2],
+        markdownOnly: false,
+        promptOnly: false,
+      },
+    ];
+
+    const floorRaw = [
+      '2011年3月17日，初春的夕阳落在天桥上。',
+      '鹿目圆轻声说：「今天放学一起走吧。」',
+      '中间有三段绝不能被吞掉的正文描写。',
+      '沙耶香笑着回答：「いいよ\n（好呀，顺便去听新CD）」',
+      '<options>1. 回应她的提议「去唱片店（顺路观察四周）」</options>',
+    ].join('\n\n');
+
+    const rendered = applyRegexScripts(floorRaw, scripts, {
+      placement: 2,
+      target: 'display',
+      depth: 0,
+    });
+
+    expect(rendered).toContain('「今天放学一起走吧。」');
+    expect(rendered).toContain('中间有三段绝不能被吞掉的正文描写。');
+    expect(rendered).toContain('「好呀，顺便去听新CD」');
+    expect(rendered).not.toContain('「跟随小猫之神控制台）');
+
+    const segs = splitFloorSegments(rendered);
+    expect(segs.map((s) => s.kind)).toEqual(['text', 'widget']);
+
+    // Bare ```\n<!DOCTYPE html>...\n``` fences (used by 思维链折叠 / 状态栏界面) also unwrap cleanly without stray ```
+    const bareFenced = '前文段落\n\n```\n<!DOCTYPE html><html><head><style>.a{}</style></head><body>面板</body></html>\n```\n\n后文段落';
+    const bareSegs = splitFloorSegments(bareFenced);
+    expect(bareSegs.map((s) => s.kind)).toEqual(['text', 'widget', 'text']);
+    expect((bareSegs[0] as { kind: 'text'; content: string }).content).toBe('前文段落');
+    expect((bareSegs[2] as { kind: 'text'; content: string }).content).toBe('后文段落');
+  });
 });

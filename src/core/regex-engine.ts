@@ -74,6 +74,32 @@ function escapeRegexChars(str: string): string {
   return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+const BOUNDED_QUOTE_PAIRS: ReadonlyArray<[string, string]> = [
+  ['「', '」'],
+  ['『', '』'],
+  ['“', '”'],
+];
+
+/**
+ * Prevents pathological dialogue regexes such as `/「[\s\S]*?（([\s\S]*?)）」/gm` from bridging
+ * across a closing quote (`」`) when an earlier dialogue line lacks `（...）`, which would otherwise
+ * swallow entire paragraphs of story prose and rip open downstream `<!DOCTYPE html>` widgets.
+ * `[^「」]` still matches `\r` and `\n`, so multi-line bilingual quotes inside a single `「...」` keep working.
+ */
+export function constrainUnboundedPairedQuotePattern(body: string): string {
+  for (const [openQ, closeQ] of BOUNDED_QUOTE_PAIRS) {
+    if (body.startsWith(openQ) && body.endsWith(closeQ) && /\[\\[sS]\\[sS]\]/.test(body)) {
+      const inner = body.slice(openQ.length, body.length - closeQ.length);
+      // Skip if the inner pattern explicitly references the quote characters itself
+      if (!inner.includes(openQ) && !inner.includes(closeQ)) {
+        const safeCharClass = `[^${openQ}${closeQ}]`;
+        return `${openQ}${inner.replace(/\[\\[sS]\\[sS]\]/g, safeCharClass)}${closeQ}`;
+      }
+    }
+  }
+  return body;
+}
+
 /**
  * Parses a SillyTavern regex string (either `/pattern/flags` or bare `pattern`).
  */
@@ -85,9 +111,9 @@ export function parseStRegex(rawPattern: string): RegExp | null {
   const slashMatch = trimmed.match(/^\/([\s\S]+)\/([gimsuyd]*)$/);
   try {
     if (slashMatch) {
-      return new RegExp(slashMatch[1], slashMatch[2]);
+      return new RegExp(constrainUnboundedPairedQuotePattern(slashMatch[1]), slashMatch[2]);
     }
-    return new RegExp(trimmed, 'g');
+    return new RegExp(constrainUnboundedPairedQuotePattern(trimmed), 'g');
   } catch {
     return null;
   }
@@ -132,9 +158,16 @@ function shouldRunScript(script: RegexScript, opts: RegexRunOptions): boolean {
   return true;
 }
 
+const RENDERED_HTML_WIDGET_RE =
+  /```(?:html)?[ \t]*\r?\n\s*(?:<!doctype\s+html[\s\S]*?<\/html>|<html\b[\s\S]*?<\/html>)\s*\r?\n?```|(?:<!doctype\s+html[\s\S]*?<\/html>|<html\b[\s\S]*?<\/html>)/gi;
+
+const EXPLICIT_HTML_DOC_TARGET_RE = /(?:<!doctype|<\s*\/?\s*(?:html|head|style|script)\b|```)/i;
+
 /**
  * Executes a list of SillyTavern regex scripts in order, honoring placement,
  * markdownOnly/promptOnly, minDepth/maxDepth, trimStrings, {{match}}, and substituteRegex.
+ * Automatically isolates already-expanded full `<!DOCTYPE html>...</html>` widgets from
+ * subsequent prose-level regexes so card dialogue/cleanup scripts cannot corrupt CSS/JS widgets.
  */
 export function applyRegexScripts(
   input: string,
@@ -166,8 +199,19 @@ export function applyRegexScripts(
     const rawReplace = script.replaceString ?? '';
     const trimStrings = script.trimStrings;
 
+    const freezeHtmlWidgets =
+      !EXPLICIT_HTML_DOC_TARGET_RE.test(patternStr) && /(?:<!doctype\s+html|<html\b)/i.test(text);
+    const frozenWidgets: string[] = [];
+    const workingText = freezeHtmlWidgets
+      ? text.replace(RENDERED_HTML_WIDGET_RE, (widgetBlock) => {
+          const idx = frozenWidgets.length;
+          frozenWidgets.push(widgetBlock);
+          return `\u0000TAVERN_HTML_WIDGET_${idx}\u0000`;
+        })
+      : text;
+
     try {
-      text = text.replace(regex, (...args: unknown[]) => {
+      const replacedText = workingText.replace(regex, (...args: unknown[]) => {
         const fullMatch = String(args[0] ?? '');
         const lastArg = args[args.length - 1];
         const namedGroups: Record<string, string | undefined> | null =
@@ -229,6 +273,13 @@ export function applyRegexScripts(
 
         return replaced;
       });
+      text =
+        frozenWidgets.length > 0
+          ? replacedText.replace(
+              /\u0000TAVERN_HTML_WIDGET_(\d+)\u0000/g,
+              (_m, idxStr: string) => frozenWidgets[Number(idxStr)] ?? '',
+            )
+          : replacedText;
     } catch {
       // Defensive: never crash on a pathological user regex
     }
@@ -552,19 +603,19 @@ export function splitFloorSegments(input: string): FloorSegment[] {
 
   const segments: FloorSegment[] = [];
   // Match in priority order:
-  // 1) Fenced ```html ... ``` blocks
+  // 1) Fenced ```html ... ``` blocks (or bare ``` ... ``` blocks wrapping a full <!DOCTYPE html> / <html> document)
   // 2) Full <!DOCTYPE html>...</html> or <html>...</html> documents
   // 3) <details>...</details> blocks (only when NOT nested inside an unclosed outer container like <div>)
   const blockPattern =
-    /```html[ \t]*\r?\n([\s\S]*?)```|(<!doctype\s+html[\s\S]*?<\/html>|<html\b[\s\S]*?<\/html>)|(<details\b[\s\S]*?<\/details>)/gi;
+    /```html[ \t]*\r?\n([\s\S]*?)```|```[ \t]*\r?\n(\s*(?:<!doctype\s+html|<html\b)[\s\S]*?)```|(<!doctype\s+html[\s\S]*?<\/html>|<html\b[\s\S]*?<\/html>)|(<details\b[\s\S]*?<\/details>)/gi;
 
   let lastIndex = 0;
   let match: RegExpExecArray | null;
 
   while ((match = blockPattern.exec(input)) !== null) {
-    const fencedHtml = match[1];
-    const fullDocHtml = match[2];
-    const detailsHtml = match[3];
+    const fencedHtml = match[1] ?? match[2];
+    const fullDocHtml = match[3];
+    const detailsHtml = match[4];
 
     // If this <details> sits inside an unclosed outer <div>/<section>/etc., skip splitting so the outer wrapper stays intact
     if (detailsHtml !== undefined && hasUnclosedContainerTag(input.slice(lastIndex, match.index))) {
