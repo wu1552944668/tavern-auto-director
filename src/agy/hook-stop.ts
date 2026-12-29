@@ -11,7 +11,7 @@ import {
   mergeCharacterMatrix,
 } from '../core/character-matrix.js';
 import { ensureDirectorState } from '../core/story-director.js';
-import { closeDanglingCotTags } from '../core/regex-engine.js';
+import { closeDanglingCotTags, validateNarrativeHasProse } from '../core/regex-engine.js';
 import { computeServedFloorsHash } from '../core/writer-lease.js';
 import { evaluatePostCommitBackgroundWork } from './analyzer-runner.js';
 import { resolveDirectorSubagentTypes } from '../core/types.js';
@@ -107,6 +107,24 @@ export async function handleStopHook(
     (/^(?:✦\s*第\s*#\d+\s*楼|🧪|🎬|✏️|🛡️)/.test(trimmedReply) ||
       /(?:工坊(?:增量)?提案|导演参谋回复|两步人物驱动规划).*(?:已送达侧边栏|回执主|回报主)/.test(trimmedReply))
   ) {
+    return {};
+  }
+
+  // Reject CoT-only / unclosed-<think_nya> replies in Stop-Hook mode and prompt the writer once to finish prose
+  const proseCheck = validateNarrativeHasProse(reply.content);
+  if (!proseCheck.ok) {
+    const retryKey = `cot_retry:${boundTicketId ?? payload.executionNum ?? 'once'}`;
+    if (writerSession.stopHookCommittedTurnId !== retryKey) {
+      writerSession.stopHookCommittedTurnId = retryKey;
+      storage.saveSession(writerSession);
+      return {
+        decision: 'continue',
+        reason: `${proseCheck.reason}，尚未写入侧边栏。请立即闭合思维链并直接输出本轮完整的故事正文（不要重复刚才的思考内容）。`,
+      };
+    }
+    // Already retried once and still no prose: abort cleanly without polluting the story log
+    writerSession.stopHookCommittedTurnId = boundTicketId ?? 'aborted_cot_only';
+    storage.saveSession(writerSession);
     return {};
   }
 

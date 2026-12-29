@@ -3,7 +3,7 @@ import path from 'node:path';
 import { describe, it, expect } from 'vitest';
 import { evaluateMacros } from '../src/core/macro-engine.js';
 import { compilePreset, parsePresetJson } from '../src/core/preset-parser.js';
-import { applyRegexScripts, foldUnknownCustomTags, splitFloorSegments } from '../src/core/regex-engine.js';
+import { applyRegexScripts, foldUnknownCustomTags, splitFloorSegments, validateNarrativeHasProse } from '../src/core/regex-engine.js';
 import { applyMvuUpdates } from '../src/core/mvu-engine.js';
 import { buildSandboxedSrcDoc, parseSlashCommandAction, parseSlashCommandToMessage } from '../src/ui/sandbox-shim.js';
 import { applyHideImagesToSrcDoc, normalizeInlineHtmlForHideImages } from '../src/ui/FloorRenderer.js';
@@ -386,5 +386,26 @@ describe('synthetic multi-preset compilation & regex pipeline regression', () =>
     const doc = '<!DOCTYPE html><html><head></head><body><style>.card{background:#fff!important}</style><div class="card">Hi</div></body></html>';
     const hiddenDoc = applyHideImagesToSrcDoc(doc, true);
     expect(hiddenDoc.indexOf('__tavern_hide_img')).toBeGreaterThan(hiddenDoc.indexOf('.card{background:#fff!important}'));
+  });
+
+  it('rejects CoT-only or truncated unclosed <think_nya> outputs with zero story prose', () => {
+    const truncated = '<think_nya>\n喵呜~先按规矩梳理六个步骤……在探春的目光与动作上，附齐 `<summary>` 与 ';
+    const r1 = validateNarrativeHasProse(truncated);
+    expect(r1.ok).toBe(false);
+    expect(r1.unclosedCot).toBe(true);
+    expect(r1.proseChars).toBe(0);
+
+    const closedNoProse = '<think_nya>思考完毕</think_nya>\n<StatusPlaceHolderImpl/>';
+    const r2 = validateNarrativeHasProse(closedNoProse);
+    expect(r2.ok).toBe(false);
+    expect(r2.proseChars).toBe(0);
+
+    const validWithCot = '<think_nya>简短构思</think_nya>\n东厢房内四支红蜡高烧，王熙凤抬眸冷笑了一声，指尖轻轻叩在桌面。';
+    const r3 = validateNarrativeHasProse(validWithCot);
+    expect(r3.ok).toBe(true);
+    expect(r3.proseChars).toBeGreaterThan(20);
+
+    // Short plain prose without CoT tag stays allowed
+    expect(validateNarrativeHasProse('她推开门走了进来。').ok).toBe(true);
   });
 });

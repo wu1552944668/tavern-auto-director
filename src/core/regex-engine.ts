@@ -65,6 +65,54 @@ export function closeDanglingCotTags(input: string): string {
   return `${input.slice(0, splitPos)}\n</${dangling.tagName}${dangling.suffix}>\n${input.slice(splitPos)}`;
 }
 
+const ANY_COT_OPEN_RE =
+  /<(?:[a-z0-9_-]*(?:think|thought|reason|scratchpad)[a-z0-9_-]*|cot|report_nya)(~?)(?:\s[^>]*)?>/i;
+const PAIRED_COT_BLOCK_RE =
+  /<((?:[a-z0-9_-]*(?:think|thought|reason|scratchpad)[a-z0-9_-]*)|cot|report_nya)(~?)(?:\s[^>]*)?>[\s\S]*?<\/\1\2\s*>/gi;
+const UNCLOSED_COT_TAIL_RE =
+  /<(?:[a-z0-9_-]*(?:think|thought|reason|scratchpad)[a-z0-9_-]*|cot|report_nya)(~?)(?:\s[^>]*)?>[\s\S]*$/i;
+const META_BLOCK_RE =
+  /<(update|updatevariable|memory_summary|char_state_update|characters)(?:\s[^>]*)?>[\s\S]*?<\/\1\s*>|<StatusPlaceHolderImpl\s*\/>|<!--[\s\S]*?-->/gi;
+
+/**
+ * Validates that a model output containing a CoT tag (`<think_nya>`, `<think>`, etc.) actually
+ * includes story prose outside the CoT block rather than truncating inside an unclosed CoT tag
+ * or emitting CoT-only without prose.
+ */
+export function validateNarrativeHasProse(rawInput: string, minProseChars = 20): {
+  ok: boolean;
+  proseChars: number;
+  unclosedCot: boolean;
+  reason?: string;
+} {
+  const raw = String(rawInput ?? '');
+  if (!ANY_COT_OPEN_RE.test(raw)) {
+    const plainLen = raw.replace(/\s+/g, '').length;
+    return { ok: true, proseChars: plainLen, unclosedCot: false };
+  }
+  const healed = closeDanglingCotTags(raw);
+  const withoutPairedCot = healed.replace(PAIRED_COT_BLOCK_RE, '');
+  const unclosedCot = UNCLOSED_COT_TAIL_RE.test(withoutPairedCot);
+  const withoutAnyCot = withoutPairedCot.replace(UNCLOSED_COT_TAIL_RE, '');
+  const proseOnly = withoutAnyCot
+    .replace(META_BLOCK_RE, '')
+    .replace(/<\/?(?:game|content|story|narrative|prose|response|text|main_text|body_text)(?:\s[^>]*)?>/gi, '')
+    .replace(/\s+/g, '')
+    .trim();
+
+  if (proseOnly.length < minProseChars) {
+    return {
+      ok: false,
+      proseChars: proseOnly.length,
+      unclosedCot,
+      reason: unclosedCot
+        ? `检测到思维链标签（如 <think_nya>）未闭合且缺少正文（有效正文仅 ${proseOnly.length} 字），疑似思考过长被截断`
+        : `检测到回复仅包含思维链而无实际正文内容（有效正文仅 ${proseOnly.length} 字）`,
+    };
+  }
+  return { ok: true, proseChars: proseOnly.length, unclosedCot };
+}
+
 export type FloorSegment =
   | { kind: 'text'; content: string }
   | { kind: 'html'; html: string }

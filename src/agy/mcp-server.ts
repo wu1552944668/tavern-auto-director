@@ -44,7 +44,7 @@ import {
   buildPromptPaddingBlock,
   resolvePromptPaddingConfig,
 } from '../core/prompt-padding.js';
-import { closeDanglingCotTags } from '../core/regex-engine.js';
+import { closeDanglingCotTags, validateNarrativeHasProse } from '../core/regex-engine.js';
 import { rollAutoTurnEvent, rollDice } from '../core/dice-engine.js';
 import { CanonShelfStore, formatWorkStyleProfileBlock } from '../core/canon-shelf.js';
 import { exportNovelAsEpub, exportNovelAsReaderHtml } from '../core/epub-exporter.js';
@@ -906,6 +906,28 @@ server.registerTool(
           },
         ],
         structuredContent: { ok: false, cancelled: true },
+      };
+    }
+
+    // Reject CoT-only or truncated unclosed-<think_nya> commits so broken floors never pollute the story log!
+    const proseCheck = validateNarrativeHasProse(args.narrative);
+    if (!proseCheck.ok) {
+      return {
+        isError: true,
+        content: [
+          {
+            type: 'text',
+            text:
+              `❌ 拒绝写入本楼：${proseCheck.reason}。未写入存档、未推进轮次。\n` +
+              `请立即精简思维链（控制在 300 字以内并务必闭合 </think_nya>），然后把完整的故事正文（含状态栏/选项等预设要求）重新调用 story_commit_turn 提交！`,
+          },
+        ],
+        structuredContent: {
+          ok: false,
+          rejected: 'COT_ONLY_NO_PROSE',
+          proseChars: proseCheck.proseChars,
+          unclosedCot: proseCheck.unclosedCot,
+        },
       };
     }
 
