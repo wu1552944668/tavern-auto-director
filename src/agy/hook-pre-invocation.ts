@@ -327,6 +327,65 @@ export function handlePreInvocation(
     };
   }
 
+  // Direct routing for Interactive Director Advisor triggered quietly from side-pane Director Console
+  // Placed BEFORE `lastUserInputHash` / `invocationNum` dedup (just like World-Forge & Chapter-Rewrite)
+  // because `pendingDirectorAdvisorTicket` is a one-shot token cleared immediately on consumption;
+  // consecutive Director Console queries share the exact same literal trigger text `[Gatekeeper] 派发已就绪的导演参谋`.
+  const advisorTriggerMatch = /^\[Gatekeeper\]\s*(?:派发已就绪的导演参谋|派发导演参谋(?:\s*\[turn:([a-zA-Z0-9_-]+)\])?)/i.exec(
+    lastUserInput.trim(),
+  );
+  if (advisorTriggerMatch) {
+    const sharedForAdvisor = convId === 'default' ? session : storage.getSession('default');
+    const ticketId =
+      advisorTriggerMatch[1] ||
+      session.pendingDirectorAdvisorTicket ||
+      sharedForAdvisor.pendingDirectorAdvisorTicket;
+    const followUpTicketId =
+      session.pendingDirectorAdvisorFollowUpTicket ||
+      sharedForAdvisor.pendingDirectorAdvisorFollowUpTicket;
+    if (session.pendingDirectorAdvisorTicket === ticketId || session.pendingDirectorAdvisorFollowUpTicket) {
+      session.pendingDirectorAdvisorTicket = undefined;
+      session.pendingDirectorAdvisorFollowUpTicket = undefined;
+      storage.saveSession(session);
+    }
+    if (
+      sharedForAdvisor !== session &&
+      (sharedForAdvisor.pendingDirectorAdvisorTicket === ticketId || sharedForAdvisor.pendingDirectorAdvisorFollowUpTicket)
+    ) {
+      sharedForAdvisor.pendingDirectorAdvisorTicket = undefined;
+      sharedForAdvisor.pendingDirectorAdvisorFollowUpTicket = undefined;
+      storage.saveSession(sharedForAdvisor);
+    }
+    if (!ticketId) {
+      return {};
+    }
+    const modelTier = config.autoDirectorModel ?? 'inherit';
+    if (followUpTicketId) {
+      return {
+        injectSteps: [
+          {
+            systemMessage: {
+              systemMessage: [
+                `[Gatekeeper · Two-Step Serial Director Router] Execute this two-call character-first planning pipeline strictly IN SERIAL (NEVER in parallel):`,
+                `1. Call 1 (Character State Settlement ONLY): invoke_subagent(TypeName="director-advisor", Model="${modelTier}", Role="Character State Analyst", Prompt="开始 [turn:${ticketId}]，请专心考据并锚定当前节点全员独立生活状态卡（本步物理禁止构思后续剧情大纲或分支），通过 director_commit_reply 提交 suggestedCharacterMatrix。"). Wait for Call 1 to complete, then immediately call manage_subagents(Action="kill") on Call 1's subagent.`,
+                `2. Call 2 (Motivation Collision & Phased Blueprint): ONLY AFTER Call 1 has finished and been killed, call invoke_subagent(TypeName="director-advisor", Model="${modelTier}", Role="Phased Plot Director", Prompt="开始 [turn:${followUpTicketId}]，请严格基于刚刚落盘的底层全员生活状态卡作为不可篡改的前提，碰撞推导多路线可能性与近细远粗阶段蓝图，通过 director_commit_reply 提交。"). Wait for Call 2 to complete, call manage_subagents(Action="kill"), and reply with ONLY: 🎬 两步人物驱动规划已送达侧边栏.`,
+              ].join('\n'),
+            },
+          },
+        ],
+      };
+    }
+    return {
+      injectSteps: [
+        {
+          systemMessage: {
+            systemMessage: `[Gatekeeper · Director Advisor Router] Delegate this read-only Director Console query via invoke_subagent(TypeName="director-advisor", Model="${modelTier}", Role="Director Advisor", Prompt="开始 [turn:${ticketId}]，请基于完整上下文回复玩家，并通过 director_commit_reply 提交至侧边栏导演控制台。"), wait for completion, call manage_subagents(Action="kill"), and reply with ONLY: 🎬 导演参谋回复已送达侧边栏.`,
+          },
+        },
+      ],
+    };
+  }
+
   // Direct routing for In-Place Annotated Chapter Rewrite triggered from side-pane floor card
   const rewriteTriggerMatch = /^\[Gatekeeper\]\s*派发已就绪的章节批注重写(?:\s*\[turn:([a-zA-Z0-9_-]+)\])?/i.exec(
     lastUserInput.trim(),
@@ -541,48 +600,6 @@ export function handlePreInvocation(
       }
       dispatchedInput = lastUserInput;
       dispatchedAt = now;
-    }
-
-    // Direct routing for Interactive Director Advisor triggered quietly from side-pane Director Console
-    const advisorTriggerMatch = /^\[Gatekeeper\]\s*(?:派发已就绪的导演参谋|派发导演参谋(?:\s*\[turn:([a-zA-Z0-9_-]+)\])?)/i.exec(
-      lastUserInput.trim(),
-    );
-    if (!hasFreshStagedInput && advisorTriggerMatch) {
-      const ticketId = advisorTriggerMatch[1] || session.pendingDirectorAdvisorTicket;
-      const followUpTicketId = session.pendingDirectorAdvisorFollowUpTicket;
-      session.pendingDirectorAdvisorTicket = undefined;
-      session.pendingDirectorAdvisorFollowUpTicket = undefined;
-      session.lastUserInputHash = inputHash;
-      session.lastDispatchedUserStep = currentUserStepStamp ?? undefined;
-      storage.saveSession(session);
-      if (!ticketId) {
-        return {};
-      }
-      const modelTier = config.autoDirectorModel ?? 'inherit';
-      if (followUpTicketId) {
-        return {
-          injectSteps: [
-            {
-              systemMessage: {
-                systemMessage: [
-                  `[Gatekeeper · Two-Step Serial Director Router] Execute this two-call character-first planning pipeline strictly IN SERIAL (NEVER in parallel):`,
-                  `1. Call 1 (Character State Settlement ONLY): invoke_subagent(TypeName="director-advisor", Model="${modelTier}", Role="Character State Analyst", Prompt="开始 [turn:${ticketId}]，请专心考据并锚定当前节点全员独立生活状态卡（本步物理禁止构思后续剧情大纲或分支），通过 director_commit_reply 提交 suggestedCharacterMatrix。"). Wait for Call 1 to complete, then immediately call manage_subagents(Action="kill") on Call 1's subagent.`,
-                  `2. Call 2 (Motivation Collision & Phased Blueprint): ONLY AFTER Call 1 has finished and been killed, call invoke_subagent(TypeName="director-advisor", Model="${modelTier}", Role="Phased Plot Director", Prompt="开始 [turn:${followUpTicketId}]，请严格基于刚刚落盘的底层全员生活状态卡作为不可篡改的前提，碰撞推导多路线可能性与近细远粗阶段蓝图，通过 director_commit_reply 提交。"). Wait for Call 2 to complete, call manage_subagents(Action="kill"), and reply with ONLY: 🎬 两步人物驱动规划已送达侧边栏.`,
-                ].join('\n'),
-              },
-            },
-          ],
-        };
-      }
-      return {
-        injectSteps: [
-          {
-            systemMessage: {
-              systemMessage: `[Gatekeeper · Director Advisor Router] Delegate this read-only Director Console query via invoke_subagent(TypeName="director-advisor", Model="${modelTier}", Role="Director Advisor", Prompt="开始 [turn:${ticketId}]，请基于完整上下文回复玩家，并通过 director_commit_reply 提交至侧边栏导演控制台。"), wait for completion, call manage_subagents(Action="kill"), and reply with ONLY: 🎬 导演参谋回复已送达侧边栏.`,
-            },
-          },
-        ],
-      };
     }
 
     // Allow explicit Auto-Director control commands (from chat or side-pane) to bypass single-turn ticket staging
