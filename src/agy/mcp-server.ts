@@ -4635,6 +4635,29 @@ registerAppAction(
       mimeType = 'text/markdown;charset=utf-8';
     }
 
+    const savedPaths: string[] = [];
+    try {
+      const primaryOutDir = path.join(storage.rootDir, 'exports');
+      fs.mkdirSync(primaryOutDir, { recursive: true });
+      const primaryPath = path.join(primaryOutDir, filename);
+      fs.writeFileSync(primaryPath, content, 'utf8');
+      savedPaths.push(primaryPath);
+    } catch {
+      // ignore
+    }
+    const workspaceHint = 'D:/文档/antigravity-anka';
+    if (fs.existsSync(workspaceHint)) {
+      try {
+        const wsExportDir = path.join(workspaceHint, '小说导出');
+        fs.mkdirSync(wsExportDir, { recursive: true });
+        const wsPath = path.join(wsExportDir, filename);
+        fs.writeFileSync(wsPath, content, 'utf8');
+        savedPaths.unshift(wsPath);
+      } catch {
+        // ignore
+      }
+    }
+
     return {
       content: [{ type: 'text', text: `exported ${turns.length} turns as ${format}` }],
       structuredContent: {
@@ -4643,6 +4666,8 @@ registerAppAction(
         content,
         turnCount: turns.length,
         format,
+        savedPath: savedPaths[0] ?? '',
+        savedPaths,
       },
     };
   },

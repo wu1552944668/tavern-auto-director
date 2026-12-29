@@ -1303,7 +1303,7 @@ export function AppView() {
   async function handleExportSlot(slotId: string | undefined, format: 'bundle' | 'st_jsonl' | 'markdown') {
     setStatusMsg('正在打包导出存档...');
     const res = (await callTool('story_app_export_slot', { slotId, format })) as
-      | { filename?: string; mimeType?: string; content?: string; turnCount?: number; error?: string }
+      | { filename?: string; mimeType?: string; content?: string; turnCount?: number; savedPath?: string; error?: string }
       | undefined;
     if (!res || res.error || typeof res.content !== 'string') {
       setStatusMsg(`导出失败: ${res?.error || '未知错误'}`);
@@ -1319,9 +1319,17 @@ export function AppView() {
       a.click();
       a.remove();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
-      setStatusMsg(`已导出 ${res.filename}（共 ${res.turnCount ?? 0} 轮）`);
+      setStatusMsg(
+        res.savedPath
+          ? `✅ 已导出至 ${res.savedPath}（共 ${res.turnCount ?? 0} 轮）`
+          : `已导出 ${res.filename}（共 ${res.turnCount ?? 0} 轮）`,
+      );
     } catch (err) {
-      setStatusMsg(`下载导出文件失败: ${err instanceof Error ? err.message : String(err)}`);
+      setStatusMsg(
+        res.savedPath
+          ? `✅ 已保存至 ${res.savedPath}（共 ${res.turnCount ?? 0} 轮）`
+          : `下载导出文件失败: ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
   }
 
