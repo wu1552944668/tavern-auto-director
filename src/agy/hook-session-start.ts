@@ -119,6 +119,7 @@ export function buildWriterTicketInjection(
     const parentSession = storage.getSession(targetConvId);
     const writerSession = storage.getSession(writerConvId);
     writerSession.isWriterSubagent = true;
+    writerSession.writerUsesMcpTool = true;
     writerSession.parentConversationId = targetConvId;
     storage.saveSession(writerSession);
 

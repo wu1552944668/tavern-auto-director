@@ -100,8 +100,13 @@ export async function handleStopHook(
     return {};
   }
 
-  // If the writer already emitted only a 1-line receipt (e.g. after calling story_commit_turn manually), don't double-commit
-  if (/^✦\s*第\s*#\d+\s*楼/.test(reply.content.trim()) && reply.content.trim().length < 160) {
+  // If the subagent emitted only a 1-line neutral receipt (story_commit_turn / world-forge / director-advisor / rewrite), never commit it as a story floor
+  const trimmedReply = reply.content.trim();
+  if (
+    trimmedReply.length < 180 &&
+    (/^(?:✦\s*第\s*#\d+\s*楼|🧪|🎬|✏️|🛡️)/.test(trimmedReply) ||
+      /(?:工坊(?:增量)?提案|导演参谋回复|两步人物驱动规划).*(?:已送达侧边栏|回执主|回报主)/.test(trimmedReply))
+  ) {
     return {};
   }
 
