@@ -487,7 +487,9 @@ export function AppView() {
   >('chronicle_spine');
   const [liveTask, setLiveTask] = useState<BackgroundTaskStatus | null>(null);
   const [nowTick, setNowTick] = useState<number>(() => Date.now());
-  const [toolbarMenu, setToolbarMenu] = useState<'none' | 'slots' | 'jump'>('none');
+  const [toolbarMenu, setToolbarMenu] = useState<'none' | 'slots' | 'jump' | 'skip'>('none');
+  const [openFloorMenuId, setOpenFloorMenuId] = useState<string | null>(null);
+  const [stateSubTab, setStateSubTab] = useState<'live' | 'appearance' | 'engine'>('live');
   const [jumpFloorInput, setJumpFloorInput] = useState<string>('');
   const [highlightedFloor, setHighlightedFloor] = useState<number | null>(null);
   const [directorTab, setDirectorTab] = useState<'cruise' | 'novel' | 'chat'>('cruise');
@@ -2568,6 +2570,26 @@ export function AppView() {
             </div>
           )}
 
+          {activeCard && (
+            <CharacterMatrixBoard
+              mode="reader-strip"
+              app={appRef.current}
+              windowConvId={windowConvIdRef.current}
+              characterMatrix={data.characterMatrix ?? []}
+              matrixGreetingStale={Boolean(data.matrixGreetingStale)}
+              maxFloorIndex={allStoryTurns.at(-1)?.index ?? 0}
+              canDispatchDirector={canMessage}
+              directorSending={directorSending}
+              onMatrixUpdated={(next) =>
+                setData((prev) =>
+                  prev ? { ...prev, characterMatrix: next, matrixGreetingStale: false } : prev,
+                )
+              }
+              onDispatchDirectorPrompt={(p) => dispatchDirectorAdvisorPrompt(p)}
+              onStatusMsg={setStatusMsg}
+            />
+          )}
+
           <div className="chat-stream" ref={chatStreamRef}>
             {!activeCard && (
               <div className="story-paper">
@@ -2958,37 +2980,6 @@ export function AppView() {
                             </button>
                           </>
                         )}
-                        <button
-                          className={`btn btn-xs ${editingDirectiveTurnId === t.turnId ? 'btn-primary' : ''}`}
-                          onClick={() => {
-                            if (editingDirectiveTurnId === t.turnId) {
-                              setEditingDirectiveTurnId(null);
-                            } else {
-                              const initialDir =
-                                t.directorDirective ||
-                                (idx === arr.length - 1 ? (data.activeDirectorDirective ?? '') : '');
-                              setEditingDirectiveTurnId(t.turnId);
-                              setDirectiveDraft(initialDir);
-                            }
-                          }}
-                          title="查看或手动修改本楼导演指令（并可一键同步为下一楼生效导演指令）"
-                        >
-                          🎬 指令
-                        </button>
-                        <button
-                          className={`btn btn-xs ${rewritingTurnId === t.turnId ? 'btn-primary' : ''}`}
-                          onClick={() => {
-                            if (rewritingTurnId === t.turnId) {
-                              setRewritingTurnId(null);
-                            } else {
-                              setRewritingTurnId(t.turnId);
-                              setRewriteNoteDraft(t.lastRewriteNote || '');
-                            }
-                          }}
-                          title="指明本章哪里保留、哪里有问题怎么改，由隔离写手原地重写（保留旧版可撤回）"
-                        >
-                          ✏️ 批注重写
-                        </button>
                         {t.previousNarrative && (
                           <button
                             className="btn btn-xs"
@@ -3002,19 +2993,19 @@ export function AppView() {
                           </button>
                         )}
                         <button
-                          className="btn btn-xs"
-                          disabled={Boolean(playerEdit) || rollingBack}
-                          onClick={async () => {
-                            const ok = await callTool('story_app_rollback_turn', {
-                              turnId: t.turnId,
-                              inclusive: true,
-                            });
-                            if (ok) {
-                              setStatusMsg(`已保留至第 #${t.index} 楼（可点分支续写或从下一章重新推演）`);
-                            }
-                          }}
+                          className={`btn btn-xs ${
+                            openFloorMenuId === t.turnId ||
+                            rewritingTurnId === t.turnId ||
+                            editingDirectiveTurnId === t.turnId
+                              ? 'btn-primary'
+                              : ''
+                          }`}
+                          title="更多本楼操作（定向批注重写 / 查看编辑导演指令 / 保留至此）"
+                          onClick={() =>
+                            setOpenFloorMenuId((prev) => (prev === t.turnId ? null : t.turnId))
+                          }
                         >
-                          保留至此
+                          ⋯
                         </button>
                         <button
                           className="btn btn-xs btn-danger"
@@ -3026,6 +3017,73 @@ export function AppView() {
                         </button>
                       </div>
                     </div>
+                    {openFloorMenuId === t.turnId && (
+                      <div
+                        style={{
+                          display: 'flex',
+                          flexWrap: 'wrap',
+                          gap: 6,
+                          alignItems: 'center',
+                          justifyContent: 'flex-end',
+                          padding: '5px 8px',
+                          marginBottom: 6,
+                          borderRadius: 6,
+                          background: 'rgba(15, 23, 42, 0.55)',
+                          border: '1px solid rgba(148, 163, 184, 0.2)',
+                        }}
+                      >
+                        <button
+                          className={`btn btn-xs ${rewritingTurnId === t.turnId ? 'btn-primary' : ''}`}
+                          onClick={() => {
+                            setOpenFloorMenuId(null);
+                            if (rewritingTurnId === t.turnId) {
+                              setRewritingTurnId(null);
+                            } else {
+                              setRewritingTurnId(t.turnId);
+                              setRewriteNoteDraft(t.lastRewriteNote || '');
+                            }
+                          }}
+                          title="指明本章哪里保留、哪里有问题怎么改，由隔离写手原地重写（保留旧版可撤回）"
+                        >
+                          ✏️ 批注重写
+                        </button>
+                        <button
+                          className={`btn btn-xs ${editingDirectiveTurnId === t.turnId ? 'btn-primary' : ''}`}
+                          onClick={() => {
+                            setOpenFloorMenuId(null);
+                            if (editingDirectiveTurnId === t.turnId) {
+                              setEditingDirectiveTurnId(null);
+                            } else {
+                              const initialDir =
+                                t.directorDirective ||
+                                (idx === arr.length - 1 ? (data.activeDirectorDirective ?? '') : '');
+                              setEditingDirectiveTurnId(t.turnId);
+                              setDirectiveDraft(initialDir);
+                            }
+                          }}
+                          title="查看或手动修改本楼导演指令（并可一键同步为下一楼生效导演指令）"
+                        >
+                          🎬 导演指令
+                        </button>
+                        <button
+                          className="btn btn-xs"
+                          disabled={Boolean(playerEdit) || rollingBack}
+                          onClick={async () => {
+                            setOpenFloorMenuId(null);
+                            const ok = await callTool('story_app_rollback_turn', {
+                              turnId: t.turnId,
+                              inclusive: true,
+                            });
+                            if (ok) {
+                              setStatusMsg(`已保留至第 #${t.index} 楼（后续楼层已裁剪，角色状态与总账已同步回退）`);
+                            }
+                          }}
+                          title="保留到当前楼层并裁剪后续楼层（自动同步回退角色状态卡、MVU 与时间线总账）"
+                        >
+                          ✂️ 保留至此
+                        </button>
+                      </div>
+                    )}
                     {rewritingTurnId === t.turnId && (
                       <div
                         style={{
@@ -3748,6 +3806,7 @@ export function AppView() {
                     canonSeries={data.canonSeries ?? []}
                     characterMatrix={data.characterMatrix ?? []}
                     matrixGreetingStale={Boolean(data.matrixGreetingStale)}
+                    maxFloorIndex={allStoryTurns.at(-1)?.index ?? 0}
                     phasedPlan={data.phasedPlan ?? null}
                     canDispatchDirector={canMessage}
                     directorSending={directorSending}
@@ -3889,20 +3948,6 @@ export function AppView() {
                     <option value="low">🎲 随机：轻度 12%（不刹车）</option>
                     <option value="medium">🎲 随机：标准 36%（极值刹车）</option>
                     <option value="high">🎲 随机：高能 56%（安科向）</option>
-                  </select>
-                  <select
-                    className="input"
-                    style={{ fontSize: 11, padding: '2px 6px', height: 24, width: 'auto' }}
-                    value={data.config.directorSubagentType ?? 'story-writer'}
-                    onChange={(e) =>
-                      callTool('story_app_update_config', {
-                        directorSubagentType: e.target.value as 'story-writer' | 'self',
-                      })
-                    }
-                    title="子智能体类型开关"
-                  >
-                    <option value="story-writer">子体：story-writer</option>
-                    <option value="self">子体：self</option>
                   </select>
                   <select
                     className="input"
@@ -4102,6 +4147,19 @@ export function AppView() {
                       >
                         + 新存档
                       </button>
+                      <button
+                        className="btn btn-xs"
+                        onClick={() => {
+                          const curSlot = data.activeChatSlot || 'default';
+                          const curLabel =
+                            (data.chatSlots ?? []).find((s) => s.slotId === curSlot)?.label ?? curSlot;
+                          setToolbarMenu('none');
+                          handleRenameSlot(curSlot, curLabel);
+                        }}
+                        title="重命名当前存档"
+                      >
+                        ✏️ 改名
+                      </button>
                       {(data.chatSlots?.length ?? 0) > 1 && (data.activeChatSlot || 'default') !== 'default' && (
                         <button
                           className={`btn btn-xs ${confirmDeleteSlotId === (data.activeChatSlot || 'default') ? 'btn-danger' : ''}`}
@@ -4123,28 +4181,6 @@ export function AppView() {
                           {confirmDeleteSlotId === (data.activeChatSlot || 'default') ? '确认删档？' : '🗑 删当前存档'}
                         </button>
                       )}
-                      {(data.storyTurns?.length ?? 0) > 0 && (
-                        <button
-                          className="btn btn-xs"
-                          onClick={() => {
-                            setToolbarMenu('none');
-                            handleExportNovel('epub');
-                          }}
-                          title="一键导出带章节目录树的标准 .epub 电子书"
-                        >
-                          📕 导出 EPUB
-                        </button>
-                      )}
-                      <button
-                        className="btn btn-xs"
-                        onClick={() => {
-                          setToolbarMenu('none');
-                          handleExportSlot(data.activeChatSlot || 'default', 'bundle');
-                        }}
-                        title="导出当前存档完整备份（含 MVU 变量状态与全部楼层）"
-                      >
-                        ⬇ 导出存档
-                      </button>
                       <label
                         className="btn btn-xs"
                         style={{ cursor: 'pointer', display: 'inline-flex', alignItems: 'center' }}
@@ -4161,6 +4197,105 @@ export function AppView() {
                           }}
                         />
                       </label>
+                    </div>
+                    <div
+                      style={{
+                        display: 'flex',
+                        flexWrap: 'wrap',
+                        gap: 6,
+                        alignItems: 'center',
+                        borderTop: '1px solid rgba(148,163,184,0.16)',
+                        paddingTop: 6,
+                      }}
+                    >
+                      <span className="muted" style={{ fontSize: 11 }}>导出当前档：</span>
+                      {(data.storyTurns?.length ?? 0) > 0 && (
+                        <button
+                          className="btn btn-xs"
+                          onClick={() => {
+                            setToolbarMenu('none');
+                            handleExportNovel('epub');
+                          }}
+                          title="一键导出带章节目录树的标准 .epub 电子书"
+                        >
+                          📕 EPUB
+                        </button>
+                      )}
+                      <button
+                        className="btn btn-xs"
+                        onClick={() => {
+                          setToolbarMenu('none');
+                          handleExportSlot(data.activeChatSlot || 'default', 'bundle');
+                        }}
+                        title="导出当前存档完整备份（.tavern.json，含 MVU 变量、角色状态与时间线总账）"
+                      >
+                        📦 备份JSON
+                      </button>
+                      <button
+                        className="btn btn-xs"
+                        onClick={() => {
+                          setToolbarMenu('none');
+                          handleExportSlot(data.activeChatSlot || 'default', 'st_jsonl');
+                        }}
+                        title="导出 SillyTavern 兼容聊天记录 (.jsonl)"
+                      >
+                        💬 ST(.jsonl)
+                      </button>
+                      <button
+                        className="btn btn-xs"
+                        onClick={() => {
+                          setToolbarMenu('none');
+                          handleExportSlot(data.activeChatSlot || 'default', 'markdown');
+                        }}
+                        title="导出纯净小说阅读稿 (.md)"
+                      >
+                        📝 Markdown
+                      </button>
+                    </div>
+                  </>
+                )}
+
+                {toolbarMenu === 'skip' && activeCard && (
+                  <>
+                    <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+                      <span style={{ fontWeight: 600 }}>⏩ 跨幕推进（自动停在下一拍互动开端）</span>
+                      <button className="btn btn-xs" onClick={() => setToolbarMenu('none')}>
+                        收起
+                      </button>
+                    </div>
+                    {composerText.trim() ? (
+                      <div className="muted" style={{ fontSize: 11, color: '#fcd34d' }}>
+                        🎯 将以输入框当前草稿作为跨幕目标落点：「{composerText.trim().slice(0, 48)}
+                        {composerText.trim().length > 48 ? '…' : ''}」
+                      </div>
+                    ) : (
+                      <div className="muted" style={{ fontSize: 11 }}>
+                        💡 可直接点选，也可先在上方输入框写一句跨幕目标（如「跳到晚饭后阳台独处」）再点选。
+                      </div>
+                    )}
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                      <button
+                        className="btn btn-xs btn-primary"
+                        disabled={!canMessage || Boolean(pendingSend)}
+                        onClick={() => {
+                          const note = (composerRef.current?.value ?? composerTextRef.current).trim();
+                          setToolbarMenu('none');
+                          void sendTextToChat(note ? `⏩ 小跨幕：${note}` : '⏩ 小跨幕');
+                        }}
+                      >
+                        ⏩ 小跨幕（收束寒暄/赶路，切入下一拍）
+                      </button>
+                      <button
+                        className="btn btn-xs"
+                        disabled={!canMessage || Boolean(pendingSend)}
+                        onClick={() => {
+                          const note = (composerRef.current?.value ?? composerTextRef.current).trim();
+                          setToolbarMenu('none');
+                          void sendTextToChat(note ? `⏭️ 大跨幕：${note}` : '⏭️ 大跨幕');
+                        }}
+                      >
+                        ⏭️ 大跨幕（蒙太奇跨过日常/筹备，至下一关键节点前夕）
+                      </button>
                     </div>
                   </>
                 )}
@@ -4366,30 +4501,20 @@ export function AppView() {
                 >
                   ↻ 重Roll
                 </button>
-                <button
-                  className="btn btn-xs"
-                  style={{ whiteSpace: 'nowrap', padding: '3px 6px' }}
-                  disabled={!canMessage || Boolean(pendingSend) || !activeCard}
-                  onClick={() => {
-                    const note = (composerRef.current?.value ?? composerTextRef.current).trim();
-                    void sendTextToChat(note ? `⏩ 小跨幕：${note}` : '⏩ 小跨幕');
-                  }}
-                  title="小跨幕（Skip Small）：自然收束眼前琐碎过渡（赶路/收拾/已聊完的寒暄），直接切入下一拍有看点的互动开端并利落停笔（输入框若有文字会作为跨幕目标落点）"
-                >
-                  ⏩ 小跨幕
-                </button>
-                <button
-                  className="btn btn-xs"
-                  style={{ whiteSpace: 'nowrap', padding: '3px 6px' }}
-                  disabled={!canMessage || Boolean(pendingSend) || !activeCard}
-                  onClick={() => {
-                    const note = (composerRef.current?.value ?? composerTextRef.current).trim();
-                    void sendTextToChat(note ? `⏭️ 大跨幕：${note}` : '⏭️ 大跨幕');
-                  }}
-                  title="大跨幕（Skip Large）：蒙太奇跨过接下来一段平稳日常或筹备期，推进至下一个关键节点前夕并在第一拍互动处停笔（输入框若有文字会作为跨幕目标落点）"
-                >
-                  ⏭️ 大跨幕
-                </button>
+                {activeCard && (
+                  <button
+                    className={`btn btn-xs ${toolbarMenu === 'skip' ? 'btn-primary' : ''}`}
+                    style={{ whiteSpace: 'nowrap', padding: '3px 7px' }}
+                    disabled={!canMessage || Boolean(pendingSend)}
+                    onClick={() => {
+                      setShowAutoDirector(false);
+                      setToolbarMenu((m) => (m === 'skip' ? 'none' : 'skip'));
+                    }}
+                    title="跨幕推进（小跨幕收束琐碎过渡 / 大跨幕蒙太奇推进至下一关键节点前夕）"
+                  >
+                    ⏩ 跨幕 ▾
+                  </button>
+                )}
               </div>
 
               <div style={{ display: 'flex', flexWrap: 'nowrap', gap: 4, alignItems: 'center' }}>
@@ -6215,6 +6340,29 @@ export function AppView() {
 
           {tab === 'state' && (
             <>
+              <div className="row" style={{ gap: 6, flexWrap: 'wrap', justifyContent: 'flex-start' }}>
+                <button
+                  className={`btn btn-xs ${stateSubTab === 'live' ? 'btn-primary' : ''}`}
+                  onClick={() => setStateSubTab('live')}
+                >
+                  📊 实时状态（角色卡 · MVU）
+                </button>
+                <button
+                  className={`btn btn-xs ${stateSubTab === 'appearance' ? 'btn-primary' : ''}`}
+                  onClick={() => setStateSubTab('appearance')}
+                >
+                  🎨 外观 · 人设 · 作者注释
+                </button>
+                <button
+                  className={`btn btn-xs ${stateSubTab === 'engine' ? 'btn-primary' : ''}`}
+                  onClick={() => setStateSubTab('engine')}
+                >
+                  ⚙️ 引擎 · 净化 · 外部通道
+                </button>
+              </div>
+
+              {stateSubTab === 'live' && (
+                <>
               {activeCard &&
                 (activeCard.hasFrontendHtml ||
                   activeCard.hasHelperScripts ||
@@ -6317,6 +6465,7 @@ export function AppView() {
                   windowConvId={windowConvIdRef.current}
                   characterMatrix={data.characterMatrix ?? []}
                   matrixGreetingStale={Boolean(data.matrixGreetingStale)}
+                  maxFloorIndex={allStoryTurns.at(-1)?.index ?? 0}
                   canDispatchDirector={canMessage}
                   directorSending={directorSending}
                   onMatrixUpdated={(next) =>
@@ -6337,21 +6486,28 @@ export function AppView() {
                   )}
                 </div>
                 <MvuTreeView data={data.statData ?? {}} />
-              </div>
-
-              <div className="card-box">
-                <strong>基础状态栏</strong>
-                <div className="muted">时辰：{data.sessionState.timeOfDay || '未记录'} · 地点：{data.sessionState.location || '未记录'}</div>
-                <div className="muted">情绪：{data.sessionState.mood || '未记录'} · 好感：{data.sessionState.affection}</div>
-                <div className="muted">衣着：{data.sessionState.outfit || '未记录'}</div>
-                {data.sessionState.inventory.length > 0 && (
-                  <div className="muted">背包：{data.sessionState.inventory.join('、')}</div>
+                {(data.sessionState.inventory.length > 0 || Boolean(data.sessionState.summary)) && (
+                  <div
+                    className="muted"
+                    style={{
+                      marginTop: 6,
+                      paddingTop: 6,
+                      borderTop: '1px dashed rgba(148,163,184,0.18)',
+                      fontSize: 11.5,
+                    }}
+                  >
+                    {data.sessionState.inventory.length > 0 && (
+                      <div>🎒 背包：{data.sessionState.inventory.join('、')}</div>
+                    )}
+                    {data.sessionState.summary && <div>📝 场景摘要：{data.sessionState.summary}</div>}
+                  </div>
                 )}
-                {data.sessionState.summary && (
-                  <div className="muted">摘要：{data.sessionState.summary}</div>
-                )}
               </div>
+                </>
+              )}
 
+              {stateSubTab === 'appearance' && (
+                <>
               <div className="card-box">
                 <strong>玩家人设库（多套 User Persona 一键切换）</strong>
                 <UserPersonas
@@ -6553,9 +6709,18 @@ export function AppView() {
                   }
                 />
               </div>
+                </>
+              )}
 
+              {stateSubTab === 'engine' && (
+                <>
               <div className="card-box">
-                <strong>剧情渲染与世界书设置</strong>
+                <div className="row" style={{ flexWrap: 'wrap', gap: 6 }}>
+                  <strong>剧情渲染 · 写手调度 · 净化与通道</strong>
+                  <span className="mem-badge full" style={{ flexShrink: 0 }} title="主窗口零正文隔离，写手固定锁定为 story-writer">
+                    🛡️ 单窗口导演隔离 · story-writer 已锁定
+                  </span>
+                </div>
                 <div className="row">
                   <span className="muted">启用预设/角色卡正则美化（持久化）</span>
                   <label className="st-switch">
@@ -6782,125 +6947,8 @@ export function AppView() {
                   />
                 </div>
               </div>
-
-              {activeCard && (data.chatSlots?.length ?? 0) > 0 && (
-                <div className="card-box">
-                  <div className="row">
-                    <strong>多周目存档管理（{activeCard.name}）</strong>
-                    <div style={{ display: 'flex', gap: 4 }}>
-                      <label
-                        className="btn btn-xs"
-                        style={{ cursor: 'pointer', display: 'inline-flex', alignItems: 'center' }}
-                        title="导入 .json 完整备份或 SillyTavern .jsonl 聊天记录为新周目"
-                      >
-                        ⬆ 导入存档
-                        <input
-                          type="file"
-                          accept=".json,.jsonl,application/json,text/plain"
-                          style={{ display: 'none' }}
-                          onChange={handleSlotImport}
-                        />
-                      </label>
-                      <button
-                        className="btn btn-xs btn-primary"
-                        onClick={async () => {
-                          await callTool('story_app_new_chat_slot', {});
-                          setStatusMsg('已开启新周目（旧周目记录完好保留）');
-                        }}
-                      >
-                        + 开启新周目
-                      </button>
-                    </div>
-                  </div>
-                  {(data.chatSlots ?? []).map((slot) => {
-                    const isCurrent = (data.activeChatSlot || 'default') === slot.slotId;
-                    return (
-                      <div key={slot.slotId} className="row" style={{ flexWrap: 'wrap', gap: 4 }}>
-                        <span className={isCurrent ? '' : 'muted'}>
-                          {isCurrent ? '● ' : ''}
-                          {slot.label}
-                        </span>
-                        <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
-                          {!isCurrent && (
-                            <button
-                              className="btn btn-xs"
-                              onClick={() =>
-                                callTool('story_app_switch_chat_slot', { slotId: slot.slotId })
-                              }
-                            >
-                              切换
-                            </button>
-                          )}
-                          <button
-                            className="btn btn-xs"
-                            onClick={() => handleRenameSlot(slot.slotId, slot.label)}
-                            title="重命名该存档"
-                          >
-                            改名
-                          </button>
-                          <button
-                            className="btn btn-xs"
-                            onClick={() => handleExportSlot(slot.slotId, 'bundle')}
-                            title="导出完整备份 (.tavern.json，含 MVU 变量)"
-                          >
-                            导出JSON
-                          </button>
-                          <button
-                            className="btn btn-xs"
-                            onClick={() => handleExportSlot(slot.slotId, 'st_jsonl')}
-                            title="导出 SillyTavern 兼容聊天记录 (.jsonl)"
-                          >
-                            导出ST
-                          </button>
-                          <button
-                            className="btn btn-xs"
-                            onClick={() => handleExportSlot(slot.slotId, 'markdown')}
-                            title="导出纯净小说阅读稿 (.md)"
-                          >
-                            导出MD
-                          </button>
-                          {slot.slotId !== 'default' && (
-                            <button
-                              className="btn btn-xs btn-danger"
-                              onClick={() =>
-                                callTool('story_app_delete_chat_slot', { slotId: slot.slotId })
-                              }
-                            >
-                              删档
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
+                </>
               )}
-
-              <div className="card-box">
-                <strong>运行架构（单窗口导演模式）</strong>
-                <div className="row">
-                  <div>
-                    <div>单窗口导演模式（已启用 · 推荐默认 Agent + <code>/rp</code>）</div>
-                    <div className="muted">
-                      主窗口零注入、不刷屏左侧列表；每轮自动派发全新子智能体全量重拼上下文落笔，写完立即销毁。
-                    </div>
-                  </div>
-                  <span className="mem-badge full" style={{ flexShrink: 0 }}>
-                    story-writer
-                  </span>
-                </div>
-                <div className="row" style={{ marginTop: 8 }}>
-                  <div>
-                    <div>写作子智能体类型</div>
-                    <div className="muted">
-                      已硬锁定为插件 <code>story-writer</code> 子智能体模式（已移除内置 <code>self</code> 切换选项）。
-                    </div>
-                  </div>
-                  <span className="mem-badge full" style={{ flexShrink: 0 }}>
-                    插件 story-writer（已锁定）
-                  </span>
-                </div>
-              </div>
             </>
           )}
 

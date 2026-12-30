@@ -193,7 +193,9 @@ export interface CharacterNodeState {
   longTermPursuit: string;
   /** 2. 🎯 短期目的：本阶段/眼下主动在筹划推进的具体行动（不等别人推） */
   shortTermGoal: string;
-  /** 3. 🌧️ 眼下烦恼与情绪疙瘩：当前卡点、焦虑或未消化的委屈/吃醋/戒备（未解开绝不自动清零） */
+  /** 🩺 身体与生理状态：体力/伤病/醉意/疲惫、衣着与外貌痕迹、情动余韵/敏感度或私密印记（未恢复绝不隔楼自动满血清零） */
+  physicalState?: string;
+  /** 3. 💭 当下小情绪与心结：此刻小脾气/委屈/吃醋/心虚（未解开绝不自动清零） */
   immediateWorryAndGrudge: string;
   /** 4. ☕ 日常需求与自有圈子：日常作息、私密需求/喘息习惯，及独立于 {{user}} 的朋友/师门/同僚关系 */
   dailyNeedsAndCircle: string;

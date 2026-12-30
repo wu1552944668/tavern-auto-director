@@ -990,6 +990,7 @@ server.registerTool(
             name: z.string().min(1),
             roleTag: z.string().optional(),
             aliases: z.array(z.string()).optional(),
+            physicalState: z.string().optional(),
             longTermPursuit: z.string().optional(),
             shortTermGoal: z.string().optional(),
             immediateWorryAndGrudge: z.string().optional(),
@@ -2387,6 +2388,7 @@ server.registerTool(
             name: z.string().min(1),
             roleTag: z.string().optional(),
             aliases: z.array(z.string()).optional(),
+            physicalState: z.string().optional(),
             longTermPursuit: z.string().optional(),
             shortTermGoal: z.string().optional(),
             immediateWorryAndGrudge: z.string().optional(),
@@ -8753,6 +8755,51 @@ registerAppAction(
 );
 
 registerAppAction(
+  'story_app_get_floor_character_matrix',
+  {
+    title: 'Get Historical Floor Character Matrix Snapshot',
+    description:
+      'Returns the exact Character Node State Matrix snapshot as of a specific committed floor (or #0 baseline) without bloating every bootstrap poll.',
+    inputSchema: {
+      floorIndex: z.number().int().min(0),
+      conversationId: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ floorIndex, conversationId }) => {
+    const config = storage.getConfig();
+    const targetConvId = resolvePanelConversationId(conversationId) || DEFAULT_SESSION_ID;
+    const storyKey = getActiveStoryKey(config, targetConvId);
+    const dirState = storage.getStoryDirectorState(storyKey);
+    if (floorIndex === 0) {
+      const baseSnap = dirState?.initialCharacterMatrix ?? [];
+      return {
+        content: [{ type: 'text', text: 'floor #0 baseline character matrix' }],
+        structuredContent: {
+          floorIndex: 0,
+          found: baseSnap.length > 0,
+          characterMatrix: baseSnap,
+        },
+      };
+    }
+    const turns = storyLog.readTurns(storyKey);
+    const candidates = turns.filter((t) => t.index <= floorIndex && Array.isArray(t.characterMatrixSnapshot));
+    const snap =
+      candidates.length > 0
+        ? candidates[candidates.length - 1].characterMatrixSnapshot ?? []
+        : dirState?.initialCharacterMatrix ?? dirState?.characterMatrix ?? [];
+    return {
+      content: [{ type: 'text', text: `floor #${floorIndex} character matrix (${snap.length} roles)` }],
+      structuredContent: {
+        floorIndex,
+        found: candidates.length > 0 || snap.length > 0,
+        characterMatrix: snap,
+      },
+    };
+  },
+);
+
+registerAppAction(
   'story_app_update_character_matrix',
   {
     title: 'Save or Mutate 6-Layer Character Node State Matrix',
@@ -8768,6 +8815,7 @@ registerAppAction(
             name: z.string().min(1),
             roleTag: z.string().optional(),
             aliases: z.array(z.string()).optional(),
+            physicalState: z.string().optional(),
             longTermPursuit: z.string().optional(),
             shortTermGoal: z.string().optional(),
             immediateWorryAndGrudge: z.string().optional(),

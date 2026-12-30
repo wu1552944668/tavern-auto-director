@@ -22,6 +22,7 @@ interface NovelSimSetupPanelProps {
   canonSeries: CanonSeriesSummaryItem[];
   characterMatrix: CharacterNodeState[];
   matrixGreetingStale?: boolean;
+  maxFloorIndex?: number;
   phasedPlan: StoryPhasedPlan | null;
   canDispatchDirector?: boolean;
   directorSending?: boolean;
@@ -51,6 +52,7 @@ export function NovelSimSetupPanel({
   canonSeries,
   characterMatrix,
   matrixGreetingStale = false,
+  maxFloorIndex = 0,
   phasedPlan,
   canDispatchDirector = true,
   directorSending = false,
@@ -147,7 +149,7 @@ export function NovelSimSetupPanel({
       `【后台第 1 次独立调用：专心锚定当前节点全员独立生活状态卡（物理禁止构思后续剧情！）】`,
       `- 起点基准：${forkContextHint}${canonReadNote}`,
       '本步严禁构思后续剧情大纲、路线分支或阶段！请将 100% 算力用于深挖当前节点在场及场外关联核心人物的真实底盘（去 {{user}} 中心化，绝不把角色捏成配合剧情的工具人；若有久未出场角色同步按时间流逝推进场外时钟）：',
-      '1. 为每位核心角色建立/校准分层状态（长线追求 / 短期目的 / 眼下烦恼与情绪疙瘩 / 日常需求与自有圈子 / 认知视角与盲区 / 人际张力与对人态度 / 面具与弧光张力[表层伪装防线 vs 深层软肋私欲 + 当前刻度] / 突遭意外）；',
+      '1. 为每位核心角色建立/校准四维动态状态与长线锚点（🩺身体与生理状态[体力伤病/衣着痕迹/情动余韵] / 🎯近期目标与现实困难 / 💭小情绪·真实想法与认知盲区[含面具防线 vs 深层软肋私欲+刻度] / 🕸️社交情况·自有圈子与对人态度 / 🏔️长线追求 / 🎲突遭变数）；',
       '2. 将完整的全员状态卡填入 `director_commit_reply` 的 `suggestedCharacterMatrix` 直接写入底层账本，并在 `reply` 中简明总结各人物此刻的真实算盘分歧、面具软肋反差与潜在碰撞点。',
     ].join('\n');
   }
@@ -200,7 +202,7 @@ export function NovelSimSetupPanel({
     const step1Settle = [
       `【阶段停靠 · 第 1 次独立调用：结算上一幕蝴蝶效应与推进场外角色时钟（本步禁排章纲！）】`,
       `- 上一幕刚刚跑完，请结合最新楼层里**跑团骰子实际引发的变数**与已流逝的剧情时间：`,
-      `1. 全面校准全员状态卡（谁的短期目的受阻或达成了？谁攒了新脾气或真正解开了旧疙瘩？谁的认知盲区被打破了？人际张力有何新变化？**对上一幕未出场的已建档角色，按时间流逝把她们的场外生活时钟往前推进一格**）；`,
+      `1. 全面校准全员四维状态卡（谁的身体与衣着状态留下了新痕迹？谁的近期目标受阻或达成了？谁攒了新小情绪或真正解开了旧疙瘩？谁的认知盲区被打破了？社交关系与企图有何新变化？**对上一幕未出场的已建档角色，按时间流逝把她们的场外生活时钟往前推进一格**）；`,
       `2. 将最新全员状态卡填入 \`director_commit_reply\` 的 \`suggestedCharacterMatrix\` 写入底层账本，简要说明各角色最新处境。`,
     ].join('\n');
     const step2Expand = [
@@ -611,6 +613,7 @@ export function NovelSimSetupPanel({
             windowConvId={windowConvId}
             characterMatrix={characterMatrix}
             matrixGreetingStale={matrixGreetingStale}
+            maxFloorIndex={maxFloorIndex}
             canDispatchDirector={canDispatchDirector}
             directorSending={directorSending}
             forkContextHint={forkContextHint}

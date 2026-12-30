@@ -12,6 +12,7 @@ export interface PartialCharacterNodeUpdate {
   name: string;
   roleTag?: string;
   aliases?: string[];
+  physicalState?: string;
   longTermPursuit?: string;
   shortTermGoal?: string;
   immediateWorryAndGrudge?: string;
@@ -395,11 +396,18 @@ export function mergeCharacterMatrix(
         nextArc = isClearedStateValue(at) ? undefined : at;
       }
 
+      let nextPhysical = prev.physicalState;
+      if (raw.physicalState !== undefined) {
+        const ps = raw.physicalState.trim();
+        nextPhysical = isClearedStateValue(ps) ? '身体无恙、衣着整洁' : ps;
+      }
+
       base[idx] = {
         ...prev,
         name: cleanName,
         ...(raw.roleTag !== undefined && raw.roleTag.trim() ? { roleTag: raw.roleTag.trim() } : {}),
         ...(raw.aliases !== undefined ? { aliases: raw.aliases.map((a) => a.trim()).filter(Boolean) } : {}),
+        physicalState: nextPhysical,
         ...(raw.longTermPursuit !== undefined && raw.longTermPursuit.trim()
           ? { longTermPursuit: raw.longTermPursuit.trim() }
           : {}),
@@ -429,11 +437,14 @@ export function mergeCharacterMatrix(
       const hasRs = Boolean(rsRaw && !isClearedStateValue(rsRaw));
       const arcRaw = raw.arcTension?.trim();
       const hasArc = Boolean(arcRaw && !isClearedStateValue(arcRaw));
+      const physRaw = raw.physicalState?.trim();
+      const hasPhys = Boolean(physRaw && !isClearedStateValue(physRaw));
       const worryRaw = raw.immediateWorryAndGrudge?.trim();
       base.push({
         name: cleanName,
         ...(raw.roleTag?.trim() ? { roleTag: raw.roleTag.trim() } : {}),
         ...(raw.aliases?.length ? { aliases: raw.aliases.map((a) => a.trim()).filter(Boolean) } : {}),
+        ...(hasPhys ? { physicalState: physRaw } : {}),
         longTermPursuit: raw.longTermPursuit?.trim() || '待明确个人长线执念',
         shortTermGoal: raw.shortTermGoal?.trim() || '按自身步调推进眼前事务',
         immediateWorryAndGrudge:
@@ -473,16 +484,32 @@ export function mergeCharacterMatrix(
   return base;
 }
 
-const CHAR_BLOCK_TAG_RE = /<\s*(?:characters|char_state_update)\b[^>]*>([\s\S]*?)<\/\s*(?:characters|char_state_update)\s*>/gi;
+const CHAR_BLOCK_TAG_RE = /<\s*(?:characters|char_state_update|character_matrix_delta)\b[^>]*>([\s\S]*?)<\/\s*(?:characters|char_state_update|character_matrix_delta)\s*>/gi;
 
 function mapFieldKey(rawKey: string): keyof PartialCharacterNodeUpdate | null {
-  const k = rawKey.replace(/[\s🏔️🎯🌧️☕🔒🤝🎭🎲*•\-]/g, '').toLowerCase();
+  const k = rawKey.replace(/[\s🩺💭🕸️🏔️🎯🌧️☕🔒🤝🎭🎲*•\-]/g, '').toLowerCase();
   if (k === '角色' || k === '姓名' || k === '名字' || k === 'name') return 'name';
   if (k === '定位' || k === '身份' || k === '标签' || k === 'roletag') return 'roleTag';
+  if (
+    k.includes('身体') ||
+    k.includes('生理') ||
+    k.includes('体力') ||
+    k.includes('体态') ||
+    k.includes('衣着痕迹') ||
+    k === 'physicalstate'
+  ) {
+    return 'physicalState';
+  }
   if (k.includes('长线') || k.includes('长期追求') || k.includes('核心执念') || k === 'longtermpursuit') {
     return 'longTermPursuit';
   }
-  if (k.includes('短期') || k.includes('近期目标') || k.includes('本阶段行动') || k === 'shorttermgoal') {
+  if (
+    k.includes('短期') ||
+    k.includes('近期目标') ||
+    k.includes('目标与困难') ||
+    k.includes('本阶段行动') ||
+    k === 'shorttermgoal'
+  ) {
     return 'shortTermGoal';
   }
   if (
@@ -490,6 +517,7 @@ function mapFieldKey(rawKey: string): keyof PartialCharacterNodeUpdate | null {
     k.includes('疙瘩') ||
     k.includes('情绪') ||
     k.includes('脾气') ||
+    k.includes('心结') ||
     k === 'immediateworryandgrudge'
   ) {
     return 'immediateWorryAndGrudge';
@@ -497,7 +525,8 @@ function mapFieldKey(rawKey: string): keyof PartialCharacterNodeUpdate | null {
   if (
     k.includes('日常') ||
     k.includes('圈子') ||
-    k.includes('社交') ||
+    k.includes('社交动态') ||
+    k.includes('社交情况') ||
     k.includes('朋友圈') ||
     k === 'dailyneedsandcircle'
   ) {
@@ -518,6 +547,7 @@ function mapFieldKey(rawKey: string): keyof PartialCharacterNodeUpdate | null {
     k.includes('软肋') ||
     k.includes('防线') ||
     k.includes('伪装') ||
+    k.includes('真实想法') ||
     k === 'arctension'
   ) {
     return 'arcTension';
@@ -527,6 +557,8 @@ function mapFieldKey(rawKey: string): keyof PartialCharacterNodeUpdate | null {
     k.includes('张力') ||
     k.includes('态度') ||
     k.includes('关系') ||
+    k.includes('社交问题') ||
+    k.includes('社交目标') ||
     k === 'relationalstance'
   ) {
     return 'relationalStance';
@@ -547,7 +579,8 @@ export function parseCharacterUpdatesFromBlockBody(body: string): PartialCharact
   const flush = () => {
     if (current && current.name.trim()) {
       const hasAnyField = Boolean(
-        current.longTermPursuit ||
+        current.physicalState !== undefined ||
+          current.longTermPursuit ||
           current.shortTermGoal ||
           current.immediateWorryAndGrudge !== undefined ||
           current.dailyNeedsAndCircle ||
@@ -618,7 +651,7 @@ export function extractAndStripCharacterStateUpdates(rawText: string): {
   }
   if (updates.length === 0) {
     const strippedEmpty = rawText
-      .replace(/<\s*char_state_update\b[^>]*>[\s\S]*?<\/\s*char_state_update\s*>/gi, '')
+      .replace(/<\s*(?:char_state_update|character_matrix_delta)\b[^>]*>[\s\S]*?<\/\s*(?:char_state_update|character_matrix_delta)\s*>/gi, '')
       .trimEnd();
     return { strippedText: strippedEmpty, updates: [] };
   }
@@ -663,13 +696,14 @@ function renderFullCharacterCardLines(
   const showUv = Boolean(c.unexpectedVariable && !isUnexpectedVariableExpired(c, opts?.currentFloor));
   const cardLines = [
     header,
-    `- 🏔️ 长线追求：${c.longTermPursuit}`,
-    `- 🎯 短期目的：${c.shortTermGoal}`,
-    `- 🌧️ 眼下烦恼与情绪疙瘩：${c.immediateWorryAndGrudge}`,
-    `- ☕ 日常需求与自有圈子：${c.dailyNeedsAndCircle}`,
-    `- 🔒 认知视角与盲区：${c.knowledgeAndBlindSpots}`,
-    c.relationalStance ? `- 🤝 人际张力与对人态度：${c.relationalStance}` : '',
+    c.physicalState ? `- 🩺 身体与生理状态：${c.physicalState}` : '',
+    `- 🎯 近期目标与现实困难：${c.shortTermGoal}`,
+    `- 💭 小情绪与心结：${c.immediateWorryAndGrudge}`,
     c.arcTension ? `- 🎭 面具与弧光张力：${c.arcTension}` : '',
+    `- 🔒 认知视角与盲区：${c.knowledgeAndBlindSpots}`,
+    `- 🕸️ 社交圈动态与日常：${c.dailyNeedsAndCircle}`,
+    c.relationalStance ? `- 🤝 人际张力与对人态度：${c.relationalStance}` : '',
+    `- 🏔️ 长线追求：${c.longTermPursuit}`,
     showUv ? `- 🎲 突遭意外/变数：${c.unexpectedVariable}` : '',
   ].filter(Boolean);
   return cardLines.join('\n');
@@ -691,13 +725,14 @@ export function buildAutoSeedCharacterAgencyAndContractBlock(): string {
     '5. **本层默认自动建卡结算**：当前周目尚未建立在场人物分层状态卡——请在全文最末尾（所有正文与 `<memory_summary>` 之后）为**本层实际在场/切镜出场的核心人物**自动建立初始状态卡（系统会自动存入底层状态账本并从显示正文剥离；未出场角色无需建卡）：',
     '<char_state_update>',
     '[角色: 角色名]',
-    '长线追求: ...',
-    '短期目的: ...',
-    '眼下烦恼与情绪疙瘩: ...',
-    '日常需求与自有圈子: ...',
-    '认知视角与盲区: ...',
-    '人际张力与对人态度: ...',
-    '面具与弧光张力: 表层伪装防线 vs 深层软肋/私欲（当前刻度：固守防线/裂痕初显/...）',
+    '身体状态: 体力/伤病/醉意、衣着痕迹、情动敏感余韵或私密印记（正常时简写即可）',
+    '近期目标与困难: 近期主动在推进的目标 + 眼下卡在哪道现实困难/缺口上',
+    '小情绪与心结: 此刻的小脾气/吃醋/委屈/心虚（未解开不自动清零）',
+    '面具与真实想法: 嘴上怎么装 vs 心里真实想法/隐秘私欲（含弧光刻度）',
+    '认知视角与盲区: 知道什么、还被瞒着什么',
+    '社交动态与圈子: 自有圈子近期动向与日常作息需求',
+    '人际张力与对人态度: 与谁有社交摩擦/把柄，对其他角色及对 {{user}} 的真实企图与态度',
+    '长线追求: 核心执念/底线',
     '</char_state_update>',
   ].join('\n');
 }
@@ -742,6 +777,7 @@ export function formatCharacterMatrixPromptBlock(
 function serializeActiveCharFields(c: CharacterNodeState, currentFloor?: number): Record<string, string> {
   const showUv = Boolean(c.unexpectedVariable && !isUnexpectedVariableExpired(c, currentFloor));
   return {
+    physicalState: c.physicalState ?? '',
     longTermPursuit: c.longTermPursuit,
     shortTermGoal: c.shortTermGoal,
     immediateWorryAndGrudge: c.immediateWorryAndGrudge,
@@ -813,13 +849,14 @@ export function formatCharacterMatrixDeltaBlock(
   const deltaBlocks: string[] = [];
 
   const FIELD_LABELS: Array<[string, string]> = [
-    ['longTermPursuit', '🏔️ 长线追求'],
-    ['shortTermGoal', '🎯 短期目的'],
-    ['immediateWorryAndGrudge', '🌧️ 眼下烦恼与情绪疙瘩'],
-    ['dailyNeedsAndCircle', '☕ 日常需求与自有圈子'],
-    ['knowledgeAndBlindSpots', '🔒 认知视角与盲区'],
-    ['relationalStance', '🤝 人际张力与对人态度'],
+    ['physicalState', '🩺 身体与生理状态'],
+    ['shortTermGoal', '🎯 近期目标与现实困难'],
+    ['immediateWorryAndGrudge', '💭 小情绪与心结'],
     ['arcTension', '🎭 面具与弧光张力'],
+    ['knowledgeAndBlindSpots', '🔒 认知视角与盲区'],
+    ['dailyNeedsAndCircle', '🕸️ 社交圈动态与日常'],
+    ['relationalStance', '🤝 人际张力与对人态度'],
+    ['longTermPursuit', '🏔️ 长线追求'],
     ['unexpectedVariable', '🎲 突遭意外/变数'],
   ];
 
@@ -922,13 +959,15 @@ export function buildCharacterMatrixWriterTailContract(
   }
   return [
     '[Character Node Matrix Incremental Settlement]',
-    '若本轮/本章剧情实际改变了任意角色的【短期目的进展】【眼下烦恼与情绪疙瘩（新增不满/委屈，或原有疙瘩确实通过具体行动解开时写 `[已消解]` 或新心态）】【日常日程/圈子变动】【认知视角与盲区】【人际张力与对人态度】【面具与弧光张力（防线裂痕加深、软肋暴露或弧光阶段跃迁）】或【突遭意外（临时突发状况已过去时写 `[已消解]`）】，请在全文最末尾（所有正文与 `<memory_summary>` 之后）附带增量结算块（未变字段无需写出，系统会自动更新底层状态卡并从显示正文剥离）：',
+    '若本轮/本章剧情实际改变了任意角色的【身体与生理状态（体力/伤病/醉意、衣着痕迹、情动敏感余韵或私密印记；已恢复可写 `[已消解]`）】【近期目标与现实困难】【小情绪与心结（新增委屈/吃醋/脾气，或旧疙瘩真正解开时写 `[已消解]`）】【面具与真实想法】【认知视角与盲区】【社交圈动态 / 人际问题与企图】或【突遭意外（已过去写 `[已消解]`）】，请在全文最末尾（所有正文与 `<memory_summary>` 之后）附带增量结算块（未变字段无需写出，系统会自动更新底层状态卡并从显示正文剥离）：',
     '<char_state_update>',
     '[角色: 角色名]',
-    '短期目的: ...',
-    '眼下烦恼与情绪疙瘩: ...（若旧疙瘩真正解开可写 [已消解] 或转化后的新情绪）',
+    '身体状态: ...',
+    '近期目标与困难: ...',
+    '小情绪与心结: ...（若旧疙瘩真正解开可写 [已消解] 或转化后的新情绪）',
+    '面具与真实想法: ...',
+    '社交动态与圈子: ...',
     '人际张力与对人态度: ...',
-    '面具与弧光张力: ...（防线与软肋反差 / 最新弧光刻度变化，无变化可省略）',
     '</char_state_update>',
   ].join('\n');
 }
