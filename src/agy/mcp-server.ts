@@ -1984,6 +1984,23 @@ server.registerTool(
         run.styleGuidance = formatWorkStyleProfileBlock(cs.styleProfile, cs.title);
       }
     }
+    const storyTurnsForRelay = storyLog.readTurns(storyKeyForAuto);
+    const prevCommittedTurn = storyTurnsForRelay[storyTurnsForRelay.length - 1];
+    let previousTurnRelay: string | undefined;
+    if (prevCommittedTurn?.narrative) {
+      const cleanedPrev = prevCommittedTurn.narrative
+        .replace(/<(?:think|thinking|think_nya|report_nya|thought|cot|options|summary|comment|memory_summary|update|updatevariable|char_state_update)~?\b[^>]*>[\s\S]*?<\/(?:think|thinking|think_nya|report_nya|thought|cot|options|summary|comment|memory_summary|update|updatevariable|char_state_update)~?\s*>/gi, '')
+        .replace(/```[\s\S]*?```/g, '')
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      const tailSnippet = cleanedPrev.length > 240 ? `…${cleanedPrev.slice(-240)}` : cleanedPrev;
+      const lastSummaryNote = run.turnSummaries[run.turnSummaries.length - 1]?.neutralBrief;
+      if (tailSnippet) {
+        previousTurnRelay = `${lastSummaryNote ? `【上轮进度：${lastSummaryNote}】` : ''}定格尾帧：「${tailSnippet}」`;
+      }
+    }
+
     const autoTurnMeta = buildAutoTurnMeta({
       run,
       turnIndex: nextTurnIndex,
@@ -1992,6 +2009,7 @@ server.registerTool(
       beatInstruction,
       diceEvent,
       sandwichContext,
+      previousTurnRelay,
       directorContext: {
         characterMatrix: liveDirState?.characterMatrix,
         goals: liveDirState?.goals,

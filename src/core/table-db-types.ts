@@ -210,12 +210,12 @@ export const DEFAULT_PLOT_PLANNER_CONFIG: PlotPlannerConfig = {
   customPrompt: '',
   subagentModel: 'inherit',
   externalModelOverride: '',
-  interval: 20,
-  adaptive: false,
-  maxInterval: 60,
+  interval: 5,
+  adaptive: true,
+  maxInterval: 25,
   retryLimit: 2,
   minSpacing: 0,
-  stallFloors: 40,
+  stallFloors: 15,
 };
 
 function clampInt(val: unknown, fallback: number, min: number, max: number): number {

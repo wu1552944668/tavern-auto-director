@@ -22,8 +22,8 @@ import type { DirectorGoalSet, StoryDirectorState, StoryTurn } from './types.js'
  * persistent product: the goal ledger (long / mid / short term + next step) and the latest directive.
  */
 
-/** Same default cycle as RUBY's director (`cycleLength: 20`). */
-export const DEFAULT_DIRECTOR_INTERVAL = 20;
+/** Long-prose default cycle (5 floors ≈ 10k–15k chars; adaptive mode lets the director stretch or tighten). */
+export const DEFAULT_DIRECTOR_INTERVAL = 5;
 /** Same upper bound as RUBY's aggressive interval range (2..60). */
 export const DEFAULT_DIRECTOR_MAX_INTERVAL = 60;
 /** Same retry count as RUBY's `retryLimit`. */
@@ -31,7 +31,7 @@ export const DEFAULT_DIRECTOR_RETRY_LIMIT = 2;
 /** Same default as RUBY's `minSpacing` (0 = no minimum spacing). */
 export const DEFAULT_DIRECTOR_MIN_SPACING = 0;
 /** Short-term goal stall threshold (floors) before a rewrite is required. */
-export const DEFAULT_DIRECTOR_STALL_FLOORS = 40;
+export const DEFAULT_DIRECTOR_STALL_FLOORS = 15;
 
 const DIRECTOR_HISTORY_MAX = 20;
 const RECEIPT_MAX = 12;
@@ -522,19 +522,25 @@ export function parseDirectorOutput(
   const mid = pick(fields, ['中期目标', '中期']);
   const short = pick(fields, ['短期目标', '短期']);
   const next = pick(fields, ['下一步', '下一步行动']);
+  const entryHook = pick(fields, ['切入点', '主线切入', '接力切口']);
+  const sceneValue = pick(fields, ['本段价值', '核心看点', '存在意义', '本轮看点']);
   const camera = pick(fields, ['叙事机位', '机位', '视角机位']);
-  const friction = pick(fields, ['冲突切口', '摩擦点', '各方算盘', '冲突与弧光']);
+  const friction = pick(fields, ['冲突切口', '摩擦点', '各方算盘', '冲突与弧光', '互动张力']);
   const arc = pick(fields, ['弧光推进', '弧光', '人物弧光']);
   const advance = pick(fields, ['本轮推进', '推进', '指令']);
   const foreshadow = pick(fields, ['伏笔']);
   const forbid = pick(fields, ['禁则']);
   const nextRefreshRaw = pick(fields, ['下次刷新', '下次刷新间隔', '下次间隔']);
 
-  const hasStructuredDirective = Boolean(advance || friction || arc || camera || foreshadow || forbid);
+  const hasStructuredDirective = Boolean(
+    advance || entryHook || sceneValue || friction || arc || camera || foreshadow || forbid,
+  );
   const legacyText = plotMatch ? plotMatch[1].trim() : '';
   let directive = '';
   if (hasStructuredDirective) {
     directive = [
+      entryHook ? `【跨楼接力与切入引线】${entryHook}` : '',
+      sceneValue ? `【本段核心看点与价值】${sceneValue}` : '',
       camera ? `【叙事机位】${camera}` : '',
       friction ? `【冲突与算盘分歧】${friction}` : '',
       arc ? `【人物弧光支点】${arc}` : '',

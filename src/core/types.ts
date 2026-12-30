@@ -273,6 +273,8 @@ export interface AutoTurnMeta {
   cameraHint?: string;
   /** Character arc / asymmetric agenda friction highlight pulled from live Character Matrix & Director Ledger */
   frictionFocus?: string;
+  /** Exact final freeze-frame & unfinished thread from the preceding floor so fresh auto-writers never drop continuity */
+  previousTurnRelay?: string;
   direction: string;
   beatInstruction: string;
   guidelines: string[];

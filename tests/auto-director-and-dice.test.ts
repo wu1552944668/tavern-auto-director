@@ -402,10 +402,34 @@ describe('Auto-Director Turn Planning, Focus Rotation & Ticket Injection', () =>
     expect(['cross_cut', 'ensemble_live']).toContain(m4.cameraMode);
     expect(new Set([m1.cameraMode, m2.cameraMode, m3.cameraMode]).size).toBe(3);
 
-    const brief2 = formatAutoTurnPromptBlock(m2);
+    const brief2 = formatAutoTurnPromptBlock({
+      ...m2,
+      previousTurnRelay: '【上轮进度：社团室核对收据】定格尾帧：「雪乃指尖按住那页缺失的发票，抬眼看向门口。」',
+    });
     expect(brief2).toContain('本轮导演机位调度');
     expect(brief2).toContain('无 {{user}} 在场');
+    expect(brief2).toContain('上一轮定格接力锁');
+    expect(brief2).toContain('雪乃指尖按住那页缺失的发票');
+    expect(brief2).toContain('纯粹的日常相处');
+    expect(brief2).not.toContain('任何一次回复都不能只写干巴巴的纯正剧');
     expect(brief2).toContain('本轮算盘分歧与人物弧光支点');
     expect(brief2).toContain('动摇失衡');
+
+    // Verify new <director> entryHook & sceneValue fields + 3-tier problem grading in advisor prompt
+    const parsedWithValue = parseDirectorOutput(
+      [
+        '<director>',
+        '长期目标: 借日常相处与文化祭筹备慢慢拉近真实距离',
+        '短期目标: 放学顺路去猫咖躲雨的闲暇日常',
+        '切入点: 先接住她刚合上伞的动作，从猫咖橱窗里那只眼熟的三花猫自然切入',
+        '本段价值: 【🌸日常魅力与生活质感】不赶大事件，专注写出她面对小动物时卸下毒舌防备的反差魅力',
+        '本轮推进: 两人隔着圆桌喝热红茶逗猫，气氛松弛自然，关系微暖半寸但不突兀倒贴',
+        '</director>',
+      ].join('\n'),
+      { enableChronicleRecall: false },
+    );
+    expect(parsedWithValue.ok).toBe(true);
+    expect(parsedWithValue.directive).toContain('【跨楼接力与切入引线】先接住她刚合上伞的动作');
+    expect(parsedWithValue.directive).toContain('【本段核心看点与价值】【🌸日常魅力与生活质感】');
   });
 });
