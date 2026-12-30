@@ -419,6 +419,8 @@ export interface StoryTurn {
   /** Saved pre-rewrite chapter/floor text so the user can 1-click undo an annotated rewrite */
   previousNarrative?: string;
   lastRewriteNote?: string;
+  /** Director directive active when this floor was written (collapsible & editable per-floor in UI) */
+  directorDirective?: string;
   createdAt: string;
 }
 
@@ -666,6 +668,10 @@ export interface AgentLease {
   servedFloor: number;
   spawnedAt: number;
   lastUsedAt: number;
+  /** Turn id of the latest reuse wake-up (`send_message`), cleared once that turn commits. */
+  pendingReuseTurnId?: string;
+  /** Writer lease only: committed floor count when `pendingReuseTurnId` was dispatched. */
+  pendingReuseFloorCount?: number;
 }
 
 export interface DirectorGoalSet {

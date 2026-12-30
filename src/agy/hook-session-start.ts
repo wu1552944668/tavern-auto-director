@@ -5,7 +5,9 @@ import {
   assembleSessionStart,
   splitIntoInjectChunks,
 } from '../core/prompt-assembler.js';
-import { StoryLogStore, resolveStoryKey } from '../core/story-log.js';
+import { StoryLogStore, countHistoryMessages, resolveStoryKey } from '../core/story-log.js';
+import { resolveRegexScripts } from '../core/regex-engine.js';
+import { buildStoryInput } from '../core/story-input.js';
 import { buildForgeReferenceDigest, listForgeReferenceFiles } from '../core/forge-engine.js';
 import { CanonShelfStore, formatWorkStyleProfileBlock } from '../core/canon-shelf.js';
 import { buildTableDatabaseLorebook } from '../core/table-db-worldbook.js';
@@ -436,10 +438,7 @@ export function buildWriterTicketInjection(
   let resumedStoryBlock = '';
   const recentTurnTexts: string[] = [];
   const storyLog = new StoryLogStore(storage.rootDir);
-  const activeRegexScripts = [
-    ...(preset?.regexScripts ?? []),
-    ...(card.regexScripts ?? []),
-  ];
+  const activeRegexScripts = resolveRegexScripts(storage.getGlobalRegexScripts(), preset, card);
   const isAdvisor = ticket.ticketKind === 'director_advisor';
   const isChapterRewrite = ticket.ticketKind === 'chapter_rewrite' && Boolean(ticket.chapterRewriteTask);
   const activeSlot = ticket.slotId || config.activeChatSlots?.[card.id] || 'default';
@@ -448,6 +447,7 @@ export function buildWriterTicketInjection(
   const rawGreetingIdx = config.activeGreetingIndices?.[storyKey] ?? 0;
   const clampedGreetingIdx = Math.max(0, Math.min(Math.max(0, allGreetings.length - 1), rawGreetingIdx));
   const selectedGreetingRaw = allGreetings[clampedGreetingIdx] ?? '';
+  const resumeDepthOffset = ticket.input ? 1 : 0;
 
   let latestSceneAnchor = '';
   let rewriteTargetOriginalText = '';
@@ -461,19 +461,8 @@ export function buildWriterTicketInjection(
     if (pendingFork.statData) {
       writerSession.statData = { ...pendingFork.statData };
     }
-    for (const t of pendingFork.turns.slice(-6)) {
-      if (t.userMessage) recentTurnTexts.push(t.userMessage);
-      if (t.narrative) recentTurnTexts.push(t.narrative);
-    }
     const lastForkTurn = pendingFork.turns[pendingFork.turns.length - 1];
     latestSceneAnchor = lastForkTurn?.narrative || selectedGreetingRaw;
-    resumedStoryBlock = storyLog.formatForForkResume(
-      pendingFork.turns,
-      card.name,
-      config.userName || 'User',
-      { maxContextTokens: 150_000, memoryPlugin: config.memoryPlugin },
-      activeRegexScripts,
-    );
   } else {
     const existingTurns = storyLog.readTurns(storyKey);
     let turnsForContext = existingTurns;
@@ -486,28 +475,24 @@ export function buildWriterTicketInjection(
     }
     matrixContextTurns = turnsForContext;
     if (turnsForContext.length > 0) {
-      for (const t of turnsForContext.slice(-6)) {
-        if (t.userMessage) recentTurnTexts.push(t.userMessage);
-        if (t.narrative) recentTurnTexts.push(t.narrative);
-      }
       const lastExistingTurn = turnsForContext[turnsForContext.length - 1];
       latestSceneAnchor = lastExistingTurn?.narrative || selectedGreetingRaw;
-      resumedStoryBlock = storyLog.formatForForkResume(
-        turnsForContext,
-        card.name,
-        config.userName || 'User',
-        { maxContextTokens: 150_000, memoryPlugin: config.memoryPlugin },
-        activeRegexScripts,
-      );
     } else {
       latestSceneAnchor = selectedGreetingRaw;
     }
   }
-  if (selectedGreetingRaw) {
-    recentTurnTexts.unshift(selectedGreetingRaw);
-  }
-  if (ticket.input) {
-    recentTurnTexts.push(ticket.input);
+  const builtInput = buildStoryInput(matrixContextTurns, ticket.input || '', config, card, storyKey);
+  const resolvedPromptUserInput = builtInput.userInput;
+  recentTurnTexts.push(...builtInput.scanMessages);
+  const greetingDepth = countHistoryMessages(builtInput.history) + resumeDepthOffset;
+  if (builtInput.history.length > 0) {
+    resumedStoryBlock = storyLog.formatForForkResume(
+      builtInput.history,
+      card.name,
+      config.userName || 'User',
+      { maxContextTokens: 150_000, memoryPlugin: config.memoryPlugin, depthOffset: resumeDepthOffset },
+      activeRegexScripts,
+    );
   }
 
   const advisorMeta = isAdvisor
@@ -579,7 +564,7 @@ export function buildWriterTicketInjection(
     session: writerSession,
     resumedStoryBlock,
     recentTurnTexts,
-    currentUserInput: ticket.input || undefined,
+    currentUserInput: resolvedPromptUserInput || undefined,
     slotId: ticket.slotId,
     commitConversationId: targetConvId !== 'default' ? targetConvId : undefined,
     autoTurnMeta: ticket.autoTurnMeta,
@@ -587,6 +572,8 @@ export function buildWriterTicketInjection(
     writerCommitMode: usePlainTextStopHook ? 'plain_text_stop_hook' : 'mcp_tool',
     plotPlanText: pendingPlotPlan?.planText,
     directorLedgerText,
+    regexScripts: activeRegexScripts,
+    greetingDepth,
   });
 
   writerSession.variables = bundle.variables;
@@ -794,13 +781,8 @@ export function handleSessionStart(
   }
 
   // Always auto-resume existing story turns for the active card (or pending fork if staged)
-  let resumedStoryBlock = '';
-  const recentTurnTexts: string[] = [];
   const storyLog = new StoryLogStore(storage.rootDir);
-  const activeRegexScripts = [
-    ...(preset?.regexScripts ?? []),
-    ...(card.regexScripts ?? []),
-  ];
+  const activeRegexScripts = resolveRegexScripts(storage.getGlobalRegexScripts(), preset, card);
   const pendingForkNow = storage.peekPendingFork();
   const pendingFork =
     pendingForkNow && pendingForkNow.cardId === card.id ? storage.consumePendingFork() : null;
@@ -809,40 +791,27 @@ export function handleSessionStart(
     if (pendingFork.statData) {
       session.statData = { ...pendingFork.statData };
     }
-    for (const t of pendingFork.turns.slice(-6)) {
-      if (t.userMessage) recentTurnTexts.push(t.userMessage);
-      if (t.narrative) recentTurnTexts.push(t.narrative);
-    }
-    resumedStoryBlock = storyLog.formatForForkResume(
-      pendingFork.turns,
-      card.name,
-      config.userName || 'User',
-      { maxContextTokens: 150_000, memoryPlugin: config.memoryPlugin },
-      activeRegexScripts,
-    );
-  } else {
-    const activeSlot = activeCtx.slotId || config.activeChatSlots?.[card.id] || 'default';
-    const existingTurns = storyLog.readTurns(resolveStoryKey(card.id, activeSlot));
-    if (existingTurns.length > 0) {
-      for (const t of existingTurns.slice(-6)) {
-        if (t.userMessage) recentTurnTexts.push(t.userMessage);
-        if (t.narrative) recentTurnTexts.push(t.narrative);
-      }
-      resumedStoryBlock = storyLog.formatForForkResume(
-        existingTurns,
-        card.name,
-        config.userName || 'User',
-        { maxContextTokens: 150_000, memoryPlugin: config.memoryPlugin },
-        activeRegexScripts,
-      );
-    }
   }
-
   const nonDirectorStoryKey = resolveStoryKey(
     card.id,
     activeCtx.slotId || config.activeChatSlots?.[card.id] || 'default',
   );
-  const nonDirectorTurns = storyLog.readTurns(nonDirectorStoryKey);
+  const sourceTurns = pendingFork?.turns ?? storyLog.readTurns(nonDirectorStoryKey);
+  session.turnCount = sourceTurns.length;
+  const builtNonDir = buildStoryInput(sourceTurns, '', config, card, nonDirectorStoryKey);
+  const recentTurnTexts = builtNonDir.scanMessages;
+  const nonDirGreetingDepth = countHistoryMessages(builtNonDir.history);
+  const resumedStoryBlock =
+    builtNonDir.history.length > 0
+      ? storyLog.formatForForkResume(
+          builtNonDir.history,
+          card.name,
+          config.userName || 'User',
+          { maxContextTokens: 150_000, memoryPlugin: config.memoryPlugin },
+          activeRegexScripts,
+        )
+      : '';
+  const nonDirectorTurns = sourceTurns;
   const nonDirGreetings = [card.firstMessage, ...(card.alternateGreetings ?? [])];
   const nonDirGreetIdx = Math.max(
     0,
@@ -874,6 +843,8 @@ export function handleSessionStart(
       primaryCardName: card.name,
       currentFloor: nonDirectorTurns.length,
     }),
+    regexScripts: activeRegexScripts,
+    greetingDepth: nonDirGreetingDepth,
   });
 
   session.variables = bundle.variables;

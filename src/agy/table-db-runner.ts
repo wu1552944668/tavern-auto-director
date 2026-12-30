@@ -24,7 +24,8 @@ import {
   ensureDirectorState,
   parseDirectorOutput,
 } from '../core/story-director.js';
-import { LORE_SCAN_RECENT_TURNS, scanLorebooks } from '../core/lorebook-engine.js';
+import { buildStoryInput } from '../core/story-input.js';
+import { scanLorebooks } from '../core/lorebook-engine.js';
 import { TavernStorage } from '../core/storage.js';
 import { StoryLogStore, resolveStoryKey } from '../core/story-log.js';
 import {
@@ -915,22 +916,23 @@ function assemblePlotPromptFromStorage(
   const loreIndex = buildPlannerLoreIndex(loreBooks);
   // Same buffer and order as the writer's scan (hook-session-start), so "already matched" here
   // means "the writer will receive it anyway".
-  const scanMessages = [
-    ...turns
-      .slice(-LORE_SCAN_RECENT_TURNS)
-      .flatMap((t) => [t.userMessage ?? '', t.narrative ?? '']),
+  const { userInput, history, scanMessages } = buildStoryInput(
+    turns as import('../core/types.js').StoryTurn[],
     params.userInput,
-  ].filter((text) => text.trim().length > 0);
+    config,
+    params.card,
+    params.storyKey,
+  );
   const matchedLore = buildPlannerMatchedLoreEntries(loreBooks, scanMessages, loreIndex);
   const loreMatchedText = formatPlannerMatchedLoreBlocks(matchedLore);
 
   return {
     ...buildPlotPlannerPrompt({
       config: plotCfg,
-      userInput: params.userInput,
+      userInput,
       card: params.card,
       userName: config.userName || 'User',
-      turns,
+      turns: history,
       liveState: shared.state,
       tableDbOverview,
       hasChronicleCodes,

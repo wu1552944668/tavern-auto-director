@@ -25,6 +25,7 @@ import {
 } from '../core/tavern-helper-compat.js';
 import { parsePresetJson } from '../core/preset-parser.js';
 import { parseLorebookJson, scanLorebooks } from '../core/lorebook-engine.js';
+import { choiceNumber, parseSceneSkipKind } from '../core/story-input.js';
 import {
   StoryLogStore,
   exportSlotAsBundle,
@@ -309,10 +310,7 @@ function initCardMvuIfEmpty(
   extraLorebooks: Lorebook[] = [],
 ): Record<string, unknown> {
   const { base, selectedGreeting } = resolveCardBaseInitVar(card, userName, greetingIndex, extraLorebooks);
-  if (selectedGreeting && /<update(?:variable)?>/i.test(selectedGreeting)) {
-    return applyMvuUpdates(base, selectedGreeting, { userName, charName: card.name }).statData;
-  }
-  return base;
+  return applyMvuUpdates(base, selectedGreeting, { userName, charName: card.name }).statData;
 }
 
 function getActiveStoryKey(config: TavernConfig, conversationId?: string | null): string {
@@ -709,6 +707,7 @@ function buildBootstrapPayload(opts?: {
           (config.activeGreetingIndices?.[storyKey] ?? 0),
     ),
     phasedPlan: directorStateForBootstrap?.phasedPlan ?? null,
+    activeDirectorDirective: directorStateForBootstrap?.directive ?? null,
     imBridgeStatus: buildSanitizedImBridgeStatus(storage),
     dataDir: storage.rootDir,
   };
@@ -994,9 +993,14 @@ server.registerTool(
         return { label, category: (o.category ?? label).trim(), text };
       })
       .filter((o) => o.text.length > 0);
+    const rawStagedUserInput = session.lastUserInputForCommit?.trim();
+    const preserveCompactTrigger =
+      Boolean(rawStagedUserInput) &&
+      (Boolean(choiceNumber(rawStagedUserInput!)) || Boolean(parseSceneSkipKind(rawStagedUserInput!)));
     const resolvedUserMessage =
+      (preserveCompactTrigger ? rawStagedUserInput : undefined) ||
       (args.userMessage && args.userMessage.trim()) ||
-      (session.lastUserInputForCommit && session.lastUserInputForCommit.trim()) ||
+      rawStagedUserInput ||
       undefined;
     session.lastUserInputForCommit = undefined;
     session.latestOptions = normalizedOptions;
@@ -1112,11 +1116,19 @@ server.registerTool(
       };
     }
 
+    const activeDirForTurn = storage.getStoryDirectorState(storyKey);
+    const resolvedFloorDirective =
+      pendingAutoMeta?.beatInstruction?.trim() ||
+      session.pendingPlotPlan?.planText?.trim() ||
+      activeDirForTurn?.directive?.trim() ||
+      undefined;
+
     const turn = storyLog.appendTurn(storyKey, {
       userMessage: resolvedUserMessage,
       narrative: persistedNarrative,
       thought: args.thought ?? undefined,
       memorySummary: resolvedMemorySummary,
+      ...(resolvedFloorDirective ? { directorDirective: resolvedFloorDirective } : {}),
       statsSnapshot: {
         location: st.location,
         timeOfDay: st.timeOfDay,
@@ -1201,6 +1213,8 @@ server.registerTool(
       session.writerLease.servedFloor = turn.index;
       session.writerLease.servedFloorsHash = computeServedFloorsHash(allTurnsAfterCommit, turn.index);
       session.writerLease.lastUsedAt = Date.now();
+      session.writerLease.pendingReuseTurnId = undefined;
+      session.writerLease.pendingReuseFloorCount = undefined;
     }
     storage.saveSession(session);
 
@@ -1551,6 +1565,7 @@ server.registerTool(
         if (leaseSession.plannerLease) {
           leaseSession.plannerLease.turnsServed = (leaseSession.plannerLease.turnsServed ?? 0) + 1;
           leaseSession.plannerLease.lastUsedAt = Date.now();
+          leaseSession.plannerLease.pendingReuseTurnId = undefined;
           const ctx = activeJobBeforeCommit?.plannerContext;
           if (ctx) {
             leaseSession.plannerLease.seenLorebookKeys = ctx.seenEntries;
@@ -4951,6 +4966,64 @@ registerAppAction(
     storage.saveCard(card);
     return {
       content: [{ type: 'text', text: `edited greeting #${index}` }],
+      structuredContent: buildBootstrapPayload({ conversationId }),
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_edit_turn_directive',
+  {
+    title: 'Edit Floor Director Directive',
+    description:
+      'Update the collapsible per-floor director directive record on a turn, and optionally set it as the active director directive for upcoming turns.',
+    inputSchema: {
+      turnId: z.string(),
+      directive: z.string(),
+      applyToNextTurn: z.boolean().optional(),
+      conversationId: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ turnId, directive, applyToNextTurn, conversationId }) => {
+    const config = storage.getConfig();
+    const storyKey = getActiveStoryKey(config, conversationId);
+    const turns = storyLog.editTurnDirectorDirective(storyKey, turnId, directive);
+    const trimmed = directive.trim();
+    if (applyToNextTurn) {
+      const dirBase = ensureDirectorState(storage.getStoryDirectorState(storyKey), turns.length);
+      dirBase.directive = trimmed || undefined;
+      dirBase.directiveFloor = turns.length;
+      if (trimmed) {
+        // Postpone scheduled planner by at least 1 floor so it does not immediately overwrite the user's manual directive
+        dirBase.nextDirectorFloor = Math.max(dirBase.nextDirectorFloor ?? 0, turns.length + 1);
+      }
+      dirBase.updatedAt = new Date().toISOString();
+      storage.saveStoryDirectorState(storyKey, dirBase);
+
+      const targetSessId =
+        conversationId && conversationId !== DEFAULT_SESSION_ID ? conversationId : DEFAULT_SESSION_ID;
+      const sess = storage.getSession(targetSessId);
+      const shared = targetSessId === DEFAULT_SESSION_ID ? sess : storage.getSession(DEFAULT_SESSION_ID);
+      if (trimmed) {
+        const manualPlan = {
+          inputHash: 'manual-override',
+          planText: trimmed,
+          recalledCodes: [],
+          createdAt: Date.now(),
+          storyKey,
+        };
+        sess.pendingPlotPlan = manualPlan;
+        shared.pendingPlotPlan = manualPlan;
+      } else {
+        sess.pendingPlotPlan = undefined;
+        shared.pendingPlotPlan = undefined;
+      }
+      storage.saveSession(sess);
+      if (shared !== sess) storage.saveSession(shared);
+    }
+    return {
+      content: [{ type: 'text', text: 'updated floor director directive' }],
       structuredContent: buildBootstrapPayload({ conversationId }),
     };
   },

@@ -7,13 +7,21 @@ import {
   splitIntoInjectChunks,
 } from '../core/prompt-assembler.js';
 import { applyMvuUpdates, computeMvuBlockSignature } from '../core/mvu-engine.js';
-import { StoryLogStore, resolveStoryKey } from '../core/story-log.js';
+import { StoryLogStore, countHistoryMessages, resolveStoryKey } from '../core/story-log.js';
+import { resolveRegexScripts } from '../core/regex-engine.js';
+import {
+  buildStoryInput,
+  choiceNumber,
+  cleanAssistantHistory,
+  recentStoryMessages,
+  withSelectedAction,
+} from '../core/story-input.js';
 import {
   extractWaveOptions,
   hasConversationTranscriptLayout,
   measureConversationContextTokens,
   readLastUserInputStamp,
-  readRecentTranscriptTexts,
+  readRecentTranscriptMessages,
   readSubagentInitialMessage,
   resolveConversationTranscriptPath,
 } from './transcript-reader.js';
@@ -44,6 +52,7 @@ import {
   evaluateLease,
   formatLeaseRetire,
   formatLeaseWakeUp,
+  isLeaseOwnedByWindow,
   resolveLeasePolicy,
 } from '../core/writer-lease.js';
 import { ensureDirectorState, isDirectorDue } from '../core/story-director.js';
@@ -51,6 +60,7 @@ import { buildTurnDelta, markTurnDeltaDelivered } from './turn-delta.js';
 
 export interface PreInvocationInput {
   conversationId?: string;
+  rootConversationId?: string;
   lastUserInput?: string;
   transcriptPath?: string;
   artifactDirectoryPath?: string;
@@ -102,6 +112,7 @@ export function handlePreInvocation(
       const globalShared = storage.getSession('default');
       if (
         globalShared.plannerLease?.conversationId === convId &&
+        isLeaseOwnedByWindow(globalShared.plannerLease, payload.rootConversationId) &&
         getFreshAnalyzerQueueInfo(storage).count > 0
       ) {
         const rescued = popAndBuildNextSubagentJob(storage, { conversationId: convId });
@@ -114,6 +125,7 @@ export function handlePreInvocation(
       if (
         earlySession.writerTurnBinding?.requiresDelta === true &&
         parentSess.writerLease?.conversationId === convId &&
+        isLeaseOwnedByWindow(parentSess.writerLease, payload.rootConversationId) &&
         parentSess.directorTurnState === 'dispatched' &&
         boundTurnId &&
         parentSess.lastDeltaPullTurnId !== boundTurnId
@@ -162,7 +174,10 @@ export function handlePreInvocation(
               leaseSession.plannerLease = {
                 role: 'planner',
                 conversationId: convId,
-                rootConversationId: subagentInit?.senderConversationId,
+                rootConversationId:
+                  payload.rootConversationId ||
+                  subagentInit?.senderConversationId ||
+                  leaseSession.activeRpConversationId,
                 turnsServed: 0,
                 contextTokens: 0,
                 storyKey: leaseStoryKey,
@@ -256,6 +271,9 @@ export function handlePreInvocation(
         sharedOnBind.lastRpActivatedConversationId = convId;
         sharedOnBind.lastRpActivatedAt = Date.now();
         sharedOnBind.activeRpConversationId = convId;
+        if (sharedOnBind.plannerLease && !isLeaseOwnedByWindow(sharedOnBind.plannerLease, convId)) {
+          sharedOnBind.plannerLease = undefined;
+        }
       }
       if (sharedOnBind.stagedSidePaneInput || sharedOnBind.stagedSidePaneInputAt) {
         sharedOnBind.stagedSidePaneInput = undefined;
@@ -282,8 +300,12 @@ export function handlePreInvocation(
     return {};
   }
 
-  // Skip other slash commands (e.g. /compact, /plan) so invoking a skill or command never triggers RP injection
-  if (/^\/[a-z0-9_-]+(?:\s|$)/i.test(lastUserInput)) {
+  // Skip other slash commands (e.g. /compact, /plan) so invoking a skill or command never triggers RP injection,
+  // except scene-skip commands (/skip, /skipbig) which are story turns.
+  if (
+    /^\/[a-z0-9_-]+(?:\s|$)/i.test(lastUserInput) &&
+    !/^\/skip(?:_?(?:small|large|big))?(?:\s|$)/i.test(lastUserInput)
+  ) {
     return {};
   }
 
@@ -471,7 +493,14 @@ export function handlePreInvocation(
   // Deduplicate multiple model invocations ONLY within the SAME user turn (explicit invocationNum > 1),
   // so sending the same short message (e.g. "继续") across consecutive turns never drops pendingDirectorInput.
   const inputHash = hashText(lastUserInput);
+  const currentUserStepStamp = readLastUserInputStamp(payload.transcriptPath);
+  const newUserStep = Boolean(
+    currentUserStepStamp &&
+      session.lastDispatchedUserStep &&
+      currentUserStepStamp !== session.lastDispatchedUserStep,
+  );
   if (
+    !newUserStep &&
     session.lastUserInputHash === inputHash &&
     typeof payload.invocationNum === 'number' &&
     payload.invocationNum > 1
@@ -483,7 +512,6 @@ export function handlePreInvocation(
   // story-writer subagent per turn. Never inject RP prose/lore into the main window; enqueue the user input
   // into a per-window FIFO queue with a 5-min TTL so concurrent RP windows never clobber each other.
   if (config.directorMode) {
-    const currentUserStepStamp = readLastUserInputStamp(payload.transcriptPath);
     const isFromSidePanePlaceholder = isSidePanePlaceholder(lastUserInput);
     const now = Date.now();
     const sessionHasFreshStaged =
@@ -533,7 +561,7 @@ export function handlePreInvocation(
     const effectiveCommittedAt =
       convId !== 'default' ? session.directorCommittedAt : (session.directorCommittedAt ?? shared.directorCommittedAt);
     const hasPendingForThisConv = storage.hasPendingDispatchForConversation(convId);
-    if (sameInputAsLast && !hasFreshStagedInput) {
+    if (!newUserStep && sameInputAsLast && !hasFreshStagedInput) {
       if (effectiveTurnState === 'dispatched') {
         if (!hasPendingForThisConv) {
           // Writer already claimed pending dispatch and exited without committing -> reset to idle
@@ -684,6 +712,7 @@ export function handlePreInvocation(
     const leaseLorebooks = storage.resolveEffectiveLorebooks(card, config);
     const leaseContentKey = computeLeaseContentKey({ card, preset: leasePreset, lorebooks: leaseLorebooks });
     const existingLease = session.writerLease;
+    const writerOwnedByThisWindow = isLeaseOwnedByWindow(existingLease, convId);
     const measuredContextTokens = existingLease
       ? measureConversationContextTokens(existingLease.conversationId)
       : 0;
@@ -708,9 +737,12 @@ export function handlePreInvocation(
       }),
       servedFloorsHash: computeServedFloorsHash(storyTurnsForLease, existingLease?.servedFloor ?? 0),
       measuredContextTokens,
+      rootConversationId: convId,
+      currentFloorCount: storyTurnsForLease.length,
       conversationAlive: existingLease ? isConversationAlive(existingLease) : true,
     });
     const reuseWriter = config.writerLeaseMaxTurns !== 1 && leaseVerdict.usable && Boolean(existingLease);
+    const retiredWriterLease = !reuseWriter && existingLease && writerOwnedByThisWindow ? existingLease : undefined;
     if (reuseWriter && existingLease) {
       const writerSession = storage.getSession(existingLease.conversationId);
       writerSession.writerTurnBinding = {
@@ -726,6 +758,8 @@ export function handlePreInvocation(
         ...existingLease,
         contextTokens: Math.max(existingLease.contextTokens ?? 0, measuredContextTokens),
         lastUsedAt: Date.now(),
+        pendingReuseTurnId: ticket.ticket,
+        pendingReuseFloorCount: storyTurnsForLease.length,
       };
     } else if (existingLease) {
       session.writerLease = undefined;
@@ -743,6 +777,7 @@ export function handlePreInvocation(
 
     const plannerSubagentActive = plotPlannerActive && analyzerCfg.executor !== 'external_api';
     const existingPlannerLease = shared.plannerLease;
+    const plannerOwnedByThisWindow = isLeaseOwnedByWindow(existingPlannerLease, convId);
     const plannerMeasured = existingPlannerLease
       ? measureConversationContextTokens(existingPlannerLease.conversationId)
       : 0;
@@ -761,6 +796,7 @@ export function handlePreInvocation(
       }),
       servedFloorsHash: computeServedFloorsHash([], 0),
       measuredContextTokens: plannerMeasured,
+      rootConversationId: convId,
       conversationAlive: existingPlannerLease ? isConversationAlive(existingPlannerLease) : true,
     });
     const reusePlanner =
@@ -768,27 +804,29 @@ export function handlePreInvocation(
       plannerSubagentActive &&
       plannerVerdict.usable &&
       Boolean(existingPlannerLease);
+    const retiredPlannerLease =
+      !reusePlanner && existingPlannerLease && plannerOwnedByThisWindow ? existingPlannerLease : undefined;
     let plannerRetireNote = '';
     if (!reusePlanner && existingPlannerLease) {
       shared.plannerLease = undefined;
       storage.saveSession(shared);
-      if (!plannerSubagentActive || !dispatchedInput || !directorDue) {
-        plannerRetireNote = ` First retire the spent story-plot-planner subagent: ${formatLeaseRetire('planner', existingPlannerLease.conversationId)}.`;
+      if (retiredPlannerLease && (!plannerSubagentActive || !dispatchedInput || !directorDue)) {
+        plannerRetireNote = ` First retire the spent story-plot-planner subagent: ${formatLeaseRetire('planner', retiredPlannerLease.conversationId)}.`;
       }
     }
 
     const disableReuse = config.writerLeaseMaxTurns === 1;
     const writerStep = reuseWriter && existingLease
       ? `Reuse the running story-writer subagent for this turn: send_message(Recipient="${existingLease.conversationId}", Message=${JSON.stringify(formatLeaseWakeUp('writer', ticket.ticket))}), wait for its reply, and reply with only the 1-line floor index. Do NOT kill it — the plugin retires it automatically when its lease expires.`
-      : existingLease
-        ? `The previous story-writer subagent is spent: first ${formatLeaseRetire('writer', existingLease.conversationId)}, then delegate this story turn to \`${writerType}\` via invoke_subagent(TypeName="${writerType}", Role="Story Turn Writer"${writerModelArg}, Prompt=${JSON.stringify(writerPrompt)}), wait for completion${disableReuse ? ', clean up the subagent,' : ''}, and reply with only the 1-line floor index.`
+      : retiredWriterLease
+        ? `The previous story-writer subagent is spent: first ${formatLeaseRetire('writer', retiredWriterLease.conversationId)}, then delegate this story turn to \`${writerType}\` via invoke_subagent(TypeName="${writerType}", Role="Story Turn Writer"${writerModelArg}, Prompt=${JSON.stringify(writerPrompt)}), wait for completion${disableReuse ? ', clean up the subagent,' : ''}, and reply with only the 1-line floor index.`
         : disableReuse
           ? `Delegate this story turn to \`${writerType}\` via invoke_subagent(TypeName="${writerType}", Role="Story Turn Writer"${writerModelArg}, Prompt=${JSON.stringify(writerPrompt)}), wait for completion, clean up the subagent, and reply with only the 1-line floor index.`
           : `Delegate this story turn to \`${writerType}\` via invoke_subagent(TypeName="${writerType}", Role="Story Turn Writer"${writerModelArg}, Prompt=${JSON.stringify(writerPrompt)}), wait for completion, and reply with only the 1-line floor index. Keep this writer alive for the following turns; the plugin retires it automatically.`;
 
     const routerHeader = reuseWriter
       ? '[Story Director · Turn Router · Reuse]'
-      : existingLease
+      : retiredWriterLease
         ? '[Story Director · Turn Router · Replace]'
         : '[Story Director · Turn Router]';
 
@@ -818,10 +856,22 @@ export function handlePreInvocation(
         inputHash: hashText(dispatchedInput),
         runFloor: directorFloors,
       });
+      if (reusePlanner && existingPlannerLease) {
+        const latestShared = storage.getSession('default');
+        if (latestShared.plannerLease?.conversationId === existingPlannerLease.conversationId) {
+          latestShared.plannerLease = {
+            ...latestShared.plannerLease,
+            contextTokens: Math.max(latestShared.plannerLease.contextTokens ?? 0, plannerMeasured),
+            lastUsedAt: Date.now(),
+            pendingReuseTurnId: ticket.ticket,
+          };
+          storage.saveSession(latestShared);
+        }
+      }
       const plannerStep = reusePlanner && existingPlannerLease
         ? `Reuse the running story-plot-planner subagent: send_message(Recipient="${existingPlannerLease.conversationId}", Message=${JSON.stringify(formatLeaseWakeUp('planner', ticket.ticket))}), wait for its reply, and do NOT kill it — the plugin retires it automatically.`
-        : existingPlannerLease
-          ? `The previous story-plot-planner subagent is spent: first ${formatLeaseRetire('planner', existingPlannerLease.conversationId)}, then dispatch \`${plannerType}\` via invoke_subagent(TypeName="${plannerType}", Role="Story Plot Planner", Model="${plotModel}", Prompt="${PLOT_PROMPT_MARKER} 执行前置剧情规划并通过 story_update_state 提交结果。"), and wait for completion.`
+        : retiredPlannerLease
+          ? `The previous story-plot-planner subagent is spent: first ${formatLeaseRetire('planner', retiredPlannerLease.conversationId)}, then dispatch \`${plannerType}\` via invoke_subagent(TypeName="${plannerType}", Role="Story Plot Planner", Model="${plotModel}", Prompt="${PLOT_PROMPT_MARKER} 执行前置剧情规划并通过 story_update_state 提交结果。"), and wait for completion.`
           : `Dispatch \`${plannerType}\` via invoke_subagent(TypeName="${plannerType}", Role="Story Plot Planner", Model="${plotModel}", Prompt="${PLOT_PROMPT_MARKER} 执行前置剧情规划并通过 story_update_state 提交结果。"), wait for completion, and keep it alive for the following turns; the plugin retires it automatically.`;
       return {
         injectSteps: [
@@ -848,7 +898,7 @@ export function handlePreInvocation(
 
   // Non-director same-turn deduplication via transcript USER_INPUT step stamp
   // prevents a 2nd PreInvocation injection right after story_commit_turn returns within the same user turn.
-  const nonDirectorUserStep = readLastUserInputStamp(payload.transcriptPath);
+  const nonDirectorUserStep = currentUserStepStamp;
   if (nonDirectorUserStep && session.lastDispatchedUserStep === nonDirectorUserStep) {
     return {};
   }
@@ -857,7 +907,8 @@ export function handlePreInvocation(
   const lorebooks: Lorebook[] = storage.resolveEffectiveLorebooks(card, config);
 
   // Defensively merge transcript texts with local recentMessages cache
-  const transcriptTexts = readRecentTranscriptTexts(payload.transcriptPath, 30);
+  const transcript = readRecentTranscriptMessages(payload.transcriptPath, 30);
+  const transcriptTexts = transcript.map((m) => m.text);
   const latestOptions = extractWaveOptions(transcriptTexts);
   if (latestOptions.length > 0) {
     session.latestOptions = latestOptions;
@@ -899,53 +950,57 @@ export function handlePreInvocation(
     }
   }
 
-  const nextRecent = [...session.recentMessages, lastUserInput].slice(-20);
-  const scanMessages = transcriptTexts.length > 0
-    ? [...transcriptTexts.slice(-10), lastUserInput]
-    : nextRecent;
-
-  // Fallback: if SessionStart was missed (e.g. user selected card/preset after opening the window,
-  // or switched cards mid-session), inject the full SessionStart bundle right before L2/L3!
   const currentPresetId = preset?.id ?? '';
+  const needsStart = session.sessionStartCardId !== card.id || session.sessionStartPresetId !== currentPresetId;
+  const nonDirStoryKey = resolveStoryKey(card.id, activeSlotForScope);
+  const storyLog = new StoryLogStore(storage.rootDir);
+  const pendingForkNow = needsStart ? storage.peekPendingFork() : null;
+  const pendingFork =
+    pendingForkNow && pendingForkNow.cardId === card.id ? storage.consumePendingFork() : null;
+  const selection = choiceNumber(lastUserInput);
+  const loadedTurns =
+    pendingFork?.turns ?? (needsStart || selection ? storyLog.readTurns(nonDirStoryKey) : undefined);
+  const context = loadedTurns && buildStoryInput(loadedTurns, lastUserInput, config, card, nonDirStoryKey);
+  let promptInput = context?.userInput ?? lastUserInput;
+  if (promptInput === lastUserInput && selection && !pendingFork && !loadedTurns?.length) {
+    const previous = [...transcript].reverse().find((m) => m.assistant);
+    if (previous) promptInput = withSelectedAction(lastUserInput, undefined, previous.text);
+  }
+  if ((scopeSwitched || pendingFork) && context) {
+    session.recentMessages = recentStoryMessages(context.history, 10);
+  }
+  const nextRecent = [...session.recentMessages, promptInput].slice(-20);
+  const scanMessages =
+    transcript.length > 0 && !pendingFork
+      ? [
+          ...transcript
+            .slice(-10)
+            .map((m) => (m.assistant ? cleanAssistantHistory(m.text) : m.text))
+            .filter(Boolean),
+          promptInput,
+        ]
+      : nextRecent;
+
   let sessionStartPrefix = '';
-  if (
-    session.sessionStartCardId !== card.id ||
-    session.sessionStartPresetId !== currentPresetId
-  ) {
-    let resumedStoryBlock = '';
-    const storyLog = new StoryLogStore(storage.rootDir);
-    const activeRegexScripts = [
-      ...(preset?.regexScripts ?? []),
-      ...(card.regexScripts ?? []),
-    ];
-    const pendingForkNow = storage.peekPendingFork();
-    const pendingFork =
-      pendingForkNow && pendingForkNow.cardId === card.id ? storage.consumePendingFork() : null;
+  if (needsStart && context) {
+    const activeRegexScripts = resolveRegexScripts(storage.getGlobalRegexScripts(), preset, card);
     if (pendingFork) {
       session.state = { ...session.state, ...pendingFork.state };
       if (pendingFork.statData) {
         session.statData = { ...pendingFork.statData };
       }
-      resumedStoryBlock = storyLog.formatForForkResume(
-        pendingFork.turns,
-        card.name,
-        config.userName || 'User',
-        { maxContextTokens: 150_000, memoryPlugin: config.memoryPlugin },
-        activeRegexScripts,
-      );
-    } else {
-      const activeSlot = activeCtx.slotId || config.activeChatSlots?.[card.id] || 'default';
-      const existingTurns = storyLog.readTurns(resolveStoryKey(card.id, activeSlot));
-      if (existingTurns.length > 0) {
-        resumedStoryBlock = storyLog.formatForForkResume(
-          existingTurns,
-          card.name,
-          config.userName || 'User',
-          { maxContextTokens: 150_000, memoryPlugin: config.memoryPlugin },
-          activeRegexScripts,
-        );
-      }
     }
+    const greetingDepth = countHistoryMessages(context.history) + 1;
+    const resumedStoryBlock =
+      context.history.length > 0
+        ? storyLog.formatForForkResume(
+            context.history,
+            card.name,
+            config.userName || 'User',
+            { maxContextTokens: 150_000, memoryPlugin: config.memoryPlugin, depthOffset: 1 },
+            activeRegexScripts,
+          )
+        : '';
 
     const startBundle = assembleSessionStart({
       config,
@@ -957,6 +1012,8 @@ export function handlePreInvocation(
       recentTurnTexts: scanMessages,
       slotId: activeCtx.slotId,
       commitConversationId: convId !== 'default' ? convId : undefined,
+      regexScripts: activeRegexScripts,
+      greetingDepth,
     });
     session.variables = startBundle.variables;
     session.statData = startBundle.statData;
@@ -1003,7 +1060,8 @@ export function handlePreInvocation(
   }
   storage.saveSession(sharedForCommit);
 
-  const combinedMessage = [sessionStartPrefix, bundle.systemMessage]
+  const choiceNote = promptInput === lastUserInput ? '' : promptInput.slice(lastUserInput.length).trim();
+  const combinedMessage = [sessionStartPrefix, bundle.systemMessage, choiceNote]
     .filter((s) => s && s.trim().length > 0)
     .join('\n\n---\n\n');
 

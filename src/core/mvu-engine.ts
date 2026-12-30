@@ -692,6 +692,29 @@ export interface MvuUpdateOptions {
   charName?: string;
 }
 
+export function splitMvuNarrative(text: string): { cleanedText: string } {
+  if (!text) return { cleanedText: '' };
+  const protectedSpans = findProtectedSpans(text, {
+    cotBlocks: true,
+    fencedCode: true,
+    inlineCode: true,
+    allowFencedIf: (block) =>
+      /<(?:update|updatevariable)\b/i.test(block) && /<\/(?:update|updatevariable)>/i.test(block),
+  });
+  const scannable = blankSpans(text, protectedSpans);
+  const blockRegex = /<(updatevariable|update)\b[^>]*>((?:(?!<\1\b)[\s\S])*?)<\/\1>/gi;
+  const removableSpans: TextSpan[] = [];
+  let match: RegExpExecArray | null;
+  while ((match = blockRegex.exec(scannable)) !== null) {
+    removableSpans.push({ start: match.index, end: match.index + match[0].length });
+  }
+  const cleanedText =
+    removableSpans.length > 0
+      ? removeSpans(text, removableSpans).replace(/\n{3,}/g, '\n\n').trim()
+      : text;
+  return { cleanedText };
+}
+
 /**
  * Parses `<update>...</update>` and `<UpdateVariable>...</UpdateVariable>` blocks
  * containing RFC 6902 JSON Patch arrays or `_.set` / `_.add` / `_.unset` / `_.assign` / `_.insert` / `_.remove` statements,

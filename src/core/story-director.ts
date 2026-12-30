@@ -392,12 +392,14 @@ export function formatDirectorLedgerText(
   if (stageBlock) blocks.push(stageBlock);
 
   const g = state.goals;
-  if (g) {
+  const activeDirective = matrixOpts?.audience === 'director' ? '' : (state.directive?.trim() ?? '');
+  if (g || activeDirective) {
     const lines: string[] = ['[Director Ledger]'];
-    if (g.long) lines.push(`长期目标: ${g.long}`);
-    if (g.mid) lines.push(`中期目标: ${g.mid}`);
-    if (g.short) lines.push(`短期目标: ${g.short}`);
-    if (g.next) lines.push(`下一步: ${g.next}`);
+    if (g?.long) lines.push(`长期目标: ${g.long}`);
+    if (g?.mid) lines.push(`中期目标: ${g.mid}`);
+    if (g?.short) lines.push(`短期目标: ${g.short}`);
+    if (g?.next) lines.push(`下一步: ${g.next}`);
+    if (activeDirective) lines.push(`当前生效导演指令:\n${activeDirective}`);
     if (lines.length > 1) blocks.push(lines.join('\n'));
   }
 
@@ -440,12 +442,14 @@ export function formatDirectorLedgerDeltaText(
   if (stageBlock) blocks.push(stageBlock);
 
   const g = state.goals;
-  if (g) {
+  const activeDirective = matrixOpts?.audience === 'director' ? '' : (state.directive?.trim() ?? '');
+  if (g || activeDirective) {
     const lines: string[] = ['[Director Ledger]'];
-    if (g.long) lines.push(`长期目标: ${g.long}`);
-    if (g.mid) lines.push(`中期目标: ${g.mid}`);
-    if (g.short) lines.push(`短期目标: ${g.short}`);
-    if (g.next) lines.push(`下一步: ${g.next}`);
+    if (g?.long) lines.push(`长期目标: ${g.long}`);
+    if (g?.mid) lines.push(`中期目标: ${g.mid}`);
+    if (g?.short) lines.push(`短期目标: ${g.short}`);
+    if (g?.next) lines.push(`下一步: ${g.next}`);
+    if (activeDirective) lines.push(`当前生效导演指令:\n${activeDirective}`);
     if (lines.length > 1) blocks.push(lines.join('\n'));
   }
 
@@ -528,12 +532,13 @@ export function parseDirectorOutput(
   const friction = pick(fields, ['冲突切口', '摩擦点', '各方算盘', '冲突与弧光', '互动张力']);
   const arc = pick(fields, ['弧光推进', '弧光', '人物弧光']);
   const advance = pick(fields, ['本轮推进', '推进', '指令']);
+  const stopPoint = pick(fields, ['停笔点', '单拍停笔点', '落点', '收笔点']);
   const foreshadow = pick(fields, ['伏笔']);
   const forbid = pick(fields, ['禁则']);
   const nextRefreshRaw = pick(fields, ['下次刷新', '下次刷新间隔', '下次间隔']);
 
   const hasStructuredDirective = Boolean(
-    advance || entryHook || sceneValue || friction || arc || camera || foreshadow || forbid,
+    advance || stopPoint || entryHook || sceneValue || friction || arc || camera || foreshadow || forbid,
   );
   const legacyText = plotMatch ? plotMatch[1].trim() : '';
   let directive = '';
@@ -545,6 +550,7 @@ export function parseDirectorOutput(
       friction ? `【冲突与算盘分歧】${friction}` : '',
       arc ? `【人物弧光支点】${arc}` : '',
       advance ? `【本轮推进】${advance}` : '',
+      stopPoint ? `【单拍停笔点】${stopPoint}` : '',
       foreshadow ? `【伏笔】${foreshadow}` : '',
       forbid ? `【禁则】${forbid}` : '',
     ]

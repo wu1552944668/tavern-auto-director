@@ -316,7 +316,11 @@ function buildTelegramMainMenuKeyboard(): TelegramInlineButton[][] {
       { text: '📚 导出EPUB', callback_data: 'tg:epub' },
     ],
     [
+      { text: '⏩ 小跨幕', callback_data: 'tg:skip:small' },
+      { text: '⏭️ 大跨幕', callback_data: 'tg:skip:large' },
       { text: '▶️ 自动跑3轮', callback_data: 'tg:auto:3' },
+    ],
+    [
       { text: '⏹️ 紧急暂停', callback_data: 'tg:stop' },
       { text: '↻ 撤回上一楼', callback_data: 'tg:reroll:0' },
     ],
@@ -380,6 +384,10 @@ function buildFloorReaderKeyboard(
       { text: '🧭 当楼人物卡', callback_data: `tg:mat:${floorIndex}` },
     ]);
   } else {
+    rows.push([
+      { text: '⏩ 小跨幕', callback_data: 'tg:skip:small' },
+      { text: '⏭️ 大跨幕', callback_data: 'tg:skip:large' },
+    ]);
     rows.push([
       { text: '📊 MVU', callback_data: `tg:mvu:${floorIndex}` },
       { text: '🧭 人物卡', callback_data: `tg:mat:${floorIndex}` },
@@ -998,6 +1006,7 @@ export async function tryHandleImSlashCommand(
   if (cmd === '/help') {
     const lines = [
       '`/menu` — 🎛️ 打开全按钮手机总控台（推荐！）',
+      '`/skip [目标落点]` / `/skipbig [目标落点]` — ⏩ 小跨幕（快进琐碎过渡） / ⏭️ 大跨幕（蒙太奇跨过日常至下一关键节点）',
       '`/recent [N]` 或 `/catchup` — 📜 查看最近前情脉络 + 最新一楼',
       '`/toc` 或 `/floors` — 📋 楼层目录（点击楼层号自由跳楼）',
       '`/floor <楼号>`（或 `/f8`、`/floor 10-12`） — 📖 跳转到指定楼层阅读（#0 为开场白）',
@@ -1028,6 +1037,22 @@ export async function tryHandleImSlashCommand(
       fetchImpl,
     );
     return true;
+  }
+
+  if (cmd === '/skip' || cmd === '/skipsmall' || cmd === '/skip_small' || cmd === '/skipbig' || cmd === '/skiplarge' || cmd === '/skip_large') {
+    const isLarge = cmd === '/skipbig' || cmd === '/skiplarge' || cmd === '/skip_large';
+    const label = isLarge ? '⏭️ 大跨幕' : '⏩ 小跨幕';
+    const rewritten = argStr ? `${label}：${argStr}` : label;
+    msg.text = rewritten;
+    await sendCommandReply(
+      storage,
+      msg,
+      {
+        text: `${label}${argStr ? `（目标：${argStr}）` : ''}已派发，正在跨幕推进并停在下一拍互动开端…`,
+      },
+      fetchImpl,
+    );
+    return false;
   }
 
   if (cmd === '/status' || cmd === '/ping') {
@@ -2236,6 +2261,37 @@ export async function handleTelegramCallbackQuery(
       senderName: cb.senderName,
       messageId: cb.messageId || cb.id,
       text: picked.text,
+      receivedAt: Date.now(),
+    });
+    if (queued.accepted) opts.onEnqueued?.();
+    return;
+  }
+
+  if (cb.data === 'tg:skip:small' || cb.data === 'tg:skip:large') {
+    const isLarge = cb.data === 'tg:skip:large';
+    const label = isLarge ? '⏭️ 大跨幕' : '⏩ 小跨幕';
+    await answerTelegramCallbackQuery(imCfg, secrets, cb.id, `已触发 ${label}…`, fetchImpl);
+    await sendImTextChunks(
+      {
+        config: imCfg,
+        secrets,
+        target: { provider: 'telegram', chatId: cb.chatId },
+        chunks: [
+          isLarge
+            ? '⏭️ 已触发 **大跨幕推进**（蒙太奇跨过平稳日常，停在下一关键节点第一拍互动处）…'
+            : '⏩ 已触发 **小跨幕推进**（收束眼前琐碎过渡，直接切入下一拍互动现场）…',
+        ],
+      },
+      fetchImpl,
+    );
+    const queued = enqueueInboundImMessage(storage, {
+      id: `tg-skip-${cb.id}`,
+      provider: 'telegram',
+      chatId: cb.chatId,
+      senderId: cb.senderId,
+      senderName: cb.senderName,
+      messageId: cb.messageId || cb.id,
+      text: label,
       receivedAt: Date.now(),
     });
     if (queued.accepted) opts.onEnqueued?.();

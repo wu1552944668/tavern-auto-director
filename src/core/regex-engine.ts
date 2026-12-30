@@ -1,6 +1,18 @@
-import type { RegexScript } from './types.js';
+import type { CharacterCard, Preset, RegexScript } from './types.js';
 import { evaluateMacros, type MacroContext } from './macro-engine.js';
-import { blankSpans, findProtectedSpans } from './text-ranges.js';
+import { blankSpans, findNestedTagSpans, findProtectedSpans, removeSpans, type TextSpan } from './text-ranges.js';
+
+export function resolveRegexScripts(
+  globalScripts: readonly RegexScript[],
+  preset: Preset | null | undefined,
+  card: CharacterCard | null | undefined,
+): RegexScript[] {
+  return [
+    ...globalScripts,
+    ...(preset?.regexScripts ?? []),
+    ...(card?.regexScripts ?? []),
+  ];
+}
 
 export interface RegexRunOptions {
   /** SillyTavern regex placement id (1 = User Input, 2 = AI Output, etc.) */
@@ -63,6 +75,67 @@ export function closeDanglingCotTags(input: string): string {
 
   const splitPos = dangling.bodyStart + boundary.index;
   return `${input.slice(0, splitPos)}\n</${dangling.tagName}${dangling.suffix}>\n${input.slice(splitPos)}`;
+}
+
+const PROMPT_OPTION_TAG_NAMES = [
+  'wave_options',
+  'options',
+  'choices',
+  'actions',
+  'branches',
+  'suggestions',
+  'action_options',
+  'next_actions',
+  'choice_list',
+  'user_options',
+  'player_options',
+  'story_options',
+  'prompt_options',
+] as const;
+
+function pairedPromptSpans(input: string, tagNames: readonly string[]): TextSpan[] {
+  if (!input || !input.includes('<')) return [];
+  const protectedSpans = findProtectedSpans(input, {
+    fencedCode: true,
+    inlineCode: true,
+  });
+  const scannable = blankSpans(input, protectedSpans);
+  const spans: TextSpan[] = [];
+  for (const tagName of tagNames) {
+    spans.push(...findNestedTagSpans(scannable, tagName));
+  }
+  return spans;
+}
+
+/** Only a single unambiguous menu can be the target of a numbered reply. */
+export function promptOptionBody(input: string): string {
+  const spans = pairedPromptSpans(input, PROMPT_OPTION_TAG_NAMES);
+  if (spans.length !== 1) return '';
+  const { start, end } = spans[0];
+  return input.slice(input.indexOf('>', start) + 1, input.lastIndexOf('<', end - 1)).trim();
+}
+
+function stripPairedTagsForPrompt(input: string, tagNames: readonly string[]): string {
+  const spans = pairedPromptSpans(input, tagNames);
+  if (spans.length === 0) return input;
+  return removeSpans(input, spans).replace(/\n{3,}/g, '\n\n').trim();
+}
+
+/**
+ * Strips non-narrative action-option blocks (e.g. `<wave_options>`, `<options>`, `<choices>`)
+ * from historical assistant prose before sending it back into the model prompt or lorebook scanner,
+ * while ignoring literal tag mentions inside fenced/inline code blocks and never mutating stored floors.
+ */
+export function stripPromptOptionBlocks(input: string): string {
+  return stripPairedTagsForPrompt(input, PROMPT_OPTION_TAG_NAMES);
+}
+
+/**
+ * Strips `<initvar>...</initvar>` initialization blocks from opening scenes before injecting them
+ * into the model prompt (their data has already been extracted into `statData`).
+ */
+export function stripInitVarBlocks(input: string): string {
+  return stripPairedTagsForPrompt(input, ['initvar']);
 }
 
 const ANY_COT_OPEN_RE =

@@ -2,7 +2,8 @@ import type { CharacterCard, Lorebook, Preset, SessionRuntime, TavernConfig } fr
 import { TavernStorage } from '../core/storage.js';
 import { StoryLogStore } from '../core/story-log.js';
 import { scanLorebooks, LORE_SCAN_RECENT_TURNS } from '../core/lorebook-engine.js';
-import { formatCompactState } from '../core/prompt-assembler.js';
+import { CURRENT_USER_INPUT_NOTICE, formatCompactState } from '../core/prompt-assembler.js';
+import { buildStoryInput } from '../core/story-input.js';
 import { evaluateMacros, type MacroContext } from '../core/macro-engine.js';
 import { renderEjsTemplate } from '../core/ejs-engine.js';
 import { mergeChatAnalysisLorebooks } from '../core/analyzer-engine.js';
@@ -84,16 +85,12 @@ export function buildTurnDelta(params: BuildTurnDeltaParams): TurnDelta | null {
   const turnId = params.turnId || shared.lastIssuedCommitId || globalShared.lastIssuedCommitId;
   if (!turnId) return null;
 
-  const userInput = params.userInput ?? shared.lastUserInputForCommit ?? globalShared.lastUserInputForCommit;
+  const rawUserInput = params.userInput ?? shared.lastUserInputForCommit ?? globalShared.lastUserInputForCommit;
   const effectiveCardId = params.cardId ?? config.activeCardId;
   const effectivePresetId = params.presetId !== undefined ? params.presetId : config.activePresetId;
   const card = effectiveCardId ? storage.getCard(effectiveCardId) : null;
   const preset = effectivePresetId ? storage.getPreset(effectivePresetId) : null;
   const lease = shared.writerLease;
-
-  const parts: string[] = [];
-  parts.push(`[Current Story Turn · Delta]\nturnId: ${turnId}`);
-  if (userInput) parts.push(`[User Input]\n${userInput}`);
 
   let allStoryTurns: import('../core/types.js').StoryTurn[] = [];
   try {
@@ -101,6 +98,17 @@ export function buildTurnDelta(params: BuildTurnDeltaParams): TurnDelta | null {
   } catch {
     // Story log unreadable
   }
+  const { userInput, scanMessages } = buildStoryInput(
+    allStoryTurns.slice(-LORE_SCAN_RECENT_TURNS - 1),
+    rawUserInput ?? '',
+    config,
+    card,
+    storyKey,
+  );
+
+  const parts: string[] = [];
+  parts.push(`[Current Story Turn · Delta]\nturnId: ${turnId}`);
+  if (userInput) parts.push(`${CURRENT_USER_INPUT_NOTICE}\n[User Input]\n${userInput}`);
   const cardGreetings = card ? [card.firstMessage, ...(card.alternateGreetings ?? [])] : [];
   const greetingIdx = Math.max(
     0,
@@ -151,15 +159,6 @@ export function buildTurnDelta(params: BuildTurnDeltaParams): TurnDelta | null {
     storyKey,
     activePlan?.recalledCodes,
   );
-  // Same scan buffer as the fresh writer's SessionStart bundle: the latest story turns (user input +
-  // narrative) plus this turn's user input, so an entry triggered by the story's own prose reaches
-  // a reused writer too. `alreadySeen` still filters everything the writer already holds.
-  const scanMessages: string[] = [];
-  for (const t of allStoryTurns.slice(-LORE_SCAN_RECENT_TURNS)) {
-    if (t.userMessage) scanMessages.push(t.userMessage);
-    if (t.narrative) scanMessages.push(t.narrative);
-  }
-  if (userInput) scanMessages.push(userInput);
 
   const alreadySeen = new Set(params.seenLorebookKeys ?? []);
   const promoted = activePlan?.promotedLore?.length

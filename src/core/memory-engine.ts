@@ -1,3 +1,4 @@
+import { stripPromptOptionBlocks } from './regex-engine.js';
 import type { MemoryPluginConfig, StoryTurn } from './types.js';
 import {
   blankSpans,
@@ -169,7 +170,7 @@ export function buildFallbackSummary(turn: StoryTurn, maxChars = 220): string {
       .trim();
 
   const userPart = turn.userMessage ? clean(turn.userMessage) : '';
-  const aiPart = clean(turn.narrative || '');
+  const aiPart = clean(stripPromptOptionBlocks(turn.narrative || ''));
 
   const userSnippet = userPart ? `行动：${userPart.slice(0, 60)}${userPart.length > 60 ? '…' : ''}；` : '';
   const remain = Math.max(40, maxChars - userSnippet.length);

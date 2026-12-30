@@ -1830,6 +1830,8 @@ export async function answerTelegramCallbackQuery(
 
 export const DEFAULT_TELEGRAM_BOT_COMMANDS: Array<{ command: string; description: string }> = [
   { command: 'menu', description: '🎛️ 打开手机全按钮总控台' },
+  { command: 'skip', description: '⏩ 小跨幕（收束琐碎过渡到下一互动开端）' },
+  { command: 'skipbig', description: '⏭️ 大跨幕（蒙太奇跨过日常到下一关键节点）' },
   { command: 'toc', description: '📋 楼层目录与自由跳楼' },
   { command: 'recent', description: '📜 前情脉络提要与最新楼层' },
   { command: 'cards', description: '🎭 角色卡列表（按钮一键切卡）' },

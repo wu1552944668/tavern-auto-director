@@ -50,24 +50,42 @@ export function readRecentTranscriptTexts(
   transcriptPath: string | undefined,
   maxLines = 40,
 ): string[] {
+  return readRecentTranscriptMessages(transcriptPath, maxLines).map((message) => message.text);
+}
+
+export function readRecentTranscriptMessages(
+  transcriptPath: string | undefined,
+  maxLines = 40,
+): Array<{ text: string; assistant: boolean }> {
   if (!transcriptPath || !fs.existsSync(transcriptPath)) {
     return [];
   }
   try {
     const { lines: tailLines } = readTailLines(transcriptPath, DEFAULT_TAIL_BYTES);
     const lines = tailLines.slice(-maxLines);
-    const texts: string[] = [];
+    const messages: Array<{ text: string; assistant: boolean }> = [];
 
     for (const line of lines) {
       try {
         const obj = JSON.parse(line) as Record<string, unknown>;
         const extracted = extractTextFromRecord(obj);
-        if (extracted) texts.push(extracted);
+        if (extracted) {
+          const user = obj.type === 'USER_INPUT' || obj.source === 'USER_EXPLICIT' || obj.role === 'user';
+          const assistant =
+            !user &&
+            (obj.type === 'PLANNER_RESPONSE' ||
+              obj.type === 'MODEL_OUTPUT' ||
+              obj.source === 'MODEL' ||
+              obj.role === 'assistant' ||
+              obj.type === 'ASSISTANT' ||
+              typeof obj.assistantMessage === 'string');
+          messages.push({ text: extracted, assistant });
+        }
       } catch {
         // Ignore malformed lines
       }
     }
-    return texts;
+    return messages;
   } catch {
     return [];
   }

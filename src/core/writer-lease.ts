@@ -173,10 +173,27 @@ export interface LeaseValidity {
 }
 
 /**
+ * Checks whether `lease` belongs to `windowConversationId`.
+ * Subagents can only be messaged or killed by the root conversation window that spawned them;
+ * a lease created in another window must be discarded silently without issuing cross-window calls.
+ */
+export function isLeaseOwnedByWindow(
+  lease: AgentLease | undefined,
+  windowConversationId: string | undefined,
+): boolean {
+  if (!lease) return false;
+  if (!windowConversationId || windowConversationId === 'default') return true;
+  if (!lease.rootConversationId) return true;
+  return lease.rootConversationId === windowConversationId;
+}
+
+/**
  * Decides whether a lease may serve another turn.
  *
- * A lease is retired when the story scope changed (card / slot / persona / preset), when the
- * already-served floors were edited or rolled back, or when a policy threshold was reached.
+ * A lease is retired when it belongs to a different root window, when the previous reuse wake-up
+ * never committed (zombie subagent after host restart or undelivered message), when the story scope
+ * changed (card / slot / persona / preset), when the already-served floors were edited or rolled
+ * back, or when a policy threshold was reached.
  */
 export function evaluateLease(params: {
   lease?: AgentLease;
@@ -185,11 +202,32 @@ export function evaluateLease(params: {
   contextSignature: string;
   servedFloorsHash: string;
   measuredContextTokens: number;
+  /** Root (director window) conversation currently dispatching; cross-window leases are never reused. */
+  rootConversationId?: string;
+  /** Current committed floor count for the story (used to verify whether a pending writer reuse committed). */
+  currentFloorCount?: number;
   /** False when the leased conversation no longer exists on disk (the host closed it). */
   conversationAlive?: boolean;
 }): LeaseValidity {
   const { lease, policy, storyKey, contextSignature, servedFloorsHash, measuredContextTokens } = params;
   if (!lease) return { usable: false, reason: 'no-lease' };
+  if (
+    params.rootConversationId &&
+    params.rootConversationId !== 'default' &&
+    !isLeaseOwnedByWindow(lease, params.rootConversationId)
+  ) {
+    return { usable: false, reason: 'different-root-window' };
+  }
+  if (lease.pendingReuseTurnId) {
+    const floorAdvanced =
+      lease.role === 'writer' &&
+      typeof lease.pendingReuseFloorCount === 'number' &&
+      typeof params.currentFloorCount === 'number' &&
+      params.currentFloorCount > lease.pendingReuseFloorCount;
+    if (!floorAdvanced) {
+      return { usable: false, reason: 'previous-reuse-uncommitted' };
+    }
+  }
   if (params.conversationAlive === false) return { usable: false, reason: 'conversation-gone' };
   if (lease.storyKey !== storyKey) return { usable: false, reason: 'story-scope-changed' };
   if (lease.contextSignature !== contextSignature) return { usable: false, reason: 'context-changed' };

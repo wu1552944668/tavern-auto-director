@@ -231,6 +231,10 @@ export function buildTelegramTurnFooterKeyboard(
   const hasThinking =
     Boolean(turn.thought?.trim()) ||
     extractThinkingBlocks(turn.displayNarrative ?? turn.narrative ?? '').thinking.length > 0;
+  rows.push([
+    { text: '⏩ 小跨幕', callback_data: 'tg:skip:small' },
+    { text: '⏭️ 大跨幕', callback_data: 'tg:skip:large' },
+  ]);
   const utilRow: TelegramInlineButton[] = [
     { text: '📊 MVU', callback_data: `tg:mvu:${turn.index}` },
     { text: '🧭 人物卡', callback_data: `tg:mat:${turn.index}` },

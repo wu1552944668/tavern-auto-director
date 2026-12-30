@@ -5,6 +5,7 @@ import type {
   LiveCharacterState,
   Lorebook,
   Preset,
+  RegexScript,
   SessionRuntime,
   TavernConfig,
 } from './types.js';
@@ -21,12 +22,22 @@ import {
   extractInitVarFromLorebooks,
   extractInitVarFromText,
   mergeInitVarDefaults,
+  splitMvuNarrative,
 } from './mvu-engine.js';
 import { renderEjsTemplate } from './ejs-engine.js';
-import { buildMemoryPromptInstruction } from './memory-engine.js';
+import { buildMemoryPromptInstruction, stripMemorySummaryTags } from './memory-engine.js';
+import {
+  applyRegexScripts,
+  resolveRegexScripts,
+  stripInitVarBlocks,
+  stripPromptOptionBlocks,
+} from './regex-engine.js';
 import { buildBopomofoFilterHint, filterSensitiveWordsToBopomofo } from './bopomofo-filter.js';
 import { buildPromptPaddingBlock } from './prompt-padding.js';
 import { resolveStoryKey } from './story-log.js';
+
+export const CURRENT_USER_INPUT_NOTICE =
+  '【本段为用户最新输入内容，故事后续发展以本段为基础：】';
 
 export function hashText(text: string): string {
   return crypto.createHash('sha1').update(text).digest('hex').slice(0, 12);
@@ -158,6 +169,10 @@ export function assembleSessionStart(params: {
   plotPlanText?: string;
   /** The story director's goal ledger (long / mid / short term + next step), sent every turn */
   directorLedgerText?: string;
+  /** Resolved SillyTavern regex scripts (global + preset + card) for prompt-side opening cleanup */
+  regexScripts?: RegexScript[];
+  /** SillyTavern depth of Turn #0 opening greeting (default: 1 when currentUserInput is set, else 0) */
+  greetingDepth?: number;
 }): SessionStartBundle {
   const {
     config,
@@ -175,6 +190,8 @@ export function assembleSessionStart(params: {
     writerCommitMode,
     plotPlanText,
     directorLedgerText,
+    regexScripts,
+    greetingDepth,
   } = params;
   const allBooks = card.embeddedLorebook ? [card.embeddedLorebook, ...lorebooks] : lorebooks;
   const userName = config.userName || 'User';
@@ -199,13 +216,12 @@ export function assembleSessionStart(params: {
       initFromBooks && initFromGreeting
         ? mergeInitVarDefaults(initFromBooks, initFromGreeting)
         : (initFromBooks ?? initFromGreeting);
-    if (baseInit) {
-      statData =
-        selectedGreeting && /<update(?:variable)?>/i.test(selectedGreeting)
-          ? applyMvuUpdates(baseInit, selectedGreeting, { userName, charName: card.name }).statData
-          : baseInit;
-      initializedMvu = true;
-    }
+    const initial = applyMvuUpdates(baseInit ?? {}, selectedGreeting || '', {
+      userName,
+      charName: card.name,
+    });
+    statData = initial.statData;
+    initializedMvu = Boolean(baseInit) || initial.appliedCount > 0;
   }
 
   const trimmedCurrentUserInput = currentUserInput?.trim() ?? '';
@@ -330,9 +346,30 @@ export function assembleSessionStart(params: {
 
   // 1. Opening Scene (#0) + Prior Story History (turns up to second-to-last message)
   if (selectedGreeting) {
-    parts.push(
-      `[Turn #0 · Opening Scene (${card.name}) — Already Shown to ${ctx.user}; Continue Directly From Here]\n${renderText(selectedGreeting)}`,
+    const renderedGreeting = renderText(selectedGreeting);
+    const cleanedGreetingBase = stripMemorySummaryTags(
+      stripInitVarBlocks(splitMvuNarrative(renderedGreeting).cleanedText),
     );
+    const effectiveRegexScripts = regexScripts ?? resolveRegexScripts([], preset, card);
+    const resolvedGreetingDepth =
+      typeof greetingDepth === 'number' && Number.isFinite(greetingDepth)
+        ? Math.max(0, Math.floor(greetingDepth))
+        : (trimmedCurrentUserInput ? 1 : 0);
+    const regexCleanedGreeting =
+      effectiveRegexScripts.length > 0
+        ? applyRegexScripts(cleanedGreetingBase, effectiveRegexScripts, {
+            placement: 2,
+            target: 'prompt',
+            depth: resolvedGreetingDepth,
+            macroCtx: ctx,
+          })
+        : cleanedGreetingBase;
+    const sanitizedGreeting = stripPromptOptionBlocks(regexCleanedGreeting);
+    if (sanitizedGreeting.trim()) {
+      parts.push(
+        `[Turn #0 · Opening Scene (${card.name}) — Already Shown to ${ctx.user}; Continue Directly From Here]\n${sanitizedGreeting}`,
+      );
+    }
   }
 
   if (resumedStoryBlock && resumedStoryBlock.trim()) {
@@ -364,7 +401,7 @@ export function assembleSessionStart(params: {
 
   // 3. [Current Turn User Input] — strictly BEFORE Depth=0 injections and Post-History Instructions
   if (trimmedCurrentUserInput) {
-    parts.push(`[Current Turn User Input]\n${trimmedCurrentUserInput}`);
+    parts.push(`${CURRENT_USER_INPUT_NOTICE}\n[Current Turn User Input]\n${trimmedCurrentUserInput}`);
   }
 
   // 3b. Optional Auto-Director Turn Brief (isolated beat, focus role, crypto dice event, and brake contract)

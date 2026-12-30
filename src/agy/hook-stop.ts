@@ -186,6 +186,9 @@ export async function handleStopHook(
     ...(latestDirectorState?.characterMatrix
       ? { characterMatrixSnapshot: cloneCharacterMatrix(latestDirectorState.characterMatrix) }
       : {}),
+    ...(latestDirectorState?.directive?.trim()
+      ? { directorDirective: latestDirectorState.directive.trim() }
+      : {}),
     statsSnapshot: {
       location: parentSession.state.location,
       timeOfDay: parentSession.state.timeOfDay,
@@ -206,6 +209,8 @@ export async function handleStopHook(
       committedTurn.index,
     );
     parentSession.writerLease.lastUsedAt = Date.now();
+    parentSession.writerLease.pendingReuseTurnId = undefined;
+    parentSession.writerLease.pendingReuseFloorCount = undefined;
   }
   parentSession.statData = nextStatData;
   parentSession.lastUserInputForCommit = undefined;

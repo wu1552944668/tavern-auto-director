@@ -206,6 +206,7 @@ interface StoryTurnItem {
   brakeReason?: string;
   previousNarrative?: string;
   lastRewriteNote?: string;
+  directorDirective?: string;
   createdAt: string;
 }
 
@@ -337,6 +338,7 @@ interface BootstrapData {
   characterMatrix?: CharacterNodeState[];
   matrixGreetingStale?: boolean;
   phasedPlan?: StoryPhasedPlan | null;
+  activeDirectorDirective?: string | null;
   activeDisplayRegexScripts?: RegexScript[];
   dataDir: string;
 }
@@ -358,6 +360,8 @@ export function AppView() {
   const [collapsedSections, setCollapsedSections] = useState<Record<string, boolean>>({});
   const [canMessage, setCanMessage] = useState(false);
   const [editingTurnId, setEditingTurnId] = useState<string | null>(null);
+  const [editingDirectiveTurnId, setEditingDirectiveTurnId] = useState<string | null>(null);
+  const [directiveDraft, setDirectiveDraft] = useState<string>('');
   const [editingDraft, setEditingDraft] = useState<string>('');
   const [editingOpening, setEditingOpening] = useState<boolean>(false);
   const [editingOpeningDraft, setEditingOpeningDraft] = useState<string>('');
@@ -2507,6 +2511,23 @@ export function AppView() {
                           </>
                         )}
                         <button
+                          className={`btn btn-xs ${editingDirectiveTurnId === t.turnId ? 'btn-primary' : ''}`}
+                          onClick={() => {
+                            if (editingDirectiveTurnId === t.turnId) {
+                              setEditingDirectiveTurnId(null);
+                            } else {
+                              const initialDir =
+                                t.directorDirective ||
+                                (idx === arr.length - 1 ? (data.activeDirectorDirective ?? '') : '');
+                              setEditingDirectiveTurnId(t.turnId);
+                              setDirectiveDraft(initialDir);
+                            }
+                          }}
+                          title="查看或手动修改本楼导演指令（并可一键同步为下一楼生效导演指令）"
+                        >
+                          🎬 指令
+                        </button>
+                        <button
                           className={`btn btn-xs ${rewritingTurnId === t.turnId ? 'btn-primary' : ''}`}
                           onClick={() => {
                             if (rewritingTurnId === t.turnId) {
@@ -2615,6 +2636,116 @@ export function AppView() {
                             {rewriteSending ? '派发中…' : '🚀 提交批注重写'}
                           </button>
                         </div>
+                      </div>
+                    )}
+                    {(t.directorDirective ||
+                      editingDirectiveTurnId === t.turnId ||
+                      (idx === arr.length - 1 && data.activeDirectorDirective)) && (
+                      <div
+                        style={{
+                          marginBottom: 8,
+                          borderRadius: 6,
+                          border: '1px solid rgba(165, 180, 252, 0.28)',
+                          background: 'rgba(30, 41, 59, 0.45)',
+                          padding: '6px 9px',
+                          fontSize: 12,
+                        }}
+                      >
+                        {editingDirectiveTurnId === t.turnId ? (
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                            <div className="muted" style={{ fontSize: 11 }}>
+                              🎬 <strong>编辑第 #{t.index} 楼导演指令</strong>（可记录本楼推进方向/停笔点，或直接覆盖作为下一楼写手的生效导演指令）：
+                            </div>
+                            <textarea
+                              className="textarea"
+                              style={{ minHeight: 72, fontSize: 12 }}
+                              placeholder="例：【本轮推进】两人顺着雨声聊起旧照片的来历（推进≠强行转折，保持静谧温情）&#10;【单拍停笔点】停在她把旧铜钥匙推到桌角、抬头看你反应的一瞬"
+                              value={directiveDraft}
+                              onChange={(e) => setDirectiveDraft(e.target.value)}
+                            />
+                            <div className="row" style={{ justifyContent: 'flex-end', gap: 6, flexWrap: 'wrap' }}>
+                              <button className="btn btn-xs" onClick={() => setEditingDirectiveTurnId(null)}>
+                                取消
+                              </button>
+                              <button
+                                className="btn btn-xs"
+                                onClick={async () => {
+                                  await callTool('story_app_edit_turn_directive', {
+                                    turnId: t.turnId,
+                                    directive: directiveDraft,
+                                    applyToNextTurn: false,
+                                  });
+                                  setEditingDirectiveTurnId(null);
+                                  setStatusMsg(`已保存第 #${t.index} 楼导演指令记录`);
+                                }}
+                              >
+                                💾 仅存本楼
+                              </button>
+                              <button
+                                className="btn btn-xs btn-primary"
+                                onClick={async () => {
+                                  await callTool('story_app_edit_turn_directive', {
+                                    turnId: t.turnId,
+                                    directive: directiveDraft,
+                                    applyToNextTurn: true,
+                                  });
+                                  setEditingDirectiveTurnId(null);
+                                  setStatusMsg(`🎬 已更新第 #${t.index} 楼导演指令，并设为下一楼生效导演指令`);
+                                }}
+                              >
+                                🚀 保存并用于下一楼
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
+                          <details>
+                            <summary
+                              style={{
+                                cursor: 'pointer',
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'space-between',
+                                gap: 8,
+                                color: '#c7d2fe',
+                                userSelect: 'none',
+                              }}
+                            >
+                              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                🎬 本楼导演指令：
+                                <span className="muted" style={{ marginLeft: 4 }}>
+                                  {(t.directorDirective || data.activeDirectorDirective || '')
+                                    .replace(/\s+/g, ' ')
+                                    .slice(0, 48)}
+                                  {(t.directorDirective || data.activeDirectorDirective || '').length > 48 ? '…' : ''}
+                                </span>
+                              </span>
+                              <button
+                                className="btn btn-xs"
+                                style={{ padding: '1px 6px', fontSize: 11, flexShrink: 0 }}
+                                onClick={(e) => {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  setEditingDirectiveTurnId(t.turnId);
+                                  setDirectiveDraft(t.directorDirective || data.activeDirectorDirective || '');
+                                }}
+                              >
+                                ✏️ 手改
+                              </button>
+                            </summary>
+                            <div
+                              style={{
+                                marginTop: 6,
+                                paddingTop: 6,
+                                borderTop: '1px dashed rgba(148, 163, 184, 0.2)',
+                                whiteSpace: 'pre-wrap',
+                                lineHeight: 1.55,
+                                color: '#e2e8f0',
+                              }}
+                            >
+                              {t.directorDirective || data.activeDirectorDirective}
+                            </div>
+                          </details>
+                        )}
                       </div>
                     )}
                     {isEditing ? (
@@ -3723,6 +3854,30 @@ export function AppView() {
                   title="撤回最新一楼并将原指令填回输入框，方便微调后按 Enter 手动重发"
                 >
                   ↻ 重Roll
+                </button>
+                <button
+                  className="btn btn-xs"
+                  style={{ whiteSpace: 'nowrap', padding: '3px 6px' }}
+                  disabled={!canMessage || Boolean(pendingSend) || !activeCard}
+                  onClick={() => {
+                    const note = (composerRef.current?.value ?? composerTextRef.current).trim();
+                    void sendTextToChat(note ? `⏩ 小跨幕：${note}` : '⏩ 小跨幕');
+                  }}
+                  title="小跨幕（Skip Small）：自然收束眼前琐碎过渡（赶路/收拾/已聊完的寒暄），直接切入下一拍有看点的互动开端并利落停笔（输入框若有文字会作为跨幕目标落点）"
+                >
+                  ⏩ 小跨幕
+                </button>
+                <button
+                  className="btn btn-xs"
+                  style={{ whiteSpace: 'nowrap', padding: '3px 6px' }}
+                  disabled={!canMessage || Boolean(pendingSend) || !activeCard}
+                  onClick={() => {
+                    const note = (composerRef.current?.value ?? composerTextRef.current).trim();
+                    void sendTextToChat(note ? `⏭️ 大跨幕：${note}` : '⏭️ 大跨幕');
+                  }}
+                  title="大跨幕（Skip Large）：蒙太奇跨过接下来一段平稳日常或筹备期，推进至下一个关键节点前夕并在第一拍互动处停笔（输入框若有文字会作为跨幕目标落点）"
+                >
+                  ⏭️ 大跨幕
                 </button>
               </div>
 
