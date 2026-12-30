@@ -24,6 +24,7 @@ import {
   ensureDirectorState,
   parseDirectorOutput,
 } from '../core/story-director.js';
+import { buildChronicleSnapshotFromDirector } from '../core/chronicle-spine.js';
 import { buildStoryInput } from '../core/story-input.js';
 import { scanLorebooks } from '../core/lorebook-engine.js';
 import { TavernStorage } from '../core/storage.js';
@@ -1073,6 +1074,11 @@ export async function runExternalApiPlotPlan(
       applyDirectorSuccess(stateBase, {
         runFloor: floors,
         goals: parsed.goals,
+        chronicle: parsed.chronicle,
+        activeTrack: parsed.activeTrack,
+        activeSubThread: parsed.activeSubThread,
+        mainGoalConcluded: parsed.mainGoalConcluded,
+        keyFacts: parsed.keyFacts,
         directive: parsed.directive,
         nextRefresh: parsed.nextRefresh,
         interval: plotCfg.interval,
@@ -1083,11 +1089,23 @@ export async function runExternalApiPlotPlan(
         characterUpdates: parsed.characterUpdates,
       }),
     );
-    if (floors > 0 && parsed.characterUpdates?.length && savedDirState.characterMatrix) {
-      new StoryLogStore(storage.rootDir).updateLatestTurnCharacterMatrix(
-        storyKey,
-        savedDirState.characterMatrix,
-      );
+    if (floors > 0) {
+      const logStore = new StoryLogStore(storage.rootDir);
+      if (parsed.characterUpdates?.length && savedDirState.characterMatrix) {
+        logStore.updateLatestTurnCharacterMatrix(storyKey, savedDirState.characterMatrix);
+      }
+      if (
+        parsed.chronicle ||
+        parsed.activeTrack ||
+        parsed.activeSubThread ||
+        parsed.keyFacts?.length ||
+        parsed.goals?.long
+      ) {
+        logStore.updateLatestTurnChronicleSnapshot(
+          storyKey,
+          buildChronicleSnapshotFromDirector(savedDirState),
+        );
+      }
     }
 
     // IM process output: let the chat know planning finished before the writer starts.
@@ -1290,6 +1308,11 @@ export function commitPlotPlanSubagentResult(
     applyDirectorSuccess(stateBase, {
       runFloor,
       goals: parsed.goals,
+      chronicle: parsed.chronicle,
+      activeTrack: parsed.activeTrack,
+      activeSubThread: parsed.activeSubThread,
+      mainGoalConcluded: parsed.mainGoalConcluded,
+      keyFacts: parsed.keyFacts,
       directive: parsed.directive,
       nextRefresh: parsed.nextRefresh,
       interval: plotCfg.interval,
@@ -1300,11 +1323,23 @@ export function commitPlotPlanSubagentResult(
       characterUpdates: parsed.characterUpdates,
     }),
   );
-  if (runFloor > 0 && parsed.characterUpdates?.length && savedSubDirState.characterMatrix) {
-    new StoryLogStore(storage.rootDir).updateLatestTurnCharacterMatrix(
-      job.storyKey,
-      savedSubDirState.characterMatrix,
-    );
+  if (runFloor > 0) {
+    const logStore = new StoryLogStore(storage.rootDir);
+    if (parsed.characterUpdates?.length && savedSubDirState.characterMatrix) {
+      logStore.updateLatestTurnCharacterMatrix(job.storyKey, savedSubDirState.characterMatrix);
+    }
+    if (
+      parsed.chronicle ||
+      parsed.activeTrack ||
+      parsed.activeSubThread ||
+      parsed.keyFacts?.length ||
+      parsed.goals?.long
+    ) {
+      logStore.updateLatestTurnChronicleSnapshot(
+        job.storyKey,
+        buildChronicleSnapshotFromDirector(savedSubDirState),
+      );
+    }
   }
 
   // IM process output: let the chat know planning finished before the writer starts.

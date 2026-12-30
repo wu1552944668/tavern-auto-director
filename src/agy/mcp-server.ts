@@ -54,6 +54,21 @@ import {
   resolvePromptPaddingConfig,
 } from '../core/prompt-padding.js';
 import { closeDanglingCotTags, validateNarrativeHasProse } from '../core/regex-engine.js';
+import {
+  applyRewriteText,
+  compileRewritePlan,
+  createBuiltinAntiClicheRewriteDoc,
+  createDeterministicRewriteRng,
+  normalizeRewriteDocument,
+  summarizeRewriteDocument,
+} from '../core/rewrite-engine.js';
+import {
+  buildChronicleSnapshotFromDirector,
+  mergeKeyFacts,
+  normalizeKeyFacts,
+  sanitizeChronicleSpineText,
+  validateChronicleFormat,
+} from '../core/chronicle-spine.js';
 import { rollAutoTurnEvent, rollDice } from '../core/dice-engine.js';
 import { CanonShelfStore, formatWorkStyleProfileBlock } from '../core/canon-shelf.js';
 import { exportNovelAsEpub, exportNovelAsReaderHtml } from '../core/epub-exporter.js';
@@ -787,6 +802,8 @@ function buildBootstrapPayload(opts?: {
           statData: _omitStat,
           characterMatrixSnapshot: _omitMatrix,
           previousCharacterMatrixSnapshot: _omitPrevMatrix,
+          chronicleSnapshot: _omitChron,
+          previousChronicleSnapshot: _omitPrevChron,
           ...slimTurn
         }) => slimTurn,
       ),
@@ -803,6 +820,12 @@ function buildBootstrapPayload(opts?: {
     ),
     phasedPlan: directorStateForBootstrap?.phasedPlan ?? null,
     activeDirectorDirective: directorStateForBootstrap?.directive ?? null,
+    chronicleSpine: directorStateForBootstrap
+      ? buildChronicleSnapshotFromDirector(directorStateForBootstrap) ?? null
+      : null,
+    rewriteSummary: opts?.slimForPanelOpen
+      ? undefined
+      : summarizeRewriteDocument(storage.getRewriteDocument(), effectiveConfig.rewriteEngine?.activePreset),
     imBridgeStatus: buildSanitizedImBridgeStatus(storage),
     dataDir: storage.rootDir,
   };
@@ -1120,8 +1143,21 @@ server.registerTool(
     const extractedMem = extractMemorySummary(cleanedNarrative);
     const afterMemNarrative =
       extractedMem.matchedTag === 'memory_summary' ? extractedMem.strippedText : cleanedNarrative;
-    const { strippedText: persistedNarrative, updates: tagCharUpdates } =
+    const { strippedText: rawPersistedNarrative, updates: tagCharUpdates } =
       extractAndStripCharacterStateUpdates(afterMemNarrative);
+    let persistedNarrative = rawPersistedNarrative;
+    if (config.rewriteEngine?.enabled && config.rewriteEngine.applyOnCommit !== false) {
+      const rewriteDoc = storage.getRewriteDocument();
+      if (rewriteDoc) {
+        const plan = compileRewritePlan(rewriteDoc, { presetName: config.rewriteEngine.activePreset });
+        if (plan.processors.length > 0) {
+          const seed = (Date.now() ^ (persistedNarrative.length * 2654435761)) >>> 0;
+          persistedNarrative = applyRewriteText(persistedNarrative, plan, {
+            rng: createDeterministicRewriteRng(seed),
+          }).text;
+        }
+      }
+    }
     const resolvedMemorySummary =
       extractedMem.summary ||
       (args.summary && args.summary.trim()) ||
@@ -1154,12 +1190,15 @@ server.registerTool(
           ? mergeCharacterMatrix(baseMatrixForRw, combinedRwUpdates, targetTurnBefore?.index)
           : undefined;
 
+      const nextRwChronSnapshot = buildChronicleSnapshotFromDirector(existingDirForRw);
+
       const rewritten = storyLog.rewriteTurnWithBackup(
         storyKey,
         targetRwId,
         persistedNarrative,
         args.rewriteNote ?? undefined,
         nextRwMatrixSnapshot,
+        nextRwChronSnapshot,
       );
       if (!rewritten) {
         return {
@@ -1198,6 +1237,8 @@ server.registerTool(
               statData: _omit,
               characterMatrixSnapshot: _omitM,
               previousCharacterMatrixSnapshot: _omitPM,
+              chronicleSnapshot: _omitCS,
+              previousChronicleSnapshot: _omitPCS,
               ...slim
             } = rewritten;
             return slim;
@@ -1212,6 +1253,7 @@ server.registerTool(
     }
 
     const activeDirForTurn = storage.getStoryDirectorState(storyKey);
+    const chronSnapForTurn = buildChronicleSnapshotFromDirector(activeDirForTurn);
     const resolvedFloorDirective =
       pendingAutoMeta?.beatInstruction?.trim() ||
       session.pendingPlotPlan?.planText?.trim() ||
@@ -1224,6 +1266,7 @@ server.registerTool(
       thought: args.thought ?? undefined,
       memorySummary: resolvedMemorySummary,
       ...(resolvedFloorDirective ? { directorDirective: resolvedFloorDirective } : {}),
+      ...(chronSnapForTurn ? { chronicleSnapshot: chronSnapForTurn } : {}),
       statsSnapshot: {
         location: st.location,
         timeOfDay: st.timeOfDay,
@@ -1432,7 +1475,12 @@ server.registerTool(
 
     // Return a slim delta payload (~1 KB instead of full bootstrap) to keep conversation trajectory lean;
     // include window & storyKey identity so other open side-pane windows strictly ignore foreign deltas.
-    const { statData: _omitTurnStat, characterMatrixSnapshot: _omitTurnMatrix, ...slimCommittedTurn } = turn;
+    const {
+      statData: _omitTurnStat,
+      characterMatrixSnapshot: _omitTurnMatrix,
+      chronicleSnapshot: _omitTurnChron,
+      ...slimCommittedTurn
+    } = turn;
     return {
       content: [
         {
@@ -2303,11 +2351,18 @@ server.registerTool(
       suggestedDirection: z.string().optional(),
       suggestedGuidelines: z.array(z.string()).optional(),
       suggestedRedlines: z.array(z.string()).optional(),
+      suggestedPinnedMainGoal: z.string().optional(),
+      suggestedTrack: z.enum(['main', 'sub']).optional(),
+      suggestedSubThread: z.string().optional(),
+      suggestedKeyFacts: z.array(z.string()).optional(),
+      suggestedChronicle: z.string().optional(),
       suggestedBranches: z
         .array(
           z.object({
             label: z.string().min(1),
             direction: z.string().min(1),
+            track: z.enum(['main', 'sub']).optional(),
+            subThreadLabel: z.string().optional(),
             purpose: z.string().optional(),
             upside: z.string().optional(),
             consequence: z.string().optional(),
@@ -2386,6 +2441,8 @@ server.registerTool(
       .map((b) => ({
         label: b.label.trim(),
         direction: b.direction.trim(),
+        ...(b.track ? { track: b.track } : {}),
+        ...(b.subThreadLabel?.trim() ? { subThreadLabel: b.subThreadLabel.trim() } : {}),
         purpose: b.purpose?.trim() || undefined,
         upside: b.upside?.trim() || undefined,
         consequence: b.consequence?.trim() || undefined,
@@ -2397,10 +2454,27 @@ server.registerTool(
     const currentFloors = storyLog.countTurns(storyKey);
     let mergedMatrixSnapshot: CharacterNodeState[] | undefined;
     let savedPlanSnapshot: StoryPhasedPlan | undefined;
+    const cleanedIncomingChronicle = args.suggestedChronicle
+      ? sanitizeChronicleSpineText(args.suggestedChronicle)
+      : '';
+    const validIncomingChronicle =
+      cleanedIncomingChronicle && validateChronicleFormat(cleanedIncomingChronicle).ok
+        ? cleanedIncomingChronicle
+        : undefined;
+    const incomingKeyFacts = args.suggestedKeyFacts ? normalizeKeyFacts(args.suggestedKeyFacts) : [];
+    const incomingMainGoal = args.suggestedPinnedMainGoal?.trim() || undefined;
+    const hasSpinePatch = Boolean(
+      validIncomingChronicle ||
+        incomingKeyFacts.length > 0 ||
+        incomingMainGoal ||
+        args.suggestedTrack ||
+        args.suggestedSubThread?.trim(),
+    );
 
     if (
       (args.suggestedCharacterMatrix && args.suggestedCharacterMatrix.length > 0) ||
-      (args.suggestedPhasedPlan && args.suggestedPhasedPlan.stages.length > 0)
+      (args.suggestedPhasedPlan && args.suggestedPhasedPlan.stages.length > 0) ||
+      hasSpinePatch
     ) {
       const dirBase = ensureDirectorState(storage.getStoryDirectorState(storyKey), currentFloors);
       if (args.suggestedCharacterMatrix && args.suggestedCharacterMatrix.length > 0) {
@@ -2435,8 +2509,38 @@ server.registerTool(
         dirBase.phasedPlan = nextPlan;
         savedPlanSnapshot = nextPlan;
       }
+      if (validIncomingChronicle) {
+        dirBase.storyChronicle = validIncomingChronicle;
+        if (currentFloors === 0) dirBase.initialStoryChronicle = validIncomingChronicle;
+      }
+      if (incomingMainGoal) {
+        // Respect existing lock unless no pinnedMainGoal existed yet or user unlocked it
+        if (!dirBase.pinnedMainGoal?.trim() || dirBase.mainGoalLocked === false) {
+          dirBase.pinnedMainGoal = incomingMainGoal;
+          if (dirBase.mainGoalLocked === undefined) dirBase.mainGoalLocked = true;
+          if (currentFloors === 0) dirBase.initialPinnedMainGoal = incomingMainGoal;
+        }
+      }
+      if (args.suggestedTrack) {
+        dirBase.activeTrack = args.suggestedTrack;
+      }
+      if (args.suggestedSubThread?.trim()) {
+        dirBase.activeSubThread = args.suggestedSubThread.trim();
+      } else if (args.suggestedTrack === 'main') {
+        dirBase.activeSubThread = undefined;
+      }
+      if (incomingKeyFacts.length > 0) {
+        dirBase.pinnedKeyFacts = mergeKeyFacts(dirBase.pinnedKeyFacts, incomingKeyFacts);
+        if (currentFloors === 0) dirBase.initialPinnedKeyFacts = [...dirBase.pinnedKeyFacts];
+      }
       dirBase.updatedAt = now;
       storage.saveStoryDirectorState(storyKey, dirBase);
+      if (currentFloors > 0 && hasSpinePatch) {
+        storyLog.updateLatestTurnChronicleSnapshot(
+          storyKey,
+          buildChronicleSnapshotFromDirector(dirBase),
+        );
+      }
     }
 
     if (normalizedPool.length > 0) {
@@ -2454,6 +2558,11 @@ server.registerTool(
       suggestedEventPool: normalizedPool.length > 0 ? normalizedPool : undefined,
       suggestedCharacterMatrix: mergedMatrixSnapshot,
       suggestedPhasedPlan: savedPlanSnapshot,
+      ...(validIncomingChronicle ? { suggestedChronicle: validIncomingChronicle } : {}),
+      ...(incomingMainGoal ? { suggestedPinnedMainGoal: incomingMainGoal } : {}),
+      ...(args.suggestedTrack ? { suggestedTrack: args.suggestedTrack } : {}),
+      ...(args.suggestedSubThread?.trim() ? { suggestedSubThread: args.suggestedSubThread.trim() } : {}),
+      ...(incomingKeyFacts.length > 0 ? { suggestedKeyFacts: incomingKeyFacts } : {}),
       createdAt: now,
     };
 
@@ -4911,6 +5020,13 @@ registerAppAction(
           customIgnoreInstruction: z.string().max(2_000).optional(),
         })
         .optional(),
+      rewriteEngine: z
+        .object({
+          enabled: z.boolean().optional(),
+          applyOnCommit: z.boolean().optional(),
+          activePreset: z.string().max(200).optional(),
+        })
+        .optional(),
     },
     _meta: APP_ONLY_META,
   },
@@ -7358,6 +7474,197 @@ registerAppAction(
     return {
       content: [{ type: 'text', text: res.json }],
       structuredContent: res,
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_save_chronicle_spine',
+  {
+    title: 'Save Chronicle Spine & Main/Sub-Track Lock',
+    description:
+      'Update the per-playthrough locked main goal, active main/sub track, unbreakable key detail anchors, and pure-text 【事件及时间线】+【成长线】 chronicle.',
+    inputSchema: {
+      pinnedMainGoal: z.string().optional(),
+      mainGoalLocked: z.boolean().optional(),
+      activeTrack: z.enum(['main', 'sub']).optional(),
+      activeSubThread: z.string().optional(),
+      pinnedKeyFacts: z.array(z.string()).optional(),
+      storyChronicle: z.string().optional(),
+      conversationId: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({
+    pinnedMainGoal,
+    mainGoalLocked,
+    activeTrack,
+    activeSubThread,
+    pinnedKeyFacts,
+    storyChronicle,
+    conversationId,
+  }) => {
+    const config = storage.getConfig();
+    const targetConvId = resolvePanelConversationId(conversationId) || DEFAULT_SESSION_ID;
+    const storyKey = getActiveStoryKey(config, targetConvId);
+    const floors = storyLog.countTurns(storyKey);
+    const dirBase = ensureDirectorState(storage.getStoryDirectorState(storyKey), floors);
+
+    if (pinnedMainGoal !== undefined) {
+      const cleanedMain = sanitizeChronicleSpineText(pinnedMainGoal);
+      dirBase.pinnedMainGoal = cleanedMain || undefined;
+      if (cleanedMain && dirBase.goals) {
+        dirBase.goals = { ...dirBase.goals, long: cleanedMain };
+      }
+      if (floors === 0) {
+        dirBase.initialPinnedMainGoal = dirBase.pinnedMainGoal;
+      }
+    }
+    if (mainGoalLocked !== undefined) {
+      dirBase.mainGoalLocked = mainGoalLocked;
+    }
+    if (activeTrack !== undefined) {
+      dirBase.activeTrack = activeTrack;
+      if (activeTrack === 'main' && activeSubThread === undefined) {
+        dirBase.activeSubThread = undefined;
+      }
+    }
+    if (activeSubThread !== undefined) {
+      const cleanedSub = sanitizeChronicleSpineText(activeSubThread);
+      dirBase.activeSubThread = cleanedSub || undefined;
+    }
+    if (pinnedKeyFacts !== undefined) {
+      dirBase.pinnedKeyFacts = normalizeKeyFacts(pinnedKeyFacts);
+      if (floors === 0) {
+        dirBase.initialPinnedKeyFacts = [...dirBase.pinnedKeyFacts];
+      }
+    }
+    if (storyChronicle !== undefined) {
+      const cleanedChron = sanitizeChronicleSpineText(storyChronicle);
+      dirBase.storyChronicle = cleanedChron || undefined;
+      if (floors === 0) {
+        dirBase.initialStoryChronicle = dirBase.storyChronicle;
+      }
+    }
+    dirBase.updatedAt = new Date().toISOString();
+    storage.saveStoryDirectorState(storyKey, dirBase);
+    if (floors > 0) {
+      storyLog.updateLatestTurnChronicleSnapshot(
+        storyKey,
+        buildChronicleSnapshotFromDirector(dirBase),
+      );
+    }
+
+    return {
+      content: [{ type: 'text', text: 'chronicle spine & track lock saved' }],
+      structuredContent: buildBootstrapPayload({ conversationId: targetConvId }),
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_import_rewrite_rules',
+  {
+    title: 'Import Veridis-Rewrite Ruleset or Load Built-in Starter',
+    description:
+      'Import a Veridis-Rewrite v3.6.3 JSON ruleset (or load the built-in Chinese anti-cliché starter ruleset) into rewrite-rules.json.',
+    inputSchema: {
+      filename: z.string().optional(),
+      jsonText: z.string().optional(),
+      uploadId: z.string().optional(),
+      builtinStarter: z.boolean().optional(),
+      conversationId: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ filename, jsonText, uploadId, builtinStarter, conversationId }) => {
+    let doc;
+    if (builtinStarter) {
+      const starter = createBuiltinAntiClicheRewriteDoc();
+      const existing = storage.getRewriteDocument();
+      if (existing?.presets && typeof existing.presets === 'object') {
+        doc = {
+          ...existing,
+          activePreset: starter.activePreset,
+          presets: { ...existing.presets, ...starter.presets },
+        };
+      } else {
+        doc = starter;
+      }
+    } else {
+      const resolvedJson = uploadId ? consumeUploadPayload(uploadId) : jsonText;
+      if (!resolvedJson) {
+        throw new Error('缺少词汇映射规则 JSON 内容');
+      }
+      const presetName = (filename || '导入预设').replace(/\.json$/i, '').trim() || '导入预设';
+      doc = normalizeRewriteDocument(JSON.parse(resolvedJson), {
+        existing: storage.getRewriteDocument(),
+        presetName,
+      });
+    }
+    storage.saveRewriteDocument(doc);
+    const prevCfg = storage.getConfig();
+    const nextRewrite = {
+      ...(prevCfg.rewriteEngine ?? { enabled: true, applyOnCommit: true }),
+      enabled: prevCfg.rewriteEngine?.enabled ?? true,
+      applyOnCommit: prevCfg.rewriteEngine?.applyOnCommit ?? true,
+      ...(doc.activePreset ? { activePreset: doc.activePreset } : {}),
+    };
+    storage.saveConfig({ rewriteEngine: nextRewrite });
+    const summary = summarizeRewriteDocument(doc, nextRewrite.activePreset);
+    return {
+      content: [{ type: 'text', text: `loaded rewrite rules (${summary.subRuleCount} sub-rules)` }],
+      structuredContent: buildBootstrapPayload({ conversationId }),
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_apply_rewrite_now',
+  {
+    title: 'Purify Committed Floors with Veridis-Rewrite Rules',
+    description: 'Applies the active Veridis-Rewrite ruleset to the latest floor or all floors in the current chat slot.',
+    inputSchema: {
+      scope: z.enum(['latest', 'all']),
+      conversationId: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ scope, conversationId }) => {
+    const config = storage.getConfig();
+    const targetConvId = resolvePanelConversationId(conversationId) || DEFAULT_SESSION_ID;
+    const storyKey = getActiveStoryKey(config, targetConvId);
+    const doc = storage.getRewriteDocument();
+    if (!doc) {
+      throw new Error('尚未导入或加载词汇映射规则集');
+    }
+    const plan = compileRewritePlan(doc, { presetName: config.rewriteEngine?.activePreset });
+    if (plan.processors.length === 0) {
+      throw new Error('当前规则预设中没有已启用的程序化替换规则');
+    }
+    const turns = storyLog.readTurns(storyKey);
+    let totalReplacements = 0;
+    let touchedFloors = 0;
+    if (turns.length > 0) {
+      const targets = scope === 'latest' ? [turns[turns.length - 1]] : turns;
+      for (const t of targets) {
+        const seed = (t.index * 2654435761 + t.narrative.length) >>> 0;
+        const res = applyRewriteText(t.narrative, plan, {
+          rng: createDeterministicRewriteRng(seed),
+        });
+        if (res.replacements > 0 && res.text !== t.narrative) {
+          storyLog.editTurn(storyKey, t.turnId, res.text);
+          totalReplacements += res.replacements;
+          touchedFloors += 1;
+        }
+      }
+    }
+    return {
+      content: [{ type: 'text', text: `purified ${touchedFloors} floors (${totalReplacements} replacements)` }],
+      structuredContent: {
+        ...buildBootstrapPayload({ conversationId: targetConvId }),
+        rewriteApplied: { touchedFloors, totalReplacements },
+      },
     };
   },
 );

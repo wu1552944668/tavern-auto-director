@@ -6,6 +6,7 @@ import * as lodash from 'lodash-es';
 import type {
   BackgroundTaskStatus,
   CharacterNodeState,
+  DirectorTrackMode,
   ForgeConsoleMessage,
   ForgeStagedPatch,
   ImBridgeConfig,
@@ -14,7 +15,9 @@ import type {
   MemoryPluginConfig,
   PromptPaddingConfig,
   RegexScript,
+  RewriteEngineSettings,
   SensitiveWordFilterConfig,
+  StoryChronicleSnapshot,
   StoryPhasedPlan,
   WriterCommitMode,
 } from '../core/types';
@@ -43,6 +46,8 @@ import { CharacterMatrixBoard } from './CharacterMatrixBoard';
 import { unpackCharacterCardPng } from './png-unpack';
 import { SensitiveFilterSettings, type SensitiveFilterPreviewResult } from './SensitiveFilterSettings';
 import { PromptPaddingSettings, type PromptPaddingPreviewResult } from './PromptPaddingSettings';
+import { RewriteSettings, type RewriteSummary } from './RewriteSettings';
+import { ChronicleSpinePanel } from './ChronicleSpinePanel';
 import { CharacterCardLibrary } from './CharacterCardLibrary';
 import { UserPersonas, type PersonaSnapshot } from './UserPersonas';
 import { GlobalHelperManager, prepareGlobalHelperImport } from './GlobalHelperManager';
@@ -256,6 +261,7 @@ interface TavernConfig {
   writerLeaseMaxTurns?: number;
   sensitiveWordFilter?: SensitiveWordFilterConfig;
   promptPadding?: PromptPaddingConfig;
+  rewriteEngine?: RewriteEngineSettings;
   imBridge?: ImBridgeConfig;
 }
 
@@ -278,6 +284,8 @@ interface CustomEventItem {
 interface DirectorBranchItem {
   label: string;
   direction: string;
+  track?: DirectorTrackMode;
+  subThreadLabel?: string;
   purpose?: string;
   upside?: string;
   consequence?: string;
@@ -294,6 +302,11 @@ interface DirectorChatItem {
   suggestedRedlines?: string[];
   suggestedBranches?: DirectorBranchItem[];
   suggestedEventPool?: CustomEventItem[];
+  suggestedChronicle?: string;
+  suggestedPinnedMainGoal?: string;
+  suggestedTrack?: DirectorTrackMode;
+  suggestedSubThread?: string;
+  suggestedKeyFacts?: string[];
   createdAt: string;
 }
 
@@ -343,6 +356,8 @@ interface BootstrapData {
   matrixGreetingStale?: boolean;
   phasedPlan?: StoryPhasedPlan | null;
   activeDirectorDirective?: string | null;
+  chronicleSpine?: StoryChronicleSnapshot | null;
+  rewriteSummary?: RewriteSummary;
   activeDisplayRegexScripts?: RegexScript[];
   dataDir: string;
 }
@@ -467,7 +482,9 @@ export function AppView() {
   const [editingSummaryDraft, setEditingSummaryDraft] = useState<string>('');
   const [showAutoDirector, setShowAutoDirector] = useState<boolean>(false);
   const [cardDragActive, setCardDragActive] = useState<boolean>(false);
-  const [memorySubTab, setMemorySubTab] = useState<'summary' | 'table_db' | 'plot_planner' | 'analyzer'>('summary');
+  const [memorySubTab, setMemorySubTab] = useState<
+    'chronicle_spine' | 'summary' | 'table_db' | 'plot_planner' | 'analyzer'
+  >('chronicle_spine');
   const [liveTask, setLiveTask] = useState<BackgroundTaskStatus | null>(null);
   const [nowTick, setNowTick] = useState<number>(() => Date.now());
   const [toolbarMenu, setToolbarMenu] = useState<'none' | 'slots' | 'jump'>('none');
@@ -3330,14 +3347,51 @@ export function AppView() {
                   </button>
                 </div>
 
+                <div
+                  className="row"
+                  style={{
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    gap: 6,
+                    padding: '4px 7px',
+                    borderRadius: 5,
+                    background: 'rgba(30, 41, 59, 0.72)',
+                    border: '1px dashed rgba(148, 163, 184, 0.25)',
+                    fontSize: 11,
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <span className="muted" style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                    {data.chronicleSpine?.pinnedMainGoal
+                      ? `${data.chronicleSpine.mainGoalLocked !== false ? '🔒 锁定主线' : '🔓 当前主线'}：${data.chronicleSpine.pinnedMainGoal}`
+                      : '💡 尚未锁定主线节点（点「讨论下一步走向」或右侧手动锁定防偏航）'}
+                    {data.chronicleSpine?.activeTrack === 'sub'
+                      ? ` ｜ 🌿 支线：${data.chronicleSpine.activeSubThread || '进行中'}`
+                      : data.chronicleSpine?.activeTrack === 'main'
+                        ? ' ｜ 🧭 主线推进中'
+                        : ''}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-xs"
+                    style={{ fontSize: 10.5, padding: '1px 6px', flexShrink: 0 }}
+                    onClick={() => {
+                      setMemorySubTab('chronicle_spine');
+                      setTab('memory');
+                    }}
+                  >
+                    📜 编辑总账/主线锁
+                  </button>
+                </div>
+
                 {directorTab === 'chat' ? (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                     <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
                       {[
                         {
-                          label: '🧭 讨论下一步走向',
+                          label: '🧭 先定锚→再选主/支线',
                           prompt:
-                            '请严格从前一幕末尾（或第 #0 楼开场白）的现场与底层《角色分层状态卡》出发按五步法分析：① 讲明白当前定格现状与处境；② 在场及关联主要人物此刻的长短线目的、未消化的情绪疙瘩、自有日常圈子、人际张力与知识边界，以及她们接下来基于自身利益最可能主动采取的行动（若有变动或场外角色时钟推进，请同步填入 suggestedCharacterMatrix）；③ 给出 4~6 个差异化剧情分支（每个写清【推荐目的】【潜在好处】与【代价/后果】，同步完整填入 suggestedBranches）；④ 询问我对哪个方向感兴趣或想怎么微调。',
+                            '请严格按「先定锚复盘 → 再判轨选主线/支线」两步法分析当前节点：① 先核对当前定格现场的具体时间节点、不可违背的关键事件与细节锚点（填入 suggestedKeyFacts）、当前锁定主线事件节点（填入 suggestedPinnedMainGoal，未完结前保持稳定），并按八条铁律（纯文字无 XML、精确时间节点、直接陈述事实零主观评价、不回避任何敏感/背德细节完整还原前文）整理最新的【事件及时间线】+【成长线】填入 suggestedChronicle；② 分析主要人物真实心态与比例守恒反应（同步更新 suggestedCharacterMatrix），明确评估眼下适合推进主线还是在当前主线下切入短期支线，并给出 4~6 个明确标注 track（"main" 主线推进 vs "sub" 支线挂载 + subThreadLabel）的差异化分支（写清切入原因/有趣点、对成长线或主线的合理意义、以及三级可解问题评估），最后请我确认锚点并选择推主线还是进支线。',
                         },
                         {
                           label: '📖 共创分阶段小说蓝图',
@@ -3524,12 +3578,39 @@ export function AppView() {
                                       if (b.redlines?.length) {
                                         setAutoRedlines(b.redlines.join('，'));
                                       }
+                                      if (b.track) {
+                                        void callTool('story_app_save_chronicle_spine', {
+                                          activeTrack: b.track,
+                                          activeSubThread: b.track === 'sub' ? (b.subThreadLabel || b.label) : '',
+                                        });
+                                      }
                                       setDirectorTab('cruise');
-                                      setStatusMsg(`已采纳「${b.label}」至自动推进面板`);
+                                      setStatusMsg(
+                                        `已采纳「${b.label}」${b.track === 'sub' ? '（已挂载为当前支线轨道）' : b.track === 'main' ? '（已切换为主线推进轨道）' : ''}至自动推进面板`,
+                                      );
                                     }}
                                   >
                                     <span style={{ fontWeight: 600, color: '#e0e7ff' }}>
                                       📋 采纳 {b.label}
+                                      {b.track ? (
+                                        <span
+                                          className="badge"
+                                          style={{
+                                            marginLeft: 6,
+                                            fontSize: 10,
+                                            padding: '0 5px',
+                                            background:
+                                              b.track === 'main'
+                                                ? 'rgba(99,102,241,0.28)'
+                                                : 'rgba(16,185,129,0.22)',
+                                            color: b.track === 'main' ? '#c7d2fe' : '#6ee7b7',
+                                          }}
+                                        >
+                                          {b.track === 'main'
+                                            ? '🧭 主线推进'
+                                            : `🌿 支线${b.subThreadLabel ? ` · ${b.subThreadLabel}` : ''}`}
+                                        </span>
+                                      ) : null}
                                       {b.purpose ? (
                                         <span
                                           className="badge"
@@ -5652,6 +5733,12 @@ export function AppView() {
                 <div className="card-box" style={{ padding: '6px 8px' }}>
                   <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
                     <button
+                      className={`btn btn-xs ${memorySubTab === 'chronicle_spine' ? 'btn-primary' : ''}`}
+                      onClick={() => setMemorySubTab('chronicle_spine')}
+                    >
+                      📜 主支线总账{data.chronicleSpine?.storyChronicle || data.chronicleSpine?.pinnedMainGoal ? ' ●' : ''}
+                    </button>
+                    <button
                       className={`btn btn-xs ${memorySubTab === 'summary' ? 'btn-primary' : ''}`}
                       onClick={() => setMemorySubTab('summary')}
                     >
@@ -5677,6 +5764,19 @@ export function AppView() {
                     </button>
                   </div>
                 </div>
+
+                {memorySubTab === 'chronicle_spine' && (
+                  <ChronicleSpinePanel
+                    spine={data.chronicleSpine}
+                    disabled={Boolean(pendingSend) || rollingBack}
+                    onSave={async (patch) => {
+                      const ok = await callTool('story_app_save_chronicle_spine', patch);
+                      if (ok) {
+                        setStatusMsg('📜 已保存主支线锁定锚点与【事件及时间线】/【成长线】总账');
+                      }
+                    }}
+                  />
+                )}
 
                 {(memorySubTab === 'table_db' || memorySubTab === 'plot_planner') && (
                   <TableDatabaseSettings
@@ -6537,6 +6637,53 @@ export function AppView() {
                     <option value="1">关闭（每轮新建）</option>
                   </select>
                 </div>
+                <RewriteSettings
+                  config={data.config.rewriteEngine}
+                  summary={data.rewriteSummary}
+                  busy={Boolean(pendingSend) || rollingBack}
+                  onUpdateConfig={async (patch, toast) => {
+                    const nextRewrite: RewriteEngineSettings = {
+                      enabled: patch.enabled ?? Boolean(data.config.rewriteEngine?.enabled),
+                      applyOnCommit: patch.applyOnCommit ?? (data.config.rewriteEngine?.applyOnCommit ?? true),
+                      ...(patch.activePreset !== undefined
+                        ? { activePreset: patch.activePreset }
+                        : data.config.rewriteEngine?.activePreset
+                          ? { activePreset: data.config.rewriteEngine.activePreset }
+                          : {}),
+                    };
+                    await callTool('story_app_update_config', { rewriteEngine: nextRewrite });
+                    if (toast) setStatusMsg(toast);
+                  }}
+                  onLoadBuiltinStarter={async () => {
+                    const ok = await callTool('story_app_import_rewrite_rules', { builtinStarter: true });
+                    if (ok) {
+                      setStatusMsg('⚡ 已载入并启用「内置·中文小说去八股精选」词汇映射规则集');
+                    }
+                  }}
+                  onImportRules={async (jsonText, filename) => {
+                    const staged = await stageUploadText(jsonText, `词汇映射规则 ${filename}`);
+                    if (!staged) return;
+                    const ok = await callTool('story_app_import_rewrite_rules', {
+                      filename,
+                      ...staged,
+                    });
+                    if (ok) {
+                      setStatusMsg(`已导入词汇映射规则集：${filename}`);
+                    }
+                  }}
+                  onApplyNow={async (scope) => {
+                    const res = (await callTool('story_app_apply_rewrite_now', { scope })) as
+                      | (BootstrapData & { rewriteApplied?: { touchedFloors: number; totalReplacements: number } })
+                      | undefined;
+                    if (res?.rewriteApplied) {
+                      setStatusMsg(
+                        res.rewriteApplied.totalReplacements > 0
+                          ? `✨ 已净化 ${res.rewriteApplied.touchedFloors} 层正文（共替换 ${res.rewriteApplied.totalReplacements} 处套话）`
+                          : '当前楼层未命中任何需要替换的套话词条',
+                      );
+                    }
+                  }}
+                />
                 <SensitiveFilterSettings
                   config={data.config.sensitiveWordFilter}
                   onSave={async (patch, toast) => {

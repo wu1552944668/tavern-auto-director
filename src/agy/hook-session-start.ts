@@ -485,12 +485,18 @@ export function buildWriterTicketInjection(
   const resolvedPromptUserInput = builtInput.userInput;
   recentTurnTexts.push(...builtInput.scanMessages);
   const greetingDepth = countHistoryMessages(builtInput.history) + resumeDepthOffset;
+  const dirState = storage.getStoryDirectorState(storyKey);
   if (builtInput.history.length > 0) {
     resumedStoryBlock = storyLog.formatForForkResume(
       builtInput.history,
       card.name,
       config.userName || 'User',
-      { maxContextTokens: 150_000, memoryPlugin: config.memoryPlugin, depthOffset: resumeDepthOffset },
+      {
+        maxContextTokens: 150_000,
+        memoryPlugin: config.memoryPlugin,
+        storyChronicle: dirState?.storyChronicle,
+        depthOffset: resumeDepthOffset,
+      },
       activeRegexScripts,
     );
   }
@@ -524,7 +530,6 @@ export function buildWriterTicketInjection(
         })
       : null;
   const effectiveLorebooks = promotedLorebook ? [...lorebooks, promotedLorebook] : lorebooks;
-  const dirState = storage.getStoryDirectorState(storyKey);
   const activeStageForMatrix = dirState?.phasedPlan?.stages?.find((s) => s.status === 'active');
   const recentTwoTurns = matrixContextTurns.slice(-2);
   const activeScanTexts: Array<string | undefined> = [

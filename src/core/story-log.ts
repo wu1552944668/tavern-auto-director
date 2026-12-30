@@ -6,6 +6,7 @@ import type {
   ChatSlotSummary,
   MemoryPluginConfig,
   RegexScript,
+  StoryChronicleSnapshot,
   StoryDirectorState,
   StoryTurn,
 } from './types.js';
@@ -63,6 +64,8 @@ export interface ResumeBudgetOptions {
   maxTurns?: number;
   /** Optional memory plugin config; when enabled, only recentFullFloors are sent in full prose and earlier turns are condensed to memorySummary. */
   memoryPlugin?: Partial<MemoryPluginConfig>;
+  /** Optional rolling pure-text chronicle (【事件及时间线】 + 【成长线】) prepended before recent floors when compressing older turns. */
+  storyChronicle?: string;
   /**
    * Starting SillyTavern message depth for the most recent historical message (default: 0).
    * Pass `1` when a new current-turn user input follows the history so the previous AI floor
@@ -405,6 +408,7 @@ export class StoryLogStore {
     newNarrative: string,
     rewriteNote?: string,
     updatedMatrixSnapshot?: ReadonlyArray<CharacterNodeState>,
+    updatedChronicleSnapshot?: StoryChronicleSnapshot,
   ): StoryTurn | null {
     const turns = this.readTurns(storyKey);
     const target = turns.find((t) => t.turnId === turnId);
@@ -415,6 +419,22 @@ export class StoryLogStore {
         ? target.characterMatrixSnapshot.map((c) => ({ ...c }))
         : [];
       target.characterMatrixSnapshot = updatedMatrixSnapshot.map((c) => ({ ...c }));
+    }
+    if (updatedChronicleSnapshot !== undefined) {
+      target.previousChronicleSnapshot = target.chronicleSnapshot
+        ? {
+            ...target.chronicleSnapshot,
+            ...(target.chronicleSnapshot.pinnedKeyFacts
+              ? { pinnedKeyFacts: [...target.chronicleSnapshot.pinnedKeyFacts] }
+              : {}),
+          }
+        : {};
+      target.chronicleSnapshot = {
+        ...updatedChronicleSnapshot,
+        ...(updatedChronicleSnapshot.pinnedKeyFacts
+          ? { pinnedKeyFacts: [...updatedChronicleSnapshot.pinnedKeyFacts] }
+          : {}),
+      };
     }
     if (rewriteNote?.trim()) {
       target.lastRewriteNote = rewriteNote.trim();
@@ -429,7 +449,7 @@ export class StoryLogStore {
   }
 
   /**
-   * Restores `previousNarrative` (and backed-up `previousCharacterMatrixSnapshot`) on a turn after an annotated rewrite.
+   * Restores `previousNarrative` (and backed-up `previousCharacterMatrixSnapshot` / `previousChronicleSnapshot`) on a turn after an annotated rewrite.
    */
   undoTurnRewrite(storyKey: string, turnId: string): StoryTurn | null {
     const turns = this.readTurns(storyKey);
@@ -444,6 +464,11 @@ export class StoryLogStore {
           ? target.previousCharacterMatrixSnapshot
           : undefined;
       delete target.previousCharacterMatrixSnapshot;
+    }
+    if (target.previousChronicleSnapshot !== undefined) {
+      const hasPrevChron = Object.keys(target.previousChronicleSnapshot).length > 0;
+      target.chronicleSnapshot = hasPrevChron ? target.previousChronicleSnapshot : undefined;
+      delete target.previousChronicleSnapshot;
     }
     this.rewrite(storyKey, turns);
     return target;
@@ -507,6 +532,22 @@ export class StoryLogStore {
     if (turns.length === 0) return;
     const latest = turns[turns.length - 1];
     latest.characterMatrixSnapshot = snapshot ? snapshot.map((c) => ({ ...c })) : undefined;
+    this.rewrite(storyKey, turns);
+  }
+
+  updateLatestTurnChronicleSnapshot(
+    storyKey: string,
+    snapshot: StoryChronicleSnapshot | undefined,
+  ): void {
+    const turns = this.readTurns(storyKey);
+    if (turns.length === 0) return;
+    const latest = turns[turns.length - 1];
+    latest.chronicleSnapshot = snapshot
+      ? {
+          ...snapshot,
+          ...(snapshot.pinnedKeyFacts ? { pinnedKeyFacts: [...snapshot.pinnedKeyFacts] } : {}),
+        }
+      : undefined;
     this.rewrite(storyKey, turns);
   }
 
@@ -674,6 +715,14 @@ export class StoryLogStore {
       summaryLines.reverse();
 
       const sections: string[] = [];
+      if (opts.storyChronicle?.trim()) {
+        sections.push(
+          [
+            '[Story Macro-Chronicle & Growth Spine · 前文事件时间线与成长线总账]',
+            opts.storyChronicle.trim(),
+          ].join('\n'),
+        );
+      }
       if (summaryLines.length > 0) {
         const condensedCount = split.summarizedTurns.length;
         const header =

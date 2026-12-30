@@ -1,5 +1,13 @@
+import crypto from 'node:crypto';
 import { stripThinkingBlocks } from './table-db-engine.js';
 import { extractPromotedLoreCodes, extractRecalledChronicleCodes } from './plot-planner.js';
+import {
+  extractAndStripChronicleBlock,
+  mergeKeyFacts,
+  normalizeKeyFacts,
+  sanitizeChronicleSpineText,
+  validateChronicleFormat,
+} from './chronicle-spine.js';
 import {
   buildCharacterMatrixWriterTailContract,
   cloneCharacterMatrix,
@@ -12,7 +20,7 @@ import {
   type CharacterMatrixFormatOptions,
   type PartialCharacterNodeUpdate,
 } from './character-matrix.js';
-import type { DirectorGoalSet, StoryDirectorState, StoryTurn } from './types.js';
+import type { DirectorGoalSet, DirectorTrackMode, StoryDirectorState, StoryTurn } from './types.js';
 
 /**
  * Story director (阶段目标生成器) core: scheduling, output parsing and the goal ledger.
@@ -90,6 +98,16 @@ export interface ParsedDirectorOutput {
   reason?: string;
   phase?: string;
   goals?: DirectorGoalSet;
+  /** Pure-text rolling chronicle strictly formatted as 【事件及时间线】 + 【成长线】 */
+  chronicle?: string;
+  /** Current execution track: 'main' (推进主线) or 'sub' (在主线框架内展开支线) */
+  activeTrack?: DirectorTrackMode;
+  /** Active sub-thread label when on 'sub' track */
+  activeSubThread?: string;
+  /** True only when the director explicitly signals that the currently locked main event I has concluded to transition to II */
+  mainGoalConcluded?: boolean;
+  /** Key facts / critical details / relationship anchors extracted this run */
+  keyFacts?: string[];
   /** The directive block handed to the writer this turn (advance + foreshadow + forbid). */
   directive: string;
   /** Adaptive next interval, already clamped to [max(2, minSpacing), maxInterval]. */
@@ -154,6 +172,11 @@ export function applyDirectorSuccess(
   params: {
     runFloor: number;
     goals?: DirectorGoalSet;
+    chronicle?: string;
+    activeTrack?: DirectorTrackMode;
+    activeSubThread?: string;
+    mainGoalConcluded?: boolean;
+    keyFacts?: string[];
     directive: string;
     nextRefresh?: number;
     interval: number;
@@ -171,19 +194,49 @@ export function applyDirectorSuccess(
     : undefined;
   let gap = adaptiveGap ?? fixed;
   if (spacingFloor > 0 && gap < spacingFloor) gap = spacingFloor;
+
+  const mergedWarnings = [...(params.warnings ?? [])];
+
+  // Enforce Main-Goal Lock (Pin & Slot anti-drift gate):
+  // Once pinnedMainGoal is locked, background periodic runs CANNOT silently overwrite it unless
+  // mainGoalConcluded === true (recording I结束 and advancing to II开始).
+  const isLocked = state.mainGoalLocked !== false && Boolean(state.pinnedMainGoal?.trim());
+  let nextPinnedMainGoal = state.pinnedMainGoal;
+  let nextMainGoalLocked = state.mainGoalLocked;
+  let effectiveGoals = params.goals ? { ...params.goals } : state.goals ? { ...state.goals } : undefined;
+
+  if (isLocked && !params.mainGoalConcluded) {
+    if (
+      effectiveGoals?.long?.trim() &&
+      normalizeGoalText(effectiveGoals.long) !== normalizeGoalText(state.pinnedMainGoal)
+    ) {
+      mergedWarnings.push(
+        `主线节点「${state.pinnedMainGoal}」处于锁定状态且未标记主线收束，已拦截偏航改写并保持锁定主线`,
+      );
+      effectiveGoals.long = state.pinnedMainGoal!;
+    } else if (effectiveGoals && !effectiveGoals.long?.trim()) {
+      effectiveGoals.long = state.pinnedMainGoal!;
+    }
+  } else if (params.goals?.long?.trim()) {
+    nextPinnedMainGoal = params.goals.long.trim();
+    if (nextMainGoalLocked === undefined) {
+      nextMainGoalLocked = true;
+    }
+  }
+
   const history = [
     ...(state.history ?? []),
     {
       floor: params.runFloor,
       ok: true,
       nextRefresh: gap,
-      ...(params.warnings && params.warnings.length > 0 ? { warnings: params.warnings } : {}),
+      ...(mergedWarnings.length > 0 ? { warnings: mergedWarnings } : {}),
     },
   ].slice(-DIRECTOR_HISTORY_MAX);
   // The stall clock restarts only when the short-term goal actually changed (or was set for the first time).
-  const newShort = params.goals?.short?.trim() ?? '';
+  const newShort = effectiveGoals?.short?.trim() ?? '';
   let goalSetFloor = state.goalSetFloor;
-  if (params.goals && newShort) {
+  if (effectiveGoals && newShort) {
     if (normalizeGoalText(newShort) !== normalizeGoalText(state.goals?.short) || goalSetFloor === undefined) {
       goalSetFloor = params.runFloor;
     }
@@ -199,12 +252,48 @@ export function applyDirectorSuccess(
       : params.runFloor === 0 && nextMatrix && nextMatrix.length > 0
         ? cloneCharacterMatrix(nextMatrix)
         : undefined);
+
+  const cleanedChronicle = params.chronicle ? sanitizeChronicleSpineText(params.chronicle) : '';
+  const nextStoryChronicle =
+    cleanedChronicle && validateChronicleFormat(cleanedChronicle).ok
+      ? cleanedChronicle
+      : state.storyChronicle;
+  const initialStoryChronicle =
+    state.initialStoryChronicle ??
+    (params.runFloor === 0 && nextStoryChronicle ? nextStoryChronicle : undefined);
+  const initialPinnedMainGoal =
+    state.initialPinnedMainGoal ??
+    (params.runFloor === 0 && nextPinnedMainGoal ? nextPinnedMainGoal : undefined);
+
+  const nextKeyFacts =
+    params.keyFacts && params.keyFacts.length > 0
+      ? mergeKeyFacts(state.pinnedKeyFacts, params.keyFacts)
+      : state.pinnedKeyFacts;
+  const initialPinnedKeyFacts =
+    state.initialPinnedKeyFacts ??
+    (params.runFloor === 0 && nextKeyFacts?.length ? [...nextKeyFacts] : undefined);
+
+  const nextTrack = params.activeTrack ?? state.activeTrack;
+  const nextSubThread =
+    params.activeTrack === 'main' && !params.activeSubThread
+      ? undefined
+      : (params.activeSubThread?.trim() || state.activeSubThread);
+
   return {
     ...state,
     lastDirectorFloor: params.runFloor,
     nextDirectorFloor: params.runFloor + gap,
-    ...(params.goals ? { goals: params.goals } : {}),
+    ...(effectiveGoals ? { goals: effectiveGoals } : {}),
     ...(goalSetFloor !== undefined ? { goalSetFloor } : {}),
+    ...(nextPinnedMainGoal !== undefined ? { pinnedMainGoal: nextPinnedMainGoal } : {}),
+    ...(nextMainGoalLocked !== undefined ? { mainGoalLocked: nextMainGoalLocked } : {}),
+    ...(initialPinnedMainGoal !== undefined ? { initialPinnedMainGoal } : {}),
+    ...(nextTrack ? { activeTrack: nextTrack } : {}),
+    activeSubThread: nextSubThread,
+    ...(nextKeyFacts && nextKeyFacts.length > 0 ? { pinnedKeyFacts: nextKeyFacts } : {}),
+    ...(initialPinnedKeyFacts ? { initialPinnedKeyFacts } : {}),
+    ...(nextStoryChronicle ? { storyChronicle: nextStoryChronicle } : {}),
+    ...(initialStoryChronicle !== undefined ? { initialStoryChronicle } : {}),
     ...(nextMatrix && nextMatrix.length > 0 ? { characterMatrix: nextMatrix } : {}),
     ...(initialCharacterMatrix ? { initialCharacterMatrix } : {}),
     directive: params.directive,
@@ -330,6 +419,27 @@ export function reconcileDirectorStateOnRollback(
     );
   }
 
+  // Restore exact Chronicle Spine & Main/Sub-Track Lock as of the latest remaining floor (or Floor #0 baseline)
+  const latestChronTurn = [...remainingTurns].reverse().find((t) => Boolean(t.chronicleSnapshot));
+  if (latestChronTurn?.chronicleSnapshot) {
+    const cs = latestChronTurn.chronicleSnapshot;
+    next.storyChronicle = cs.storyChronicle;
+    next.pinnedMainGoal = cs.pinnedMainGoal;
+    if (cs.mainGoalLocked !== undefined) next.mainGoalLocked = cs.mainGoalLocked;
+    next.activeTrack = cs.activeTrack;
+    next.activeSubThread = cs.activeSubThread;
+    next.pinnedKeyFacts = cs.pinnedKeyFacts ? [...cs.pinnedKeyFacts] : undefined;
+  } else if (floorsAfter === 0) {
+    next.storyChronicle = state.initialStoryChronicle;
+    if (state.initialPinnedMainGoal !== undefined) {
+      next.pinnedMainGoal = state.initialPinnedMainGoal;
+    }
+    if (state.initialPinnedKeyFacts !== undefined) {
+      next.pinnedKeyFacts = [...state.initialPinnedKeyFacts];
+    }
+    next.activeSubThread = undefined;
+  }
+
   // Reconcile Phased Stage Blueprint progress & active stage status from remaining turns
   if (next.phasedPlan?.stages?.length) {
     const anyStageStarted = next.phasedPlan.stages.some(
@@ -373,7 +483,37 @@ export function reconcileDirectorStateOnRollback(
   return next;
 }
 
-/** Text block injected into the writer's context every turn (Character Node Matrix + Phased Stage + Director Ledger). */
+const CHRONICLE_DIGEST_KEY = '__story_chronicle__';
+
+function chronicleDigestOf(chronicle: string | undefined): string {
+  const text = (chronicle ?? '').trim();
+  if (!text) return '';
+  return crypto.createHash('sha1').update(text).digest('hex').slice(0, 16);
+}
+
+function formatTrackAndAnchorsLines(state: StoryDirectorState): string[] {
+  const lines: string[] = [];
+  const mainGoal = state.pinnedMainGoal?.trim() || state.goals?.long?.trim();
+  if (mainGoal) {
+    const lockTag = state.mainGoalLocked !== false ? '🔒已锁定主线锚点（严禁偏航丢弃）' : '🔓当前主线节点';
+    lines.push(`${lockTag}: ${mainGoal}`);
+  }
+  if (state.activeTrack === 'sub') {
+    lines.push(
+      `🌿 当前运行轨道: 支线展开${state.activeSubThread?.trim() ? `（${state.activeSubThread.trim()}）` : ''} —— 挂载于当前主线框架内，安心把本段支线/日常/关系细节写透，无需强行催赶主线，但绝不可违背主线设定与既成事实`,
+    );
+  } else if (state.activeTrack === 'main') {
+    lines.push('🧭 当前运行轨道: 主线推进 —— 围绕当前锁定主线节点稳步推进关键一步并单拍利落停笔');
+  }
+  if (state.pinnedKeyFacts && state.pinnedKeyFacts.length > 0) {
+    lines.push('📌 不可违背关键细节与关系既成事实:');
+    for (const fact of state.pinnedKeyFacts) {
+      lines.push(`  - ${fact}`);
+    }
+  }
+  return lines;
+}
+
 export function formatDirectorLedgerText(
   state: StoryDirectorState | null | undefined,
   matrixOpts?: CharacterMatrixFormatOptions,
@@ -385,6 +525,12 @@ export function formatDirectorLedgerText(
   }
   const blocks: string[] = [];
 
+  if (state.storyChronicle?.trim()) {
+    blocks.push(
+      `[Story Chronicle & Growth Spine · 精确事件时间线与成长线总账（既成事实硬约束，严禁吃书或错乱时间）]\n${state.storyChronicle.trim()}`,
+    );
+  }
+
   const matrixBlock = formatCharacterMatrixPromptBlock(state.characterMatrix, matrixOpts);
   if (matrixBlock) blocks.push(matrixBlock);
 
@@ -392,10 +538,11 @@ export function formatDirectorLedgerText(
   if (stageBlock) blocks.push(stageBlock);
 
   const g = state.goals;
+  const trackLines = formatTrackAndAnchorsLines(state);
   const activeDirective = matrixOpts?.audience === 'director' ? '' : (state.directive?.trim() ?? '');
-  if (g || activeDirective) {
-    const lines: string[] = ['[Director Ledger]'];
-    if (g?.long) lines.push(`长期目标: ${g.long}`);
+  if (g || trackLines.length > 0 || activeDirective) {
+    const lines: string[] = ['[Director Ledger]', ...trackLines];
+    if (g?.long && !state.pinnedMainGoal?.trim()) lines.push(`长期目标: ${g.long}`);
     if (g?.mid) lines.push(`中期目标: ${g.mid}`);
     if (g?.short) lines.push(`短期目标: ${g.short}`);
     if (g?.next) lines.push(`下一步: ${g.next}`);
@@ -416,13 +563,16 @@ export function computeDirectorLedgerDeliveryDigests(
   state: StoryDirectorState | null | undefined,
   matrixOpts?: CharacterMatrixFormatOptions,
 ): Record<string, string> {
-  return computeCharacterMatrixDeliveryDigests(state?.characterMatrix, matrixOpts);
+  const digests = computeCharacterMatrixDeliveryDigests(state?.characterMatrix, matrixOpts);
+  const cHash = chronicleDigestOf(state?.storyChronicle);
+  if (cHash) digests[CHRONICLE_DIGEST_KEY] = cHash;
+  return digests;
 }
 
 /**
  * Incremental delta formatter for a REUSED leased writer (`turn-delta.ts`):
  * sends only newly active character cards, changed fields of active characters, off-screen shifts,
- * plus the compact active stage & goal ledger.
+ * updated chronicle spine, plus the compact active stage & goal ledger.
  */
 export function formatDirectorLedgerDeltaText(
   state: StoryDirectorState | null | undefined,
@@ -436,16 +586,27 @@ export function formatDirectorLedgerDeltaText(
   const blocks: string[] = [];
 
   const matrixDelta = formatCharacterMatrixDeltaBlock(state.characterMatrix, matrixOpts, prevDigests);
+  const nextDigests = { ...matrixDelta.nextDigests };
+  const cHash = chronicleDigestOf(state.storyChronicle);
+  if (cHash) {
+    nextDigests[CHRONICLE_DIGEST_KEY] = cHash;
+    if (prevDigests?.[CHRONICLE_DIGEST_KEY] !== cHash && state.storyChronicle?.trim()) {
+      blocks.push(
+        `[Story Chronicle & Growth Spine · 已更新事件时间线与成长线总账]\n${state.storyChronicle.trim()}`,
+      );
+    }
+  }
   if (matrixDelta.text) blocks.push(matrixDelta.text);
 
   const stageBlock = formatActivePhasedStagePromptBlock(state.phasedPlan);
   if (stageBlock) blocks.push(stageBlock);
 
   const g = state.goals;
+  const trackLines = formatTrackAndAnchorsLines(state);
   const activeDirective = matrixOpts?.audience === 'director' ? '' : (state.directive?.trim() ?? '');
-  if (g || activeDirective) {
-    const lines: string[] = ['[Director Ledger]'];
-    if (g?.long) lines.push(`长期目标: ${g.long}`);
+  if (g || trackLines.length > 0 || activeDirective) {
+    const lines: string[] = ['[Director Ledger]', ...trackLines];
+    if (g?.long && !state.pinnedMainGoal?.trim()) lines.push(`长期目标: ${g.long}`);
     if (g?.mid) lines.push(`中期目标: ${g.mid}`);
     if (g?.short) lines.push(`短期目标: ${g.short}`);
     if (g?.next) lines.push(`下一步: ${g.next}`);
@@ -453,7 +614,7 @@ export function formatDirectorLedgerDeltaText(
     if (lines.length > 1) blocks.push(lines.join('\n'));
   }
 
-  return { text: blocks.join('\n\n'), nextDigests: matrixDelta.nextDigests };
+  return { text: blocks.join('\n\n'), nextDigests };
 }
 
 function parseDirectorFields(block: string): Record<string, string> {
@@ -497,7 +658,9 @@ export function parseDirectorOutput(
   const rawCleaned = stripThinkingBlocks(String(rawText ?? '')).trim();
   const { strippedText: withoutChars, updates: characterUpdates } =
     extractAndStripCharacterStateUpdates(rawCleaned);
-  const cleaned = withoutChars.replace(SPARK_BLOCK_RE, '').trim();
+  const { strippedText: withoutChronicle, chronicle: extractedChronicle } =
+    extractAndStripChronicleBlock(withoutChars);
+  const cleaned = withoutChronicle.replace(SPARK_BLOCK_RE, '').trim();
   const recalledCodes = opts.enableChronicleRecall ? extractRecalledChronicleCodes(rawCleaned) : [];
   const promotedLoreCodes = extractPromotedLoreCodes(rawCleaned);
   if (!cleaned) {
@@ -522,10 +685,14 @@ export function parseDirectorOutput(
 
   const fields = parseDirectorFields(block);
   const phase = pick(fields, ['阶段']);
-  const long = pick(fields, ['长期目标', '长期']);
+  const long = pick(fields, ['长期目标', '长期', '主线目标', '主线节点']);
   const mid = pick(fields, ['中期目标', '中期']);
   const short = pick(fields, ['短期目标', '短期']);
   const next = pick(fields, ['下一步', '下一步行动']);
+  const trackRaw = pick(fields, ['当前轨道', '运行轨道', '轨道', '本轮轨道']);
+  const subThreadRaw = pick(fields, ['当前支线', '支线节点', '挂载支线']);
+  const mainStatusRaw = pick(fields, ['主线状态', '主线收束']);
+  const keyFactsRaw = pick(fields, ['关键锚点', '关键细节', '核心事实', '既成事实']);
   const entryHook = pick(fields, ['切入点', '主线切入', '接力切口']);
   const sceneValue = pick(fields, ['本段价值', '核心看点', '存在意义', '本轮看点']);
   const camera = pick(fields, ['叙事机位', '机位', '视角机位']);
@@ -537,13 +704,48 @@ export function parseDirectorOutput(
   const forbid = pick(fields, ['禁则']);
   const nextRefreshRaw = pick(fields, ['下次刷新', '下次刷新间隔', '下次间隔']);
 
+  let activeTrack: DirectorTrackMode | undefined;
+  let activeSubThread: string | undefined = subThreadRaw || undefined;
+  if (trackRaw) {
+    if (/支线|日常|sub/i.test(trackRaw)) {
+      activeTrack = 'sub';
+      if (!activeSubThread) {
+        const parenMatch = /[（(]([^()（）]+)[)）]/.exec(trackRaw) || /[:：-]\s*(.+)$/.exec(trackRaw);
+        if (parenMatch?.[1]?.trim()) activeSubThread = parenMatch[1].trim();
+      }
+    } else if (/主线|main/i.test(trackRaw)) {
+      activeTrack = 'main';
+    }
+  } else if (activeSubThread) {
+    activeTrack = 'sub';
+  }
+
+  const mainGoalConcluded = Boolean(
+    mainStatusRaw && /(?:已收束|已结束|已完成|收束切换|进入下一主线|concluded)/i.test(mainStatusRaw),
+  );
+  const keyFacts = keyFactsRaw
+    ? normalizeKeyFacts(
+        keyFactsRaw
+          .split(/[\n；;|]+/)
+          .map((s) => s.trim())
+          .filter(Boolean),
+      )
+    : [];
+
   const hasStructuredDirective = Boolean(
-    advance || stopPoint || entryHook || sceneValue || friction || arc || camera || foreshadow || forbid,
+    advance || stopPoint || entryHook || sceneValue || friction || arc || camera || foreshadow || forbid || activeTrack,
   );
   const legacyText = plotMatch ? plotMatch[1].trim() : '';
   let directive = '';
   if (hasStructuredDirective) {
+    const trackLine =
+      activeTrack === 'sub'
+        ? `【当前轨道】🌿 支线展开${activeSubThread ? `（${activeSubThread}）` : ''}`
+        : activeTrack === 'main'
+          ? '【当前轨道】🧭 主线推进'
+          : '';
     directive = [
+      trackLine,
       entryHook ? `【跨楼接力与切入引线】${entryHook}` : '',
       sceneValue ? `【本段核心看点与价值】${sceneValue}` : '',
       camera ? `【叙事机位】${camera}` : '',
@@ -579,6 +781,12 @@ export function parseDirectorOutput(
   const goals: DirectorGoalSet | undefined =
     long || mid || short || next ? { long, mid, short, next } : undefined;
   const warnings: string[] = [];
+  if (extractedChronicle) {
+    const chronCheck = validateChronicleFormat(extractedChronicle);
+    if (!chronCheck.ok) {
+      warnings.push(`编年总账格式未通过校验（${chronCheck.reason}），已保留上一版总账`);
+    }
+  }
   const spacingFloor = directorSpacingFloor(opts.minSpacing);
   const refreshMatch = nextRefreshRaw.match(/\d+/);
   let nextRefresh: number | undefined;
@@ -626,6 +834,13 @@ export function parseDirectorOutput(
     retryable: false,
     ...(phase ? { phase } : {}),
     ...(goals ? { goals } : {}),
+    ...(extractedChronicle && validateChronicleFormat(extractedChronicle).ok
+      ? { chronicle: extractedChronicle }
+      : {}),
+    ...(activeTrack ? { activeTrack } : {}),
+    ...(activeSubThread ? { activeSubThread } : {}),
+    ...(mainGoalConcluded ? { mainGoalConcluded: true } : {}),
+    ...(keyFacts.length > 0 ? { keyFacts } : {}),
     ...(characterUpdates.length > 0 ? { characterUpdates } : {}),
     directive,
     ...(nextRefresh !== undefined ? { nextRefresh } : {}),

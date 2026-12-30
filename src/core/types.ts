@@ -311,9 +311,24 @@ export interface CustomRandomEvent {
   used?: boolean;
 }
 
+export type DirectorTrackMode = 'main' | 'sub';
+
+export interface StoryChronicleSnapshot {
+  storyChronicle?: string;
+  pinnedMainGoal?: string;
+  mainGoalLocked?: boolean;
+  activeTrack?: DirectorTrackMode;
+  activeSubThread?: string;
+  pinnedKeyFacts?: string[];
+}
+
 export interface DirectorBranchOption {
   label: string;
   direction: string;
+  /** Explicit track classification: 'main' (推进主线) or 'sub' (在当前主线下展开支线) */
+  track?: DirectorTrackMode;
+  /** Optional sub-thread title when track === 'sub' (e.g. '2. 雨夜留宿试探底线') */
+  subThreadLabel?: string;
   purpose?: string;
   upside?: string;
   consequence?: string;
@@ -332,6 +347,11 @@ export interface DirectorChatMessage {
   suggestedEventPool?: CustomRandomEvent[];
   suggestedCharacterMatrix?: CharacterNodeState[];
   suggestedPhasedPlan?: StoryPhasedPlan;
+  suggestedChronicle?: string;
+  suggestedPinnedMainGoal?: string;
+  suggestedTrack?: DirectorTrackMode;
+  suggestedSubThread?: string;
+  suggestedKeyFacts?: string[];
   createdAt: string;
 }
 
@@ -404,6 +424,10 @@ export interface StoryTurn {
   characterMatrixSnapshot?: CharacterNodeState[];
   /** Backup of prior `characterMatrixSnapshot` before an in-place annotated rewrite, restored on undoTurnRewrite */
   previousCharacterMatrixSnapshot?: CharacterNodeState[];
+  /** Per-floor Chronicle Spine & Main/Sub-Track lock snapshot for exact atomic rollback on floor delete / Re-roll */
+  chronicleSnapshot?: StoryChronicleSnapshot;
+  /** Backup of prior `chronicleSnapshot` before an in-place annotated rewrite */
+  previousChronicleSnapshot?: StoryChronicleSnapshot;
   options?: Array<{ label: string; category: string; text: string }>;
   /** Auto-Director metadata (displayed as side-pane badges; never echoed with prose in main chat) */
   isAutoTurn?: boolean;
@@ -687,6 +711,24 @@ export interface StoryDirectorState {
   lastDirectorFloor: number;
   goals?: DirectorGoalSet;
   goalSetFloor?: number;
+  /** Locked main storyline event node (e.g. 'I. 借修缮东厢查清账目亏空') so periodic runs cannot silently drift */
+  pinnedMainGoal?: string;
+  /** When true (default once pinnedMainGoal is set), background periodic runs cannot overwrite pinnedMainGoal unless mainGoalConcluded is explicitly signaled */
+  mainGoalLocked?: boolean;
+  /** Floor #0 baseline pinnedMainGoal restored when rolling back to #0 */
+  initialPinnedMainGoal?: string;
+  /** Current execution track: 'main' (推进主线) or 'sub' (在主线框架内展开支线 1/2/3) */
+  activeTrack?: DirectorTrackMode;
+  /** Active sub-thread mounted under the current main event (e.g. '2. 茶寮私会试探口风') */
+  activeSubThread?: string;
+  /** Locked key events / critical details / unbreakable relationship facts that writers & planners must never contradict */
+  pinnedKeyFacts?: string[];
+  /** Floor #0 baseline key facts */
+  initialPinnedKeyFacts?: string[];
+  /** Pure-text rolling chronicle strictly formatted with 【事件及时间线】 + 【成长线】 and exact timestamps */
+  storyChronicle?: string;
+  /** Floor #0 baseline storyChronicle restored when rolling back to #0 */
+  initialStoryChronicle?: string;
   directive?: string;
   directiveFloor?: number;
   /** Per-playthrough 6-layer Character Node State Matrix (underlying engine truth for all modes) */
@@ -990,6 +1032,12 @@ export type UserPersonaChange =
   | { type: 'edit'; id: string; name: string; description: string }
   | { type: 'activate' | 'delete'; id: string };
 
+export interface RewriteEngineSettings {
+  enabled: boolean;
+  applyOnCommit?: boolean;
+  activePreset?: string;
+}
+
 export interface TavernConfig {
   enabled: boolean;
   userName: string;
@@ -1065,6 +1113,8 @@ export interface TavernConfig {
   sensitiveWordFilter?: SensitiveWordFilterConfig;
   /** Optional random prefix calibration corpus injection configuration */
   promptPadding?: PromptPaddingConfig;
+  /** Veridis-Rewrite v3.6.3 compatible anti-cliché vocabulary rewrite settings */
+  rewriteEngine?: RewriteEngineSettings;
   /** Structured memory table database configuration */
   tableDatabase?: TableDatabaseConfig;
   /** Periodic archive analyzer configuration */

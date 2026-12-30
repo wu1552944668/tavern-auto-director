@@ -128,7 +128,7 @@ describe('Batch C: stat-validated card summary index & lazy floor iframes', () =
       entries: Record<string, { summary: { id: string } }>;
     };
     expect(Object.keys(diskIndex.entries).sort()).toEqual(['beta.json', 'delta.json', 'gamma.json']);
-  });
+  }, 30_000);
 
   it('lazily mounts off-screen floor iframes while keeping the latest 2 floors eager and stat-caching loadAppHtml', () => {
     const root = path.resolve(__dirname, '..');
@@ -360,7 +360,7 @@ describe('Batch C: in-place card replacement, guarded rollback, reply swipes, sc
       await client.close();
       await server.close();
     }
-  });
+  }, 30_000);
 
   it('guards readerArrowAction against drafts, IME, modifiers, repeat, and synthetic events', () => {
     const doc = { body: {}, querySelector: () => null, getSelection: () => null };

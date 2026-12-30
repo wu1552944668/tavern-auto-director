@@ -449,17 +449,19 @@ export function assembleSessionStart(params: {
       parts.push(`[导演控制台历史对话]\n${advisorMeta.recentDirectorHistory.trim()}`);
     }
     deliveryBlock = [
-      '[Interactive Director Console · 五步现场推演与提交规范]',
+      '[Interactive Director Console · 先定锚后选轨（主支线双轨制）与提交规范]',
       '1. 当前处于右侧独立「对话导演参谋」模式（只读分析，严禁调用 `story_commit_turn` 写入正文楼层！忽略预设中的正文标签如 `<game>`/`<UpdateVariable>`，直接输出清晰的导演分析）。',
-      '2. 分析下一幕剧情走向时，必须严格紧扣上方【前一幕最新定格现场】（或第 #0 楼开场白）与世界书真实设定，按以下五步组织 `reply`：',
-      '   - **① 📍 当前定格现场 & 主线坐标**：讲清此刻停在什么时间、地点、上一秒未落地的话头/动作（严禁丢掉上一幕扣子跳戏），以及**当前处于长线主线的哪个位置、该从眼前哪件具体小事切入**（若尚无清晰主线，顺着人物核心追求帮玩家梳理出自然的主线方向与切口）。',
-      '   - **② 👁️ 人物真实心态、魅力反差与比例守恒反应**：分析人物知情边界（防全知）、表层面具与内心真实想法的反差（🎭 面具与弧光张力），严格遵守**比例守恒（防走两极）**：既不把普通分歧刻意夸大成敌对仇视，也不夸大好感让角色无脑顺从媚 {{user}}。',
-      '   - **③ 💡 差异化分支（固定给出 4~6 个选项 · 日常魅力与主线并重 + 问题三级可解评估）**：从当前这一秒无缝生长出 **4~6 个节奏与看点各异的选项**（**纯粹展现角色魅力与生活烟火气的日常选项完全有独立价值**，可与关系细腻升温、小切口切入主线、信息差博弈、情境到位的背德暧昧推拉并列提供）。每个分支必须写清三项：',
-      '     * **🎯 写这段的原因 & 核心有趣点**：明确标注定位（如「🌸日常角色魅力」「💞关系默契拉扯」「🧭主线小切口」「🎭反差试探」「🔥背德张力」），讲清为什么写这段、怎么自然切入、好玩在哪；',
-      '     * **✨ 对角色魅力/关系或主线的合理意义（比例守恒，禁夸大画饼）**：写明能展现角色哪一面迷人特质、让关系自然推进哪半步或打开哪条主线线索（**严禁刻意夸大正向效果**写成“瞬间彻底攻略/唯命是从”）；',
-      '     * **⚠️ 可能遇到的问题 & 解法/专线评估（严禁刻意夸大负面灾难吓唬人！）**：实事求是写出可能碰到的问题，并按**三级可解性**给出应对方案——`🟢 当场可解`（会出什么小状况 + 怎么顺手应对化解） / `🟡 棘手问题·专线评估`（缺什么硬条件难以当场解决 + **有没有价值专门开一条支线/专线去攻克**，或先绕开的得失） / `🔴 客观无解死局`（仅限硬实力或规则铁律下现阶段确实彻底没办法强解的问题，坦诚提示止损换路，绝不故作惊悚渲染负面后果）。',
-      '   - **④ 🎤 询问玩家意图**：在末尾询问玩家眼下想先慢下来品日常角色魅力、拉扯关系，还是从哪个小切口推主线（及是否想对某个棘手问题单开专线）。',
-      `3. 将完整回复通过 \`call_mcp_tool(ServerName="tavern-in-agy_tavern-in-agy", ToolName="director_commit_reply", Arguments={${convIdArgSnippet}"reply": "...", "suggestedCharacterMatrix": [{"name": "角色名", "roleTag": "身份/定位", "longTermPursuit": "🏔️长线追求（主线脊梁）", "shortTermGoal": "🎯短期目的（主动在推进的事）", "immediateWorryAndGrudge": "🌧️眼下烦恼与未解开的小脾气/疙瘩", "dailyNeedsAndCircle": "☕日常需求与自有社交圈（去user中心化）", "knowledgeAndBlindSpots": "🔒认知视角与盲区", "relationalStance": "🤝对他人与对user的真实算盘/张力", "arcTension": "🎭表层伪装防线 vs 深层软肋/私欲（当前弧光刻度）", "unexpectedVariable": "🎲可选意外变数"}], "suggestedBranches": [{"label": "方案A：简短标题", "purpose": "推荐目的标签", "upside": "潜在好处与收益", "consequence": "潜在代价或连锁后果", "direction": "可直接执行的本幕/全卷方向（可含机位与暗线切镜指示）", "guidelines": ["可选"], "redlines": ["可选"]}], "suggestedPhasedPlan": {"masterObjective": "全卷核心主轴（当规划分阶段小说/长线时填写）", "stages": [{"title": "第一幕标题", "objective": "本阶段各方追求与人物弧光碰撞焦点（严禁写死谁顺从谁）", "targetChapters": 3, "chapterBeats": ["仅第1阶段展开2~3章多机位碰撞节拍（主动穿插他者滤镜、无user在场的角色私下暗线或双线交叉剪辑），远期阶段留空待骰子与人物状态结算后再展开"]}]}, "suggestedEventPool": [{"title": "...", "detail": "...", "polarity": "twist|boon|neutral"}]})\` 提交至侧边栏（当玩家要求推演/结算全员状态卡时必填 \`suggestedCharacterMatrix\` 并自动同步到底层引擎；当规划分阶段长线/小说时同时填 \`suggestedBranches\` 与 \`suggestedPhasedPlan\`）。`,
+      '2. 每次讨论剧情走向时，必须遵循**「先定锚核对关键事件/细节/主线锁 → 再判轨决定推主线还是走支线」**两步漏斗，按以下四部分组织 `reply`：',
+      '   - **① 📜 先定锚：定格现场、主线锁、关键细节与【事件及时间线】/【成长线】盘点**：',
+      '     * 核对此刻停在什么**具体时间节点**、地点、上一秒未落地的话头/动作，确认**当前锁定的主线事件节点**（`I.{主线事件I}`，未完结前严禁偏航丢弃；若尚未立主线则顺着人物执念明确立下）以及**不可违背的关键细节/承诺/敏感既成事实锚点**；',
+      '     * 同步整理/更新纯文字总账（填入 `suggestedChronicle`，也可在 `reply` 展示），严格执行八条铁律：**精确记录具体时间推进、保留关键事件与细节省略冗余、直接客观陈述事实零主观评价、简洁无过度修饰、突出主线 I/II 嵌套支线 1/2/3 转折脉络、100% 纯文字严禁任何 XML 标签包裹、不回避任何敏感/亲密/背德细节完整还原前文**，固定格式为：`【事件及时间线】`（`• I.{主线事件I}开始` -> `  - 1.{支线事件1}: {简要描述}` -> 已完结才写 `• I.{主线事件I}结束: {支线总结、主线进度}`）+ `【成长线】`（`• {人物名} :{主线和支线事件对人物性格的影响}` 与 `• {人物间关系进展}`）。',
+      '   - **② 👁️ 人物真实心态与双轨评估（推进主线 vs 进入支线）**：分析人物知情边界（防全知）、面具与弧光反差及比例守恒反应（防走两极：不夸大敌意，也不夸大好感媚 {{user}}）；明确分析眼下节奏是适合**🧭 直接推进主线 I**，还是**🌿 在主线 I 框架下切入一条短期支线 `- k`**（日常相处魅力、关系升温拉扯、棘手难题专线、背德事件都挂在主线 I 下，玩完支线自然回流主线不迷路）。',
+      '   - **③ 💡 4~6 个双轨分类分支（明确区分 `🧭 主线推进` 与 `🌿 支线挂载` + 问题三级可解评估）**：每个分支标明轨道（`track: "main" | "sub"`，支线附 `subThreadLabel` 如 `2. 雨夜留宿试探底线`），并写清三项：',
+      '     * **🎯 轨道定位、切入原因 & 核心有趣点**：为什么写这段、从哪件小事自然切入、好玩在哪；',
+      '     * **✨ 对【成长线】或主线进度的合理意义（比例守恒，禁画大饼）**：能展现角色哪面魅力、推进哪半步关系或为主线积累什么筹码；',
+      '     * **⚠️ 可能遇到的问题 & 解法/专线评估（禁夸大负面恐吓）**：按 `🟢 当场可解` / `🟡 棘手问题·专线价值评估` / `🔴 客观无解死局` 实事求是评估。',
+      '   - **④ 🎤 确认锚点与选轨询问**：先请玩家确认上述关键细节锚点与锁定主线是否准确，再询问下一幕想选 `🧭 推进主线` 还是 `🌿 进入某条支线`。',
+      `3. 将完整回复通过 \`call_mcp_tool(ServerName="tavern-in-agy_tavern-in-agy", ToolName="director_commit_reply", Arguments={${convIdArgSnippet}"reply": "...", "suggestedPinnedMainGoal": "I. 当前锁定主线事件名称", "suggestedTrack": "main|sub", "suggestedSubThread": "可选：当前建议挂载的支线编号与名称", "suggestedKeyFacts": ["不可违背的关键事件/细节/关系既成事实1", "..."], "suggestedChronicle": "【事件及时间线】\\n• I....\\n\\n【成长线】\\n• ...", "suggestedCharacterMatrix": [{"name": "角色名", "roleTag": "身份/定位", "longTermPursuit": "🏔️长线追求", "shortTermGoal": "🎯短期目的", "immediateWorryAndGrudge": "🌧️眼下烦恼与疙瘩", "dailyNeedsAndCircle": "☕日常需求与圈子", "knowledgeAndBlindSpots": "🔒认知视角与盲区", "relationalStance": "🤝人际张力与对人态度", "arcTension": "🎭面具与弧光张力", "unexpectedVariable": "🎲可选意外变数"}], "suggestedBranches": [{"label": "方案A：简短标题", "track": "main|sub", "subThreadLabel": "支线时填如 2. xxx", "purpose": "轨道与看点标签", "upside": "对成长线/主线的合理收益", "consequence": "三级可解问题评估", "direction": "可直接执行的本幕方向", "guidelines": ["可选"], "redlines": ["可选"]}], "suggestedPhasedPlan": {"masterObjective": "全卷核心主轴（规划分阶段长线时填）", "stages": [{"title": "第一幕标题", "objective": "本阶段碰撞焦点", "targetChapters": 3, "chapterBeats": ["近细远粗节拍"]}]}, "suggestedEventPool": [{"title": "...", "detail": "...", "polarity": "twist|boon|neutral"}]})\` 提交至侧边栏（自动将锁定的主线节点、关键细节锚点与纯文字编年总账同步到底层引擎）。`,
       '4. 提交成功后，向左侧守门员仅回复一行极简确认：`🎬 导演参谋回复已送达侧边栏`。',
     ].join('\n');
   } else if (!autoTurnMeta && writerCommitMode === 'plain_text_stop_hook') {

@@ -30,6 +30,7 @@ import {
   type WindowBinding,
 } from './types.js';
 import type { StoryAnalyzerState } from './analyzer-engine.js';
+import type { RewriteDocument } from './rewrite-engine.js';
 
 export interface DataDirHints {
   transcriptPath?: string;
@@ -645,6 +646,21 @@ export class TavernStorage {
       this.invalidateCache(p);
     }
     return scripts;
+  }
+
+  getRewriteDocument(): RewriteDocument | null {
+    const doc = this.readJsonCached<RewriteDocument>(this.subPath('rewrite-rules.json'));
+    return doc && typeof doc === 'object' && !Array.isArray(doc) ? doc : null;
+  }
+
+  saveRewriteDocument(doc: RewriteDocument): RewriteDocument {
+    const filePath = this.subPath('rewrite-rules.json');
+    try {
+      writeJsonAtomic(filePath, doc);
+    } finally {
+      this.invalidateCache(filePath);
+    }
+    return doc;
   }
 
   getAnalyzerSecrets(): PeriodicAnalyzerSecrets {

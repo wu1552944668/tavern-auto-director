@@ -91,6 +91,19 @@ body {
   padding: 4px 2px 8px 0;
 }
 
+@media (forced-colors: none) {
+  .app-shell > .chat-stream,
+  .app-shell > .main-scroll {
+    scrollbar-color: var(--ink-text-muted) transparent;
+    scrollbar-width: thin;
+  }
+
+  /* Keep the reader's inherited scrollbar color out of embedded card content. */
+  :where(.app-shell > .chat-stream > *) {
+    scrollbar-color: auto;
+  }
+}
+
 .chat-stream > .story-paper,
 .chat-stream > .user-bubble {
   width: 100%;
@@ -239,8 +252,9 @@ body {
 
 .composer-input {
   flex: 1;
+  field-sizing: content;
   min-height: 44px;
-  max-height: 120px;
+  max-height: min(140px, 30vh);
   resize: none;
   background: var(--ink-header);
   color: var(--ink-text-bright);
@@ -248,7 +262,7 @@ body {
   border-radius: 2px;
   padding: 8px 10px;
   font-family: var(--font-serif);
-  font-size: 13.5px;
+  font-size: var(--prose-font-size);
   line-height: 1.6;
 }
 

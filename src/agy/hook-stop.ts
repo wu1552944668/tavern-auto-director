@@ -11,7 +11,13 @@ import {
   mergeCharacterMatrix,
 } from '../core/character-matrix.js';
 import { ensureDirectorState } from '../core/story-director.js';
+import { buildChronicleSnapshotFromDirector } from '../core/chronicle-spine.js';
 import { closeDanglingCotTags, validateNarrativeHasProse } from '../core/regex-engine.js';
+import {
+  applyRewriteText,
+  compileRewritePlan,
+  createDeterministicRewriteRng,
+} from '../core/rewrite-engine.js';
 import { computeServedFloorsHash } from '../core/writer-lease.js';
 import { evaluatePostCommitBackgroundWork } from './analyzer-runner.js';
 import { resolveDirectorSubagentTypes } from '../core/types.js';
@@ -149,8 +155,21 @@ export async function handleStopHook(
   const extractedMem = extractMemorySummary(cleanedText);
   const afterMem =
     extractedMem.matchedTag === 'memory_summary' ? extractedMem.strippedText : cleanedText;
-  const { strippedText: persistedNarrative, updates: charUpdates } =
+  const { strippedText: rawPersistedNarrative, updates: charUpdates } =
     extractAndStripCharacterStateUpdates(afterMem);
+  let persistedNarrative = rawPersistedNarrative;
+  if (config.rewriteEngine?.enabled && config.rewriteEngine.applyOnCommit !== false) {
+    const rewriteDoc = storage.getRewriteDocument();
+    if (rewriteDoc) {
+      const plan = compileRewritePlan(rewriteDoc, { presetName: config.rewriteEngine.activePreset });
+      if (plan.processors.length > 0) {
+        const seed = (Date.now() ^ (persistedNarrative.length * 2654435761)) >>> 0;
+        persistedNarrative = applyRewriteText(persistedNarrative, plan, {
+          rng: createDeterministicRewriteRng(seed),
+        }).text;
+      }
+    }
+  }
   const parsedOptions = extractWaveOptions([persistedNarrative]);
 
   const storyLog = new StoryLogStore(storage.rootDir);
@@ -177,6 +196,7 @@ export async function handleStopHook(
     dirBase.updatedAt = new Date().toISOString();
     latestDirectorState = storage.saveStoryDirectorState(storyKey, dirBase);
   }
+  const chronSnapForTurn = buildChronicleSnapshotFromDirector(latestDirectorState);
   const committedTurn = storyLog.appendTurn(storyKey, {
     userMessage: writerSession.writerUserMessage || parentSession.lastUserInputForCommit || undefined,
     narrative: persistedNarrative,
@@ -186,6 +206,7 @@ export async function handleStopHook(
     ...(latestDirectorState?.characterMatrix
       ? { characterMatrixSnapshot: cloneCharacterMatrix(latestDirectorState.characterMatrix) }
       : {}),
+    ...(chronSnapForTurn ? { chronicleSnapshot: chronSnapForTurn } : {}),
     ...(latestDirectorState?.directive?.trim()
       ? { directorDirective: latestDirectorState.directive.trim() }
       : {}),
