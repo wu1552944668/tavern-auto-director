@@ -3,6 +3,8 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import {
+  addCardMediaOrigins,
+  extractOriginsFromText,
   extractTavernHelperScripts,
   mergeTavernHelperScripts,
 } from './card-parser.js';
@@ -173,6 +175,97 @@ function hydrateLegacyCardHelperScripts(card: CharacterCard): CharacterCard {
   };
 }
 
+const CARD_INDEX_VERSION = 1;
+const CARD_INDEX_FILENAME = '.card-index.json';
+
+export interface CardSummaryRecord {
+  id: string;
+  name: string;
+  scenarioPreview: string;
+  tags: string[];
+  avatar?: string;
+  avatarSize: number;
+  hasEmbeddedLorebook: boolean;
+  embeddedLorebookName?: string;
+  charWorldbookName?: string;
+  embeddedLorebookCount: number;
+  lockLorebooks: boolean;
+  boundLorebookIds: string[];
+  hasFrontendHtml: boolean;
+  hasHelperScripts: boolean;
+  importedAt: string;
+  /** Complete deduplicated CSP resource origins derived identically to collectDynamicResourceDomains(). */
+  allResourceOrigins: string[];
+}
+
+interface CardIndexDiskEntry {
+  mtimeMs: number;
+  size: number;
+  summary: CardSummaryRecord;
+}
+
+interface CardIndexDiskFile {
+  version: number;
+  entries: Record<string, CardIndexDiskEntry>;
+}
+
+function addValidatedOriginToSet(rawOrigin: string, origins: Set<string>): void {
+  if (!rawOrigin || rawOrigin.includes('..')) return;
+  try {
+    const u = new URL(rawOrigin);
+    if ((u.protocol === 'https:' || u.protocol === 'http:') && u.hostname.includes('.') && !/^\.|\.$/.test(u.hostname)) {
+      origins.add(u.origin);
+    }
+  } catch {
+    // skip invalid origin
+  }
+}
+
+function buildCardSummaryRecord(card: CharacterCard): CardSummaryRecord {
+  const origins = new Set<string>();
+  if (Array.isArray(card.resourceOrigins)) {
+    if (card.customExtensions) {
+      addCardMediaOrigins(undefined, card.customExtensions, origins);
+    }
+    for (const o of card.resourceOrigins) {
+      addValidatedOriginToSet(o, origins);
+    }
+  } else {
+    addCardMediaOrigins(card.embeddedLorebook, card.customExtensions, origins);
+    for (const script of card.regexScripts ?? []) {
+      if (script.replaceString) extractOriginsFromText(script.replaceString, origins);
+    }
+  }
+  for (const helper of card.tavernHelperScripts ?? []) {
+    if (helper.content) extractOriginsFromText(helper.content, origins);
+  }
+
+  return {
+    id: card.id,
+    name: card.name,
+    scenarioPreview: typeof card.scenario === 'string' ? card.scenario.slice(0, 120) : '',
+    tags: Array.isArray(card.tags) ? card.tags : [],
+    avatar: card.avatar,
+    avatarSize: typeof card.avatarDataUrl === 'string' ? card.avatarDataUrl.length : 0,
+    hasEmbeddedLorebook: Boolean(card.embeddedLorebook),
+    embeddedLorebookName: card.embeddedLorebook?.name,
+    charWorldbookName:
+      (typeof card.customExtensions?.world === 'string' && card.customExtensions.world) ||
+      card.embeddedLorebook?.name,
+    embeddedLorebookCount: Array.isArray(card.embeddedLorebook?.entries) ? card.embeddedLorebook.entries.length : 0,
+    lockLorebooks: Boolean(card.lockLorebooks),
+    boundLorebookIds: Array.isArray(card.boundLorebookIds) ? card.boundLorebookIds : [],
+    hasFrontendHtml: Boolean(
+      card.regexScripts?.some(
+        (r) => !r.disabled && typeof r.replaceString === 'string' && /<!doctype|<html|<style|<div|<script/i.test(r.replaceString),
+      ),
+    ),
+    hasHelperScripts: Boolean(card.tavernHelperScripts?.some((s) => s.enabled)),
+    importedAt: card.importedAt,
+    allResourceOrigins: Array.from(origins),
+  };
+}
+
 export class TavernStorage {
   readonly rootDir: string;
   private readonly jsonCache = new Map<string, { mtimeMs: number; size: number; data: unknown }>();
@@ -230,6 +323,76 @@ export class TavernStorage {
   }
 
   // --- Character Cards ---
+  private loadCardIndexEntries(): Record<string, CardIndexDiskEntry> {
+    const indexPath = this.subPath(CARD_INDEX_FILENAME);
+    const disk = this.readJsonCached<CardIndexDiskFile>(indexPath);
+    if (disk && disk.version === CARD_INDEX_VERSION && disk.entries && typeof disk.entries === 'object') {
+      return { ...disk.entries };
+    }
+    return {};
+  }
+
+  private persistCardIndexEntries(entries: Record<string, CardIndexDiskEntry>): void {
+    const indexPath = this.subPath(CARD_INDEX_FILENAME);
+    try {
+      const payload: CardIndexDiskFile = { version: CARD_INDEX_VERSION, entries };
+      writeJsonAtomic(indexPath, payload);
+    } catch {
+      // Best-effort cache write; never fail reads on read-only or transient disk errors.
+    } finally {
+      this.invalidateCache(indexPath);
+    }
+  }
+
+  /**
+   * Returns lightweight metadata + CSP origins for every card using a stat-validated disk index
+   * (`.card-index.json`). Unchanged multi-MB card JSON files are skipped on cold start; any file
+   * whose `mtimeMs` or `size` differs transparently falls back to full JSON parsing.
+   */
+  listCardSummaries(): CardSummaryRecord[] {
+    const dir = this.subPath('cards');
+    if (!fs.existsSync(dir)) return [];
+    const indexEntries = this.loadCardIndexEntries();
+    const nextEntries: Record<string, CardIndexDiskEntry> = {};
+    const results: CardSummaryRecord[] = [];
+    let dirty = false;
+
+    for (const file of fs.readdirSync(dir)) {
+      if (!file.endsWith('.json')) continue;
+      const filePath = path.join(dir, file);
+      let st: fs.Stats;
+      try {
+        st = fs.statSync(filePath);
+      } catch {
+        continue;
+      }
+      if (!st.isFile()) continue;
+
+      const hit = indexEntries[file];
+      if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size && hit.summary?.id) {
+        nextEntries[file] = hit;
+        results.push(hit.summary);
+        continue;
+      }
+
+      const raw = this.readJsonCached<CharacterCard>(filePath);
+      if (!raw) continue;
+      const card = hydrateLegacyCardHelperScripts(raw);
+      const summary = buildCardSummaryRecord(card);
+      nextEntries[file] = { mtimeMs: st.mtimeMs, size: st.size, summary };
+      results.push(summary);
+      dirty = true;
+    }
+
+    if (!dirty && Object.keys(indexEntries).length !== Object.keys(nextEntries).length) {
+      dirty = true;
+    }
+    if (dirty) {
+      this.persistCardIndexEntries(nextEntries);
+    }
+    return results;
+  }
+
   listCards(): CharacterCard[] {
     return this.listCollection<CharacterCard>('cards').map(hydrateLegacyCardHelperScripts);
   }
@@ -240,21 +403,71 @@ export class TavernStorage {
   }
 
   saveCard(card: CharacterCard): CharacterCard {
-    const p = this.subPath('cards', `${safeId(card.id)}.json`);
-    writeJsonAtomic(p, card);
-    this.invalidateCache(p);
+    const file = `${safeId(card.id)}.json`;
+    const p = this.subPath('cards', file);
+    try {
+      writeJsonAtomic(p, card);
+    } finally {
+      this.invalidateCache(p);
+    }
+    try {
+      const st = fs.statSync(p);
+      const hydrated = hydrateLegacyCardHelperScripts(card);
+      const entries = { ...this.loadCardIndexEntries() };
+      entries[file] = {
+        mtimeMs: st.mtimeMs,
+        size: st.size,
+        summary: buildCardSummaryRecord(hydrated),
+      };
+      this.persistCardIndexEntries(entries);
+    } catch {
+      // ignore index refresh failure; next listCardSummaries() will stat-validate and rebuild
+    }
     return card;
   }
 
   deleteCard(id: string): boolean {
-    const p = this.subPath('cards', `${safeId(id)}.json`);
+    const file = `${safeId(id)}.json`;
+    const p = this.subPath('cards', file);
     if (!fs.existsSync(p)) return false;
-    fs.unlinkSync(p);
-    this.invalidateCache(p);
+    try {
+      fs.unlinkSync(p);
+    } finally {
+      this.invalidateCache(p);
+    }
+    const entries = this.loadCardIndexEntries();
+    if (file in entries) {
+      const next = { ...entries };
+      delete next[file];
+      this.persistCardIndexEntries(next);
+    }
     const cfg = this.getConfig();
     const nextPatch: Partial<TavernConfig> = {};
     if (cfg.activeCardId === id) {
       nextPatch.activeCardId = null;
+    }
+    if (cfg.activeChatSlots && id in cfg.activeChatSlots) {
+      const nextSlots = { ...cfg.activeChatSlots };
+      delete nextSlots[id];
+      nextPatch.activeChatSlots = nextSlots;
+    }
+    if (cfg.slotLabels) {
+      const nextLabels: Record<string, string> = {};
+      let labelsChanged = false;
+      for (const [k, v] of Object.entries(cfg.slotLabels)) {
+        if (this.matchesCardStoryKey(k, id)) labelsChanged = true;
+        else nextLabels[k] = v;
+      }
+      if (labelsChanged) nextPatch.slotLabels = nextLabels;
+    }
+    if (cfg.activeGreetingIndices) {
+      const nextGreetings: Record<string, number> = {};
+      let greetingsChanged = false;
+      for (const [k, v] of Object.entries(cfg.activeGreetingIndices)) {
+        if (this.matchesCardStoryKey(k, id)) greetingsChanged = true;
+        else nextGreetings[k] = v;
+      }
+      if (greetingsChanged) nextPatch.activeGreetingIndices = nextGreetings;
     }
     if (cfg.windowBindings) {
       let changed = false;
@@ -273,12 +486,12 @@ export class TavernStorage {
     if (Object.keys(nextPatch).length > 0) {
       this.saveConfig(nextPatch);
     }
-    // Also clean per-session windowBindings referencing the deleted card
+    // Clean per-session windowBindings referencing the deleted card
     const sessionsDir = this.subPath('sessions');
     if (fs.existsSync(sessionsDir)) {
-      for (const file of fs.readdirSync(sessionsDir)) {
-        if (!file.endsWith('.json')) continue;
-        const sess = readJsonSafe<SessionRuntime>(path.join(sessionsDir, file));
+      for (const sFile of fs.readdirSync(sessionsDir)) {
+        if (!sFile.endsWith('.json')) continue;
+        const sess = readJsonSafe<SessionRuntime>(path.join(sessionsDir, sFile));
         if (sess?.windowBinding?.cardId === id) {
           sess.windowBinding = undefined;
           this.saveSession(sess);
@@ -293,10 +506,89 @@ export class TavernStorage {
         // non-fatal
       }
     }
+    const pendingFork = this.peekPendingFork();
+    if (pendingFork?.cardId === id) {
+      this.consumePendingFork();
+    }
+    // Cascade-remove all per-playthrough artifacts belonging to this card (default + extra slots).
+    this.deleteCardScopedFiles('stories', '.jsonl', id);
+    this.deleteCardScopedFiles('stories', '.jsonl.swipes', id);
+    this.deleteCardScopedFiles('chat-lorebooks', '.json', id);
+    this.deleteCardScopedFiles('analyzer-state', '.json', id);
+    this.deleteCardScopedFiles('director', '.json', id);
+    this.deleteCardScopedFiles('table-db', '.json', id);
+    this.pruneCardSessionData(id);
     return true;
   }
 
-  private readCardFavoriteIds(): string[] {
+  private matchesCardStoryKey(storyKey: string, cardId: string): boolean {
+    return storyKey === cardId || storyKey.startsWith(`${cardId}__slot_`);
+  }
+
+  private deleteCardScopedFiles(folder: string, ext: string, cardId: string): number {
+    const dir = this.subPath(folder);
+    if (!fs.existsSync(dir)) return 0;
+    const safeCard = safeId(cardId);
+    const exactName = `${safeCard}${ext}`;
+    const slotPrefix = `${safeCard}__slot_`;
+    let removed = 0;
+    for (const file of fs.readdirSync(dir)) {
+      if (file !== exactName && !(file.startsWith(slotPrefix) && file.endsWith(ext))) continue;
+      const fp = path.join(dir, file);
+      try {
+        if (fs.statSync(fp).isFile()) {
+          fs.unlinkSync(fp);
+          removed += 1;
+        }
+      } finally {
+        this.invalidateCache(fp);
+      }
+    }
+    return removed;
+  }
+
+  private pruneCardSessionData(cardId: string): void {
+    const sessionPath = this.subPath('sessions', 'default.json');
+    if (!fs.existsSync(sessionPath)) return;
+    const session = this.getSession('default');
+    let dirty = false;
+    const scoped = session.scopedVariables;
+    if (scoped) {
+      if (scoped.characterByCardId && cardId in scoped.characterByCardId) {
+        delete scoped.characterByCardId[cardId];
+        dirty = true;
+      }
+      for (const bucket of [scoped.chatByStoryKey, scoped.scriptByStoryKey]) {
+        if (!bucket) continue;
+        for (const key of Object.keys(bucket)) {
+          if (this.matchesCardStoryKey(key, cardId)) {
+            delete bucket[key];
+            dirty = true;
+          }
+        }
+      }
+    }
+    if (session.writerLease?.storyKey && this.matchesCardStoryKey(session.writerLease.storyKey, cardId)) {
+      session.writerLease = undefined;
+      dirty = true;
+    }
+    if (session.plannerLease?.storyKey && this.matchesCardStoryKey(session.plannerLease.storyKey, cardId)) {
+      session.plannerLease = undefined;
+      dirty = true;
+    }
+    if (Array.isArray(session.pendingAnalyzerQueue) && session.pendingAnalyzerQueue.length > 0) {
+      const kept = session.pendingAnalyzerQueue.filter((job) => job.cardId !== cardId);
+      if (kept.length !== session.pendingAnalyzerQueue.length) {
+        session.pendingAnalyzerQueue = kept;
+        dirty = true;
+      }
+    }
+    if (dirty) {
+      this.saveSession(session);
+    }
+  }
+
+  readCardFavoriteIds(): string[] {
     const stored = this.readJsonCached<unknown>(this.subPath('card-favorites.json'));
     return Array.isArray(stored)
       ? [...new Set(stored.filter((item): item is string => typeof item === 'string'))]

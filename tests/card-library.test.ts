@@ -1,5 +1,10 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { CardAvatarCache, batchCardAvatars, getCardLibraryPage, indexCardLibrary, parseCardLibraryPageInput } from '../src/core/card-library.js';
+import { CardAvatarCache, batchCardAvatars, getCardLibraryPage, indexCardLibrary, mergeReplacedCharacterCard, parseCardLibraryPageInput } from '../src/core/card-library.js';
+import { TavernStorage } from '../src/core/storage.js';
+import { createDefaultState, type CharacterCard } from '../src/core/types.js';
 
 const cards = Array.from({ length: 100 }, (_, i) => ({
   id: String(i),
@@ -97,5 +102,136 @@ describe('character card library', () => {
     favorites.delete('0');
     expect(getCardLibraryPage(index, '', 1, favorites)).toMatchObject({ count: 20, page: 0, pageCount: 1 });
     expect(getCardLibraryPage(index, '', 1, new Set())).toMatchObject({ count: 0, page: 0, pageCount: 1 });
+  });
+
+  it('merges in-place card replacement while preserving id, importedAt, and portrait fallback for JSON cards', () => {
+    const existing = {
+      id: 'card-keep',
+      name: 'Old Name',
+      importedAt: '2026-01-01T00:00:00.000Z',
+      avatar: 'old.png',
+      avatarDataUrl: 'data:image/png;base64,OLD',
+      description: 'old desc',
+    };
+    const fromJson = mergeReplacedCharacterCard(existing, {
+      id: 'card-new-uuid',
+      name: 'New Name',
+      importedAt: '2026-12-24T00:00:00.000Z',
+      description: 'new desc',
+    });
+    expect(fromJson).toEqual({
+      id: 'card-keep',
+      name: 'New Name',
+      importedAt: '2026-01-01T00:00:00.000Z',
+      avatar: 'old.png',
+      avatarDataUrl: 'data:image/png;base64,OLD',
+      description: 'new desc',
+    });
+
+    const fromPng = mergeReplacedCharacterCard(existing, {
+      id: 'card-new-uuid-2',
+      name: 'New PNG Name',
+      importedAt: '2026-12-24T01:00:00.000Z',
+      avatar: 'new.png',
+      avatarDataUrl: 'data:image/png;base64,NEW',
+      description: 'png desc',
+    });
+    expect(fromPng).toEqual({
+      id: 'card-keep',
+      name: 'New PNG Name',
+      importedAt: '2026-01-01T00:00:00.000Z',
+      avatar: 'new.png',
+      avatarDataUrl: 'data:image/png;base64,NEW',
+      description: 'png desc',
+    });
+  });
+
+  it('cascade-deletes all history artifacts for a deleted card without touching similarly named cards', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tavern-del-card-'));
+    try {
+      const storage = new TavernStorage(dir);
+      const makeCard = (id: string, name: string): CharacterCard => ({
+        id,
+        name,
+        description: '',
+        personality: '',
+        scenario: '',
+        firstMessage: '',
+        messageExample: '',
+        systemPrompt: '',
+        postHistoryInstructions: '',
+        creatorNotes: '',
+        tags: [],
+        importedAt: new Date().toISOString(),
+      });
+      storage.saveCard(makeCard('hero', 'Hero'));
+      storage.saveCard(makeCard('hero-2', 'Hero 2'));
+      storage.saveConfig({ activeCardId: 'hero', activeChatSlots: { hero: '999', 'hero-2': 'default' } });
+      storage.setCardFavorite('hero', true);
+      storage.setPendingFork({ cardId: 'hero', turns: [], state: createDefaultState(), createdAt: new Date().toISOString() });
+
+      const writeFile = (sub: string, name: string) => {
+        const full = path.join(dir, sub, name);
+        fs.mkdirSync(path.dirname(full), { recursive: true });
+        fs.writeFileSync(full, '{}', 'utf8');
+        return full;
+      };
+      const removed = [
+        writeFile('stories', 'hero.jsonl'),
+        writeFile('stories', 'hero.jsonl.swipes'),
+        writeFile('stories', 'hero__slot_999.jsonl'),
+        writeFile('stories', 'hero__slot_999.jsonl.swipes'),
+        writeFile('chat-lorebooks', 'hero.json'),
+        writeFile('analyzer-state', 'hero.json'),
+        writeFile('director', 'hero.json'),
+        writeFile('table-db', 'hero.json'),
+        writeFile('table-db', 'hero__slot_999.json'),
+      ];
+      const kept = [
+        writeFile('stories', 'hero-2.jsonl'),
+        writeFile('table-db', 'hero-2.json'),
+      ];
+
+      const session = storage.getSession('default');
+      session.scopedVariables = {
+        characterByCardId: { hero: { a: 1 }, 'hero-2': { b: 2 } },
+        chatByStoryKey: { hero: { x: 1 }, hero__slot_999: { x: 2 }, 'hero-2': { y: 3 } },
+        scriptByStoryKey: { hero: { s: {} }, 'hero-2': { s: {} } },
+      };
+      session.writerLease = {
+        conversationId: 'w-hero',
+        rootConversationId: 'main',
+        storyKey: 'hero__slot_999',
+        contextSignature: 'sig',
+        turnsServed: 1,
+        servedFloor: 1,
+        servedFloorsHash: 'h',
+        contextTokens: 100,
+        createdAt: 1,
+        lastUsedAt: 1,
+      };
+      session.pendingAnalyzerQueue = [
+        { jobId: 'j1', storyKey: 'hero', cardId: 'hero', presetId: 'p', taskKey: 't', displayName: 'd', source: 'manual', endOrdinal: 1, createdAt: 1 },
+        { jobId: 'j2', storyKey: 'hero-2', cardId: 'hero-2', presetId: 'p', taskKey: 't', displayName: 'd', source: 'manual', endOrdinal: 1, createdAt: 1 },
+      ];
+      storage.saveSession(session);
+
+      expect(storage.deleteCard('hero')).toBe(true);
+      for (const fp of removed) expect(fs.existsSync(fp)).toBe(false);
+      for (const fp of kept) expect(fs.existsSync(fp)).toBe(true);
+      expect(storage.getConfig().activeCardId).toBeNull();
+      expect(storage.getConfig().activeChatSlots).toEqual({ 'hero-2': 'default' });
+      expect(storage.readCardFavoriteIds()).toEqual([]);
+      expect(storage.peekPendingFork()).toBeNull();
+
+      const after = storage.getSession('default');
+      expect(after.scopedVariables?.characterByCardId).toEqual({ 'hero-2': { b: 2 } });
+      expect(after.scopedVariables?.chatByStoryKey).toEqual({ 'hero-2': { y: 3 } });
+      expect(after.scopedVariables?.scriptByStoryKey).toEqual({ 'hero-2': { s: {} } });
+      expect(after.writerLease).toBeUndefined();
+      expect(after.pendingAnalyzerQueue?.map((j) => j.jobId)).toEqual(['j2']);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

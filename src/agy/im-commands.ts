@@ -2696,7 +2696,7 @@ export async function handleTelegramCallbackQuery(
       return;
     }
     await answerTelegramCallbackQuery(imCfg, secrets, cb.id, '请确认是否删除', fetchImpl);
-    const text = `⚠️ 二次确认：确定要永久删除角色卡「${target.name}」吗？\n（仅删除角色卡本体，已有聊天记录保留在本地）`;
+    const text = `⚠️ 二次确认：确定要永久删除角色卡「${target.name}」吗？\n（将级联删除该卡的全部存档与聊天记录，不可恢复）`;
     const yesCb =
       Buffer.byteLength(`tg:delcard_yes:${target.id}`, 'utf8') <= 60
         ? `tg:delcard_yes:${target.id}`

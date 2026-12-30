@@ -1030,6 +1030,8 @@ export interface TavernConfig {
   proseLineHeight?: number;
   /** Max reading width in px (0 = full width, e.g. 720 / 860 / 1000) */
   maxReadingWidth?: number;
+  /** Align newly generated replies with the top of the reading pane */
+  scrollToReplyStart?: boolean;
   /** Persistent toggle for ST display regex beautification */
   enableRegexBeautify?: boolean;
   /** Fallback handling ONLY for leftover custom XML tags not consumed by any preset/card regex */
@@ -1555,6 +1557,7 @@ export function createDefaultConfig(): TavernConfig {
     proseFontSize: 14,
     proseLineHeight: 1.7,
     maxReadingWidth: 0,
+    scrollToReplyStart: false,
     enableRegexBeautify: true,
     unknownTagMode: 'fold',
     authorsNote: '',

@@ -1,4 +1,4 @@
-import { CARD_AVATAR_RESPONSE_BUDGET, CARD_LIBRARY_PAGE_SIZE } from '../core/card-library.js';
+import { CARD_AVATAR_RESPONSE_BUDGET, CARD_LIBRARY_PAGE_SIZE, mergeReplacedCharacterCard } from '../core/card-library.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -8,9 +8,11 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import { isDirectMain } from './is-direct-main.js';
-import { TavernStorage } from '../core/storage.js';
+import { TavernStorage, type CardSummaryRecord } from '../core/storage.js';
 import {
+  addCardMediaOrigins,
   exportCharacterCardV2Json,
+  extractOriginsFromText,
   packCharacterCardPng,
   parseCharacterCardJson,
   parseCharacterCardPng,
@@ -161,6 +163,8 @@ const forgeStore = new ForgeStore(storage.rootDir);
 const canonShelf = new CanonShelfStore(storage.rootDir);
 const imRelayManager = new ImRelayManager(storage);
 
+let cachedAppHtml: { filePath: string; mtimeMs: number; size: number; html: string } | null = null;
+
 function loadAppHtml(): string {
   const envPath = process.env.TAVERN_APP_HTML;
   const candidates = [
@@ -170,14 +174,50 @@ function loadAppHtml(): string {
   ].filter((p): p is string => Boolean(p));
 
   for (const p of candidates) {
-    if (fs.existsSync(p)) {
-      return fs.readFileSync(p, 'utf8');
+    try {
+      const st = fs.statSync(p);
+      if (!st.isFile()) continue;
+      if (
+        cachedAppHtml &&
+        cachedAppHtml.filePath === p &&
+        cachedAppHtml.mtimeMs === st.mtimeMs &&
+        cachedAppHtml.size === st.size
+      ) {
+        return cachedAppHtml.html;
+      }
+      const html = fs.readFileSync(p, 'utf8');
+      cachedAppHtml = { filePath: p, mtimeMs: st.mtimeMs, size: st.size, html };
+      return html;
+    } catch {
+      continue;
     }
   }
   return '<!doctype html><html><body><h2>TavernInAGY UI not built yet</h2><p>Run <code>npm run build:ui</code>.</p></body></html>';
 }
 
-function collectDynamicResourceDomains(): string[] {
+function addValidatedResourceOrigin(rawOrigin: string, origins: Set<string>): void {
+  if (!rawOrigin || rawOrigin.includes('..')) return;
+  try {
+    const u = new URL(rawOrigin);
+    if ((u.protocol === 'https:' || u.protocol === 'http:') && u.hostname.includes('.') && !/^\.|\.$/.test(u.hostname)) {
+      origins.add(u.origin);
+    }
+  } catch {
+    // skip invalid origin
+  }
+}
+
+export function collectDynamicResourceDomains(
+  customStore?: {
+    listCardSummaries?: () => CardSummaryRecord[];
+    listCards: () => CharacterCard[];
+    listPresets?: () => Preset[];
+    listLorebooks?: () => Lorebook[];
+    getGlobalRegexScripts?: () => RegexScript[];
+    getGlobalHelperScripts?: () => TavernHelperScript[];
+  },
+): string[] {
+  const store = customStore ?? storage;
   // Mainstream, trusted image hosts & public frontend/font CDNs commonly used by ST cards
   const origins = new Set<string>([
     // Global image hosts
@@ -264,17 +304,53 @@ function collectDynamicResourceDomains(): string[] {
     'https://*.jurieo.com',
     'blob:',
   ]);
-  for (const card of storage.listCards()) {
-    for (const o of card.resourceOrigins ?? []) {
-      if (!o || o.includes('..')) continue;
-      try {
-        const u = new URL(o);
-        if ((u.protocol === 'https:' || u.protocol === 'http:') && u.hostname.includes('.') && !/^\.|\.$/.test(u.hostname)) {
-          origins.add(u.origin);
-        }
-      } catch {
-        // skip invalid origin
+  const useCardSummaries = typeof store.listCardSummaries === 'function';
+  const cardSummaries = useCardSummaries ? store.listCardSummaries!() : null;
+  const cards = useCardSummaries ? [] : store.listCards();
+  const presets = store.listPresets?.() ?? [];
+  for (const r of store.getGlobalRegexScripts?.() ?? []) {
+    if (r.replaceString) extractOriginsFromText(r.replaceString, origins);
+  }
+  for (const helper of store.getGlobalHelperScripts?.() ?? []) {
+    if (helper.content) extractOriginsFromText(helper.content, origins);
+  }
+  for (const book of store.listLorebooks?.() ?? []) {
+    for (const entry of book.entries ?? []) {
+      if (entry.content) extractOriginsFromText(entry.content, origins);
+    }
+  }
+  if (cardSummaries) {
+    for (const summary of cardSummaries) {
+      for (const o of summary.allResourceOrigins) {
+        addValidatedResourceOrigin(o, origins);
       }
+    }
+  } else {
+    for (const card of cards) {
+      if (Array.isArray(card.resourceOrigins)) {
+        if (card.customExtensions) {
+          addCardMediaOrigins(undefined, card.customExtensions, origins);
+        }
+        for (const o of card.resourceOrigins) {
+          addValidatedResourceOrigin(o, origins);
+        }
+      } else {
+        addCardMediaOrigins(card.embeddedLorebook, card.customExtensions, origins);
+        for (const r of card.regexScripts ?? []) {
+          if (r.replaceString) extractOriginsFromText(r.replaceString, origins);
+        }
+      }
+      for (const helper of card.tavernHelperScripts ?? []) {
+        if (helper.content) extractOriginsFromText(helper.content, origins);
+      }
+    }
+  }
+  for (const preset of presets) {
+    for (const r of preset.regexScripts ?? []) {
+      if (r.replaceString) extractOriginsFromText(r.replaceString, origins);
+    }
+    for (const helper of preset.tavernHelperScripts ?? []) {
+      if (helper.content) extractOriginsFromText(helper.content, origins);
     }
   }
   return Array.from(origins);
@@ -453,7 +529,7 @@ function buildBootstrapPayload(opts?: {
   const config = storage.getConfig();
   const effectiveConvId = resolvePanelConversationId(opts?.conversationId);
   const activeCtx = storage.resolveActiveContext(effectiveConvId, config);
-  const cards = storage.listCards();
+  const cardSummaries = storage.listCardSummaries();
   const presets = storage.listPresets();
   const lorebooks = storage.listLorebooks();
   const snapshots = opts?.slimForPanelOpen ? [] : storage.listSnapshots();
@@ -479,7 +555,10 @@ function buildBootstrapPayload(opts?: {
       }
     : config;
 
-  const activeCardObj = activeCtx.cardId ? cards.find((c) => c.id === activeCtx.cardId) : undefined;
+  let activeCardObj = activeCtx.cardId ? storage.getCard(activeCtx.cardId) ?? undefined : undefined;
+  if (!activeCardObj && activeCtx.cardId && cardSummaries.some((s) => s.id === activeCtx.cardId)) {
+    activeCardObj = storage.listCards().find((c) => c.id === activeCtx.cardId);
+  }
   const activePresetObj = activeCtx.presetId ? presets.find((p) => p.id === activeCtx.presetId) : undefined;
   const activeDisplayRegexScripts = opts?.omitAvatars
     ? undefined
@@ -492,88 +571,103 @@ function buildBootstrapPayload(opts?: {
   const directorStateForBootstrap = activeCtx.cardId
     ? storage.getStoryDirectorState(storyKey)
     : null;
-  let remainingAvatarBudget = 1_200_000;
+  const resolvedActiveCard = activeCardObj;
   return {
     config: effectiveConfig,
     boundConversationId: effectiveConvId ?? null,
     activeStoryKey: storyKey,
     activeWindowBinding: activeCtx.binding,
     windowBindings: storage.listWindowBindings(),
-    cards: cards.map((c) => {
-      const isActiveCard = c.id === activeCtx.cardId;
-      let avatarDataUrl: string | undefined;
-      if (!opts?.omitAvatars && c.avatarDataUrl) {
-        if (c.avatarDataUrl.length <= remainingAvatarBudget || (isActiveCard && c.avatarDataUrl.length <= 256_000)) {
-          avatarDataUrl = c.avatarDataUrl;
-          remainingAvatarBudget = Math.max(0, remainingAvatarBudget - c.avatarDataUrl.length);
-        }
+    cards: cardSummaries.map((summary) => {
+      if (!resolvedActiveCard || summary.id !== resolvedActiveCard.id) {
+        return {
+          id: summary.id,
+          name: summary.name,
+          description: '',
+          personality: '',
+          scenario: summary.scenarioPreview,
+          firstMessage: '',
+          allGreetings: undefined,
+          activeGreetingIndex: 0,
+          tags: summary.tags,
+          charData: undefined,
+          avatarDataUrl: undefined,
+          avatarSize: summary.avatarSize,
+          hasEmbeddedLorebook: summary.hasEmbeddedLorebook,
+          embeddedLorebookName: summary.embeddedLorebookName,
+          embeddedLorebookCount: summary.embeddedLorebookCount,
+          lockLorebooks: summary.lockLorebooks,
+          boundLorebookIds: summary.boundLorebookIds,
+          embeddedLorebookEntries: undefined,
+          hasFrontendHtml: summary.hasFrontendHtml,
+          hasHelperScripts: summary.hasHelperScripts,
+          regexScripts: undefined,
+          helperScripts: undefined,
+          importedAt: summary.importedAt,
+        };
       }
-      const allGreetings = isActiveCard ? [c.firstMessage, ...(c.alternateGreetings ?? [])] : undefined;
-      const rawGreetingIdx = isActiveCard ? (config.activeGreetingIndices?.[storyKey] ?? 0) : 0;
-      const activeGreetingIndex = allGreetings
-        ? Math.max(0, Math.min(allGreetings.length - 1, rawGreetingIdx))
-        : 0;
+      const c = resolvedActiveCard;
+      const avatarSize = c.avatarDataUrl?.length ?? 0;
+      const avatarDataUrl =
+        !opts?.omitAvatars && avatarSize > 0 && avatarSize <= CARD_AVATAR_RESPONSE_BUDGET
+          ? c.avatarDataUrl
+          : undefined;
+      const allGreetings = [c.firstMessage, ...(c.alternateGreetings ?? [])];
+      const rawGreetingIdx = config.activeGreetingIndices?.[storyKey] ?? 0;
+      const activeGreetingIndex = Math.max(0, Math.min(allGreetings.length - 1, rawGreetingIdx));
       return {
         id: c.id,
         name: c.name,
         description: '',
         personality: '',
         scenario: c.scenario.slice(0, 120),
-        firstMessage: isActiveCard ? c.firstMessage : '',
+        firstMessage: c.firstMessage,
         allGreetings,
         activeGreetingIndex,
         tags: c.tags,
-        charData: isActiveCard
-          ? {
-              name: c.name,
-              description: c.description,
-              personality: c.personality,
-              scenario: c.scenario,
-              first_mes: c.firstMessage,
-              tags: c.tags,
-            }
-          : undefined,
+        charData: {
+          name: c.name,
+          description: c.description,
+          personality: c.personality,
+          scenario: c.scenario,
+          first_mes: c.firstMessage,
+          tags: c.tags,
+        },
         avatarDataUrl,
-        avatarSize: c.avatarDataUrl?.length ?? 0,
+        avatarSize,
         hasEmbeddedLorebook: Boolean(c.embeddedLorebook),
         embeddedLorebookName: c.embeddedLorebook?.name,
         embeddedLorebookCount: c.embeddedLorebook?.entries.length ?? 0,
         lockLorebooks: Boolean(c.lockLorebooks),
         boundLorebookIds: c.boundLorebookIds ?? [],
-        embeddedLorebookEntries: isActiveCard
-          ? (c.embeddedLorebook?.entries ?? []).map((e) => ({
-              uid: e.uid,
-              comment: e.comment,
-              keys: e.keys,
-              constant: e.constant,
-              enabled: e.enabled,
-              order: e.order,
-            }))
-          : undefined,
+        embeddedLorebookEntries: (c.embeddedLorebook?.entries ?? []).map((e) => ({
+          uid: e.uid,
+          comment: e.comment,
+          keys: e.keys,
+          constant: e.constant,
+          enabled: e.enabled,
+          order: e.order,
+        })),
         hasFrontendHtml: Boolean(
           c.regexScripts?.some((r) => !r.disabled && isHtmlBeautifyRegex(r.replaceString)),
         ),
         hasHelperScripts: Boolean(c.tavernHelperScripts?.some((s) => s.enabled)),
-        regexScripts: isActiveCard
-          ? (c.regexScripts ?? []).map((r, idx) => ({
-              index: idx,
-              scriptName: r.scriptName,
-              disabled: r.disabled,
-              placement: r.placement,
-              markdownOnly: Boolean(r.markdownOnly),
-              promptOnly: Boolean(r.promptOnly),
-              minDepth: r.minDepth ?? null,
-              maxDepth: r.maxDepth ?? null,
-            }))
-          : undefined,
-        helperScripts: isActiveCard
-          ? (c.tavernHelperScripts ?? []).map((s, idx) => ({
-              index: idx,
-              name: s.name,
-              enabled: s.enabled,
-              charLength: s.content.length,
-            }))
-          : undefined,
+        regexScripts: (c.regexScripts ?? []).map((r, idx) => ({
+          index: idx,
+          scriptName: r.scriptName,
+          disabled: r.disabled,
+          placement: r.placement,
+          markdownOnly: Boolean(r.markdownOnly),
+          promptOnly: Boolean(r.promptOnly),
+          minDepth: r.minDepth ?? null,
+          maxDepth: r.maxDepth ?? null,
+        })),
+        helperScripts: (c.tavernHelperScripts ?? []).map((s, idx) => ({
+          index: idx,
+          name: s.name,
+          enabled: s.enabled,
+          charLength: s.content.length,
+        })),
         importedAt: c.importedAt,
       };
     }),
@@ -696,6 +790,7 @@ function buildBootstrapPayload(opts?: {
           ...slimTurn
         }) => slimTurn,
       ),
+    pendingSwipe: opts?.slimForPanelOpen ? undefined : storyLog.pendingSwipe(storyKey, storyTurns),
     chatSlots,
     activeChatSlot,
     characterMatrix: directorStateForBootstrap?.characterMatrix ?? [],
@@ -4390,7 +4485,7 @@ registerAppAction(
   'story_app_import_card',
   {
     title: 'Import Character Card',
-    description: 'Import a Character Card PNG or JSON character card (supports direct JSON, base64, or chunked uploadId).',
+    description: 'Import or in-place replace a Character Card PNG or JSON character card (supports direct JSON, base64, or chunked uploadId).',
     inputSchema: {
       filename: z.string(),
       contentBase64: z.string().optional(),
@@ -4399,11 +4494,18 @@ registerAppAction(
       avatarDataUrl: z.string().optional(),
       isPng: z.boolean().optional(),
       setActive: z.boolean().optional(),
+      replaceCardId: z.string().optional(),
       conversationId: z.string().optional(),
     },
     _meta: APP_ONLY_META,
   },
-  async ({ filename, contentBase64, jsonText, uploadId, avatarDataUrl, isPng, setActive, conversationId }) => {
+  async ({ filename, contentBase64, jsonText, uploadId, avatarDataUrl, isPng, setActive, replaceCardId, conversationId }) => {
+    const trimmedReplaceId = replaceCardId?.trim();
+    const existingCard = trimmedReplaceId ? storage.getCard(trimmedReplaceId) : null;
+    if (trimmedReplaceId && !existingCard) {
+      throw new Error(`Character card not found: ${trimmedReplaceId}`);
+    }
+
     const fallbackName = filename.replace(/\.(png|json)$/i, '');
     let card: CharacterCard;
     if (uploadId || jsonText !== undefined) {
@@ -4420,8 +4522,29 @@ registerAppAction(
     } else {
       throw new Error('Missing card payload (expected jsonText, uploadId, or contentBase64)');
     }
+
+    if (existingCard) {
+      card = mergeReplacedCharacterCard(existingCard, card);
+    }
+
     storage.saveCard(card);
-    if (setActive !== false) {
+    if (existingCard) {
+      const cfg = storage.getConfig();
+      const convId = (conversationId ?? '').trim();
+      const activeCtx = storage.resolveActiveContext(convId || undefined, cfg);
+      if (cfg.activeCardId === card.id) {
+        const shared = storage.getSession(DEFAULT_SESSION_ID);
+        clearAllLeases(shared);
+        storage.saveSession(shared);
+        syncSessionToStoryKey(cfg, getActiveStoryKey(cfg));
+      }
+      if (convId && convId !== DEFAULT_SESSION_ID && activeCtx.cardId === card.id) {
+        const winSession = storage.getSession(convId);
+        clearAllLeases(winSession);
+        storage.saveSession(winSession);
+        syncSessionToStoryKey(cfg, resolveStoryKey(card.id, activeCtx.slotId), convId);
+      }
+    } else if (setActive !== false) {
       const convId = (conversationId ?? '').trim();
       if (convId && convId !== DEFAULT_SESSION_ID) {
         const binding = storage.setWindowBinding(convId, { cardId: card.id });
@@ -4436,7 +4559,7 @@ registerAppAction(
       }
     }
     return {
-      content: [{ type: 'text', text: `Imported card ${card.name}` }],
+      content: [{ type: 'text', text: existingCard ? `Updated card ${card.name}` : `Imported card ${card.name}` }],
       structuredContent: buildBootstrapPayload({ conversationId }),
     };
   },
@@ -4752,6 +4875,7 @@ registerAppAction(
       proseFontSize: z.number().min(12).max(22).optional(),
       proseLineHeight: z.number().min(1.4).max(2.2).optional(),
       maxReadingWidth: z.number().min(0).max(1400).optional(),
+      scrollToReplyStart: z.boolean().optional(),
       enableRegexBeautify: z.boolean().optional(),
       unknownTagMode: z.enum(['fold', 'keep', 'hide']).optional(),
       authorsNote: z.string().optional(),
@@ -5578,6 +5702,86 @@ registerAppAction(
   },
 );
 
+function isSessionBusyForHistoryMutation(conversationId?: string): boolean {
+  const config = storage.getConfig();
+  const targetConvId = resolvePanelConversationId(conversationId) || DEFAULT_SESSION_ID;
+  const activeCtx = storage.resolveActiveContext(targetConvId, config);
+  const targetSessionId =
+    activeCtx.isWindowBound && targetConvId !== DEFAULT_SESSION_ID ? targetConvId : DEFAULT_SESSION_ID;
+  const session = storage.getSession(targetSessionId);
+  const now = Date.now();
+  const hasFreshStaged =
+    Boolean(session.stagedSidePaneInput) &&
+    (!session.stagedSidePaneInputAt || now - session.stagedSidePaneInputAt < 300_000);
+  const hasFreshPending =
+    Boolean(session.pendingDirectorInput) &&
+    (!session.pendingDirectorInputAt || now - session.pendingDirectorInputAt < 300_000);
+  const isTurnRunning =
+    Boolean(session.directorTurnState && session.directorTurnState !== 'idle') &&
+    (!session.pendingDirectorInputAt || now - session.pendingDirectorInputAt < 300_000);
+  return Boolean(hasFreshStaged || hasFreshPending || isTurnRunning || session.autoRun?.status === 'running');
+}
+
+function resetSessionTurnHandoffAfterMutation(conversationId?: string): void {
+  const config = storage.getConfig();
+  const targetConvId = resolvePanelConversationId(conversationId) || DEFAULT_SESSION_ID;
+  const activeCtx = storage.resolveActiveContext(targetConvId, config);
+  const targetSessionId =
+    activeCtx.isWindowBound && targetConvId !== DEFAULT_SESSION_ID ? targetConvId : DEFAULT_SESSION_ID;
+  const session = storage.getSession(targetSessionId);
+  clearAllLeases(session);
+  session.directorTurnState = 'idle';
+  session.stagedSidePaneInput = undefined;
+  session.stagedSidePaneInputAt = undefined;
+  session.pendingDirectorInput = undefined;
+  session.pendingDirectorInputAt = undefined;
+  session.pendingDirectorScriptPrompts = undefined;
+  storage.saveSession(session);
+}
+
+registerAppAction(
+  'story_app_swipe_reply',
+  {
+    title: 'Select or regenerate the latest reply',
+    inputSchema: {
+      cardId: z.string(),
+      chatSlot: z.string(),
+      turnId: z.string().nullable(),
+      direction: z.enum(['left', 'right', 'restore']),
+      restoreId: z.string().optional(),
+      conversationId: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ cardId, chatSlot, turnId, direction, restoreId, conversationId }) => {
+    const config = storage.getConfig();
+    const activeCtx = storage.resolveActiveContext(conversationId, config);
+    const activeSlot = activeCtx.slotId || 'default';
+    if (
+      !cardId ||
+      activeCtx.cardId !== cardId ||
+      activeSlot !== chatSlot ||
+      isSessionBusyForHistoryMutation(conversationId)
+    ) {
+      throw new Error('当前存档已切换或正在生成，请稍后刷新');
+    }
+    const activeCard = storage.getCard(cardId);
+    const storyKey = getActiveStoryKey(config, conversationId);
+    const before = storyLog.readTurns(storyKey);
+    const swipe = storyLog.swipeReply(storyKey, turnId, direction, restoreId);
+    if (swipe.changed) {
+      const remaining = storyLog.readTurns(storyKey);
+      rollbackStoryDirectorForTurns(storyKey, before.length, remaining, activeCard);
+      syncSessionToStoryKey(config, storyKey, conversationId);
+      resetSessionTurnHandoffAfterMutation(conversationId);
+    }
+    return {
+      content: [],
+      structuredContent: { ...buildBootstrapPayload({ conversationId }), swipe },
+    };
+  },
+);
+
 registerAppAction(
   'story_app_rollback_turn',
   {
@@ -5587,21 +5791,44 @@ registerAppAction(
     inputSchema: {
       turnId: z.string(),
       inclusive: z.boolean(),
+      expected: z
+        .object({
+          cardId: z.string(),
+          chatSlot: z.string(),
+          lastTurnId: z.string(),
+          userMessage: z.string(),
+        })
+        .optional(),
       conversationId: z.string().optional(),
     },
     _meta: APP_ONLY_META,
   },
-  async ({ turnId, inclusive, conversationId }) => {
+  async ({ turnId, inclusive, expected, conversationId }) => {
     const config = storage.getConfig();
     const activeCtx = storage.resolveActiveContext(conversationId, config);
     const activeCard = activeCtx.cardId ? storage.getCard(activeCtx.cardId) : null;
     const storyKey = getActiveStoryKey(config, conversationId);
-    const prevFloorCount = storyLog.countTurns(storyKey);
+    const beforeRollback = storyLog.readTurns(storyKey);
+    if (expected) {
+      const target = beforeRollback.find((t) => t.turnId === turnId);
+      const activeSlot = activeCtx.slotId || 'default';
+      if (
+        activeCtx.cardId !== expected.cardId ||
+        activeSlot !== expected.chatSlot ||
+        !target ||
+        (target.userMessage ?? '') !== expected.userMessage ||
+        beforeRollback.at(-1)?.turnId !== expected.lastTurnId ||
+        isSessionBusyForHistoryMutation(conversationId)
+      ) {
+        throw new Error('存档已变化或正在生成，请刷新后再修改发言。');
+      }
+    }
     const remaining = storyLog.rollbackToTurn(storyKey, turnId, inclusive);
-    rollbackStoryDirectorForTurns(storyKey, prevFloorCount, remaining, activeCard);
+    rollbackStoryDirectorForTurns(storyKey, beforeRollback.length, remaining, activeCard);
 
     // Restore MVU stat_data (including alternate greeting index), live state, and latestOptions atomically
     syncSessionToStoryKey(config, storyKey, conversationId);
+    resetSessionTurnHandoffAfterMutation(conversationId);
 
     return {
       content: [{ type: 'text', text: 'story and stat_data rolled back' }],

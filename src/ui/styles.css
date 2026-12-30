@@ -111,6 +111,18 @@ body {
   white-space: pre-wrap;
 }
 
+.editable-player-message {
+  position: relative;
+  padding-right: 42px;
+  overflow-wrap: anywhere;
+}
+
+.editable-player-message > .pencil-btn {
+  position: absolute;
+  right: 12px;
+  bottom: 8px;
+}
+
 .floor-actions {
   display: flex;
   align-items: center;
@@ -938,6 +950,24 @@ body {
 }
 .character-library-actions { display: flex; gap: 4px; }
 .character-library-actions .btn { white-space: nowrap; padding-inline: 6px; }
+.character-library-replace-confirm {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px 8px;
+  margin-top: 2px;
+  border-top: 1px dashed var(--ink-border);
+  background: var(--ink-surface-2);
+  border-radius: 2px;
+  font-size: 11px;
+  line-height: 1.45;
+}
+.character-library-replace-actions {
+  display: flex;
+  gap: 6px;
+  justify-content: flex-end;
+}
 .character-library-empty { padding: 10px 0; }
 .character-library-tabs, .character-library-favorite-error {
   display: flex;

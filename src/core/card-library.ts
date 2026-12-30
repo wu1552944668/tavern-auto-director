@@ -17,6 +17,42 @@ export interface CardLibraryEntry {
   importedAt?: string;
 }
 
+export interface ReplaceableCharacterCard {
+  id: string;
+  importedAt: string;
+  avatar?: string;
+  avatarDataUrl?: string;
+  lockLorebooks?: boolean;
+  boundLorebookIds?: string[];
+}
+
+/**
+ * In-place character card replacement (aligned with SillyTavern's `preserved_name` import flow):
+ * keeps the original card `id` and `importedAt` so all chats, multi-slot saves, MVU history,
+ * favorites, and dynamic archives remain intact, while preserving the old portrait when updating
+ * from an imageless JSON card.
+ */
+export function mergeReplacedCharacterCard<T extends ReplaceableCharacterCard>(existing: T, incoming: T): T {
+  const hasIncomingPortrait = Boolean(incoming.avatarDataUrl);
+  return {
+    ...incoming,
+    id: existing.id,
+    importedAt: existing.importedAt,
+    ...(hasIncomingPortrait
+      ? { avatarDataUrl: incoming.avatarDataUrl, ...(incoming.avatar !== undefined ? { avatar: incoming.avatar } : {}) }
+      : {
+          ...(existing.avatarDataUrl !== undefined ? { avatarDataUrl: existing.avatarDataUrl } : {}),
+          ...((incoming.avatar ?? existing.avatar) !== undefined ? { avatar: incoming.avatar ?? existing.avatar } : {}),
+        }),
+    ...(existing.lockLorebooks !== undefined && incoming.lockLorebooks === undefined
+      ? { lockLorebooks: existing.lockLorebooks }
+      : {}),
+    ...(existing.boundLorebookIds !== undefined && incoming.boundLorebookIds === undefined
+      ? { boundLorebookIds: existing.boundLorebookIds }
+      : {}),
+  };
+}
+
 function normalizeSearchText(value: string) {
   return value.normalize('NFKC').toLowerCase();
 }

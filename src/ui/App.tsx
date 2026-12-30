@@ -1,5 +1,6 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { App } from '@modelcontextprotocol/ext-apps';
+import { readerArrowAction } from './reader-arrows';
 import { z as zod4 } from 'zod4';
 import * as lodash from 'lodash-es';
 import type {
@@ -244,6 +245,7 @@ interface TavernConfig {
   proseFontSize?: number;
   proseLineHeight?: number;
   maxReadingWidth?: number;
+  scrollToReplyStart?: boolean;
   enableRegexBeautify?: boolean;
   unknownTagMode?: 'fold' | 'keep' | 'hide';
   authorsNote?: string;
@@ -307,6 +309,8 @@ const DIRECTOR_TONE_PRESETS = [
 ];
 
 interface BootstrapData {
+  pendingSwipe?: string;
+  swipe?: { changed: boolean; prompt?: string; index?: number; count?: number };
   config: TavernConfig;
   boundConversationId?: string | null;
   activeStoryKey?: string;
@@ -350,6 +354,7 @@ export function AppView() {
   const windowConvIdRef = useRef<string | null>(null);
   const [windowConvId, setWindowConvId] = useState<string | null>(null);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
+  const latestReplyRef = useRef<HTMLDivElement | null>(null);
   const chatStreamRef = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const composerTextRef = useRef<string>('');
@@ -359,7 +364,20 @@ export function AppView() {
   const [presetSearch, setPresetSearch] = useState('');
   const [collapsedSections, setCollapsedSections] = useState<Record<string, boolean>>({});
   const [canMessage, setCanMessage] = useState(false);
-  const [editingTurnId, setEditingTurnId] = useState<string | null>(null);
+  const [editingNarrativeId, setEditingTurnId] = useState<string | null>(null);
+  const [playerEdit, setPlayerEdit] = useState<{
+    turnId: string;
+    original: string;
+    text: string;
+    lastTurnId: string;
+    confirm: boolean;
+  } | null>(null);
+  const editingTurnId = playerEdit?.turnId ?? editingNarrativeId;
+  const playerEditor = useRef<HTMLDivElement | null>(null);
+  const replayLock = useRef(false);
+  const confirmedReplay = useRef<{ scope: string; parent?: string; text: string } | null>(null);
+  const swiping = useRef(false);
+  const [rollingBack, setRollingBack] = useState<boolean>(false);
   const [editingDirectiveTurnId, setEditingDirectiveTurnId] = useState<string | null>(null);
   const [directiveDraft, setDirectiveDraft] = useState<string>('');
   const [editingDraft, setEditingDraft] = useState<string>('');
@@ -377,6 +395,7 @@ export function AppView() {
   const [scriptErrors, setScriptErrors] = useState<Array<{ scriptName: string; message: string; at: string }>>([]);
   const [jumpingGreeting, setJumpingGreeting] = useState<boolean>(false);
   const [jumpGreetingInput, setJumpGreetingInput] = useState<string>('');
+  const [cardAvatarRefresh, setCardAvatarRefresh] = useState<number>(0);
   const [showPresetRegexList, setShowPresetRegexList] = useState<boolean>(false);
   const [showPresetHelperList, setShowPresetHelperList] = useState<boolean>(false);
   const [showCardRegexList, setShowCardRegexList] = useState<boolean>(false);
@@ -627,6 +646,7 @@ export function AppView() {
 
   // Reset transient editing & pagination state whenever active card or playthrough slot switches
   useEffect(() => {
+    setPlayerEdit(null);
     setEditingTurnId(null);
     setEditingOpening(false);
     setEditingSummaryTurnId(null);
@@ -657,12 +677,70 @@ export function AppView() {
     setEditingTurnId(null);
   }, [data?.config.activeCardId, data?.activeChatSlot]);
 
-  // Auto-scroll to bottom when new turns arrive or user sends a message
-  useEffect(() => {
-    if (tab === 'chat') {
-      chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  // Auto-scroll: jump immediately on initial load / tab switch / save switch so off-screen lazy iframes
+  // above the viewport are never swept by smooth scrolling; optionally align newly generated replies to line 1.
+  const prevChatScrollRef = useRef<{
+    scope: string;
+    turnId?: string;
+    index: number;
+    waiting: boolean;
+    pendingSwipe?: string;
+  } | null>(null);
+  const scrollScope =
+    tab === 'chat' && data ? `${data.config.activeCardId ?? 'default'}::${data.activeChatSlot || 'default'}` : null;
+  const latestTurnForScroll = data?.storyTurns?.at(-1);
+  const scrollTurnId = latestTurnForScroll?.turnId;
+  const scrollTurnIndex = latestTurnForScroll?.index ?? 0;
+  const scrollPendingSwipe = data?.pendingSwipe;
+  const scrollFromStart = Boolean(data?.config.scrollToReplyStart);
+  const scrollWaiting = Boolean(pendingSend);
+
+  useLayoutEffect(() => {
+    const prev = prevChatScrollRef.current;
+    prevChatScrollRef.current = scrollScope
+      ? {
+          scope: scrollScope,
+          turnId: scrollTurnId,
+          index: scrollTurnIndex,
+          waiting: scrollWaiting,
+          pendingSwipe: scrollPendingSwipe,
+        }
+      : null;
+    if (!scrollScope) return;
+    if (!prev || scrollScope !== prev.scope) {
+      chatEndRef.current?.scrollIntoView({ behavior: 'auto' });
+      return;
     }
-  }, [data?.storyTurns?.[data.storyTurns.length - 1]?.turnId, pendingSend, tab]);
+    if (scrollTurnId === prev.turnId && !(scrollWaiting && !prev.waiting)) return;
+
+    const isNewReply =
+      !scrollWaiting &&
+      scrollTurnIndex > prev.index &&
+      scrollTurnId !== prev.pendingSwipe;
+    const end = chatEndRef.current;
+    const stream = end?.parentElement;
+    const paper = latestReplyRef.current;
+    if (!scrollFromStart || !isNewReply || !end || !stream || !paper) {
+      end?.scrollIntoView({ behavior: 'smooth' });
+      return;
+    }
+
+    const fitSpace = () => {
+      const body = paper.querySelector<HTMLElement>(':scope > .floor-segments');
+      const space = body ? stream.clientHeight - body.offsetHeight : 0;
+      end.style.flex = space > 0 ? `0 0 ${space}px` : '';
+      return body;
+    };
+    fitSpace()?.scrollIntoView({ block: 'start', behavior: 'instant' as ScrollBehavior });
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(fitSpace);
+    observer.observe(stream);
+    observer.observe(paper);
+    return () => {
+      observer.disconnect();
+      end.style.flex = '';
+    };
+  }, [scrollScope, scrollTurnId, scrollTurnIndex, scrollPendingSwipe, scrollWaiting, scrollFromStart]);
 
   // Lightweight auto-poll ONLY while waiting for a reply (tracks latest turnId so >50 turns never stalls)
   useEffect(() => {
@@ -853,7 +931,11 @@ export function AppView() {
     await callTool('story_app_bootstrap', {});
   }
 
-  async function callTool(name: string, args: Record<string, unknown>): Promise<BootstrapData | undefined> {
+  async function callTool(
+    name: string,
+    args: Record<string, unknown>,
+    opts?: { throwOnError?: boolean },
+  ): Promise<BootstrapData | undefined> {
     const app = appRef.current;
     if (!app) return undefined;
     const caps = app.getHostCapabilities();
@@ -875,6 +957,9 @@ export function AppView() {
             .filter(Boolean)
             .join(' ') || '未知工具错误';
         setStatusMsg(`操作失败: ${errText}`);
+        if (opts?.throwOnError) {
+          throw new Error(errText);
+        }
         return undefined;
       }
       const sc = res?.structuredContent as BootstrapData | undefined;
@@ -887,6 +972,9 @@ export function AppView() {
       return sc;
     } catch (err) {
       setStatusMsg(`操作失败: ${String(err)}`);
+      if (opts?.throwOnError) {
+        throw err;
+      }
       return undefined;
     }
   }
@@ -935,12 +1023,24 @@ export function AppView() {
     ((rawText: string, opts?: { source?: 'im' | 'ui' | 'chat'; imTarget?: ImTargetRef }) => Promise<void>) | null
   >(null);
 
+  function restoreSwipe(base: BootstrapData | null | undefined) {
+    if (!base?.pendingSwipe || !base.config.activeCardId) return undefined;
+    return callTool('story_app_swipe_reply', {
+      cardId: base.config.activeCardId,
+      chatSlot: base.activeChatSlot || 'default',
+      turnId: base.storyTurns.at(-1)?.turnId ?? null,
+      direction: 'restore',
+      restoreId: base.pendingSwipe,
+    });
+  }
+
   async function sendTextToChat(
     rawText: string,
     opts?: { source?: 'im' | 'ui' | 'chat'; imTarget?: ImTargetRef },
+    swipeBase?: BootstrapData,
   ) {
     const text = rawText.trim();
-    if (!text || sendingRef.current) return;
+    if (!text || sendingRef.current || pendingSend || (swiping.current && !swipeBase)) return;
     const app = appRef.current;
     if (!app || !canMessage) {
       setStatusMsg('左侧尚未建立对话：请先在左侧发送第一句，再重开或刷新此面板以启用直聊。');
@@ -951,7 +1051,10 @@ export function AppView() {
     const useStateless = !useDirector && Boolean(data?.config.statelessPerTurn);
     composerTextRef.current = '';
     setComposerText('');
-    const currentTurns = data?.storyTurns ?? [];
+    if (composerRef.current) {
+      composerRef.current.value = '';
+    }
+    const currentTurns = swipeBase?.storyTurns ?? data?.storyTurns ?? [];
     pendingBaseLastTurnIdRef.current = currentTurns[currentTurns.length - 1]?.turnId ?? null;
     setPendingSend(text);
     setStatusMsg(
@@ -993,19 +1096,26 @@ export function AppView() {
             role: 'user' as const,
             content: [{ type: 'text' as const, text: outboundText }],
           };
-      await app.sendMessage(payload);
+      const delivery = await app.sendMessage(payload);
+      if (delivery && typeof delivery === 'object' && 'isError' in delivery && delivery.isError) {
+        throw new Error('宿主未接收消息');
+      }
     } catch (err) {
       setPendingSend(null);
-      composerTextRef.current = text;
-      setComposerText(text);
-      setStatusMsg(`发送失败: ${String(err)}`);
+      const restored = swipeBase && (await restoreSwipe(swipeBase));
+      if (!restored) {
+        composerTextRef.current = text;
+        setComposerText(text);
+      }
+      const errText = err instanceof Error ? err.message : String(err);
+      setStatusMsg(restored ? `发送失败，已恢复原回复（${errText}）` : `发送失败: ${errText}`);
     } finally {
       sendingRef.current = false;
     }
   }
 
   sendTextToChatRef.current = sendTextToChat;
-  imPendingRef.current = Boolean(pendingSend);
+  imPendingRef.current = Boolean(pendingSend || playerEdit);
 
   const imEnabled = Boolean(data?.config.imBridge?.enabled);
   const imInboundMode = data?.config.imBridge?.inboundMode ?? 'auto';
@@ -1143,6 +1253,40 @@ export function AppView() {
       await importCardFiles(list);
     } finally {
       e.target.value = '';
+    }
+  }
+
+  async function handleCardReplace(id: string, name: string, file: File) {
+    setStatusMsg(`正在解析新卡 ${file.name} 以更新「${name}」...`);
+    try {
+      const isPng = file.name.toLowerCase().endsWith('.png');
+      let jsonText: string;
+      let avatarDataUrl: string | undefined;
+      if (isPng) {
+        const unpacked = await unpackCharacterCardPng(file);
+        jsonText = unpacked.jsonText;
+        avatarDataUrl = unpacked.avatarDataUrl;
+      } else {
+        jsonText = await file.text();
+        JSON.parse(jsonText);
+      }
+      const staged = await stageUploadText(jsonText, `角色卡 ${file.name}`);
+      if (!staged) return;
+      setStatusMsg(`正在更新角色卡「${name}」...`);
+      const ok = await callTool('story_app_import_card', {
+        filename: file.name,
+        ...staged,
+        avatarDataUrl,
+        isPng: false,
+        setActive: false,
+        replaceCardId: id,
+      });
+      if (ok) {
+        setCardAvatarRefresh((rev) => rev + 1);
+        setStatusMsg(`已更新角色卡「${name}」（原聊天记录、存档与收藏已完整保留）`);
+      }
+    } catch (err) {
+      setStatusMsg(`更新角色卡「${name}」失败: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 
@@ -1992,6 +2136,219 @@ export function AppView() {
     return groups;
   }, [activePreset, presetSearch]);
 
+  const cardKey = data?.config.activeCardId ?? '';
+  const slotKey = data?.activeChatSlot || 'default';
+  const proxyScope = `${cardKey}::${slotKey}`;
+
+  async function prepareReplay(turn: StoryTurnItem | undefined) {
+    if (!turn || rollingBack || pendingSend || sendingRef.current || swiping.current) return;
+    // Card widgets can write directly into #send_textarea even before/during rollback; preserve any unsent draft!
+    const syncDraft = () => {
+      const input = composerRef.current?.value;
+      if (input?.trim() && input !== composerTextRef.current) {
+        composerTextRef.current = input;
+        setComposerText(input);
+      }
+      return composerTextRef.current.trim();
+    };
+    if (syncDraft()) {
+      setStatusMsg('底部输入框已有草稿，未撤回楼层。请先保存或清空草稿后再重Roll。');
+      return;
+    }
+    setRollingBack(true);
+    try {
+      const ok = await callTool('story_app_rollback_turn', {
+        turnId: turn.turnId,
+        inclusive: false,
+      });
+      const draft = syncDraft();
+      if (!ok) return;
+      if (draft) {
+        setStatusMsg(`已撤回第 #${turn.index} 楼，保留了新草稿，未填回原指令。`);
+        return;
+      }
+      const prompt = turn.userMessage ?? '';
+      composerTextRef.current = prompt;
+      setComposerText(prompt);
+      if (prompt.trim()) {
+        setStatusMsg(`已撤回第 #${turn.index} 楼并将原指令填回输入框，可修改后按 Enter 重发`);
+      } else {
+        setStatusMsg(`已撤回第 #${turn.index} 楼，请在下方输入新指令`);
+      }
+    } finally {
+      setRollingBack(false);
+    }
+  }
+
+  // Consume confirmed inline player edit once rolled-back history is settled
+  useEffect(() => {
+    const replay = confirmedReplay.current;
+    if (!replay || rollingBack || playerEdit) return;
+    confirmedReplay.current = null;
+    replayLock.current = false;
+    if (
+      proxyScope !== replay.scope ||
+      data?.storyTurns.at(-1)?.turnId !== replay.parent ||
+      !appRef.current ||
+      !canMessage ||
+      sendingRef.current ||
+      pendingSend ||
+      composerTextRef.current.trim()
+    ) {
+      if (proxyScope === replay.scope && !composerTextRef.current.trim()) {
+        composerTextRef.current = replay.text;
+        setComposerText(replay.text);
+      }
+      setStatusMsg('当前存档或连接已变化，请核对楼层。未自动重发（草稿已回填）。');
+      return;
+    }
+    void sendTextToChatRef.current?.(replay.text);
+  }, [rollingBack, playerEdit, proxyScope, data, canMessage, pendingSend]);
+
+  useEffect(() => {
+    if (!playerEdit || tab !== 'chat' || replayLock.current) return;
+    if (!playerEditor.current) setPlayerEdit(null);
+    else playerEditor.current.scrollIntoView({ block: 'nearest' });
+  }, [tab, playerEdit?.turnId, playerEdit?.confirm, data?.storyTurns, data?.config.visibleFloorLimit]);
+
+  async function submitPlayerEdit(turn: StoryTurnItem, later: number) {
+    if (
+      !playerEdit ||
+      playerEdit.turnId !== turn.turnId ||
+      !data ||
+      !canMessage ||
+      !appRef.current ||
+      pendingSend ||
+      sendingRef.current ||
+      rollingBack ||
+      replayLock.current ||
+      composerTextRef.current.trim()
+    ) {
+      return;
+    }
+    const text = playerEdit.text.trim();
+    if (!text) return;
+    if (later > 0 && !playerEdit.confirm) {
+      setPlayerEdit({ ...playerEdit, confirm: true });
+      return;
+    }
+    replayLock.current = true;
+    setRollingBack(true);
+    try {
+      const next = await callTool(
+        'story_app_rollback_turn',
+        {
+          turnId: turn.turnId,
+          inclusive: false,
+          expected: {
+            cardId: cardKey,
+            chatSlot: slotKey,
+            lastTurnId: playerEdit.lastTurnId,
+            userMessage: playerEdit.original,
+          },
+        },
+        { throwOnError: true },
+      );
+      const parent = next?.storyTurns?.at(-1);
+      if (
+        !next?.storyTurns ||
+        next.config.activeCardId !== cardKey ||
+        (next.activeChatSlot || 'default') !== slotKey ||
+        (parent?.index ?? 0) !== turn.index - 1
+      ) {
+        throw new Error('存档或楼层与预期不一致');
+      }
+      confirmedReplay.current = { scope: proxyScope, parent: parent?.turnId, text };
+      setPlayerEdit(null);
+    } catch (error) {
+      setStatusMsg('未重发，请先复制草稿并核对存档。' + (error instanceof Error ? error.message : String(error)));
+    } finally {
+      if (!confirmedReplay.current) replayLock.current = false;
+      setRollingBack(false);
+    }
+  }
+
+  const allGreetings = activeCard?.allGreetings?.length
+    ? activeCard.allGreetings
+    : [activeCard?.firstMessage ?? ''];
+  const gIdx = Math.max(0, Math.min(allGreetings.length - 1, activeCard?.activeGreetingIndex ?? 0));
+  const currentOpening = allGreetings[gIdx] || activeCard?.firstMessage || '';
+  const selectingGreeting = useRef(false);
+
+  async function selectGreeting(targetIdx: number) {
+    if (!activeCard || selectingGreeting.current) return;
+    const wrapped = ((targetIdx % allGreetings.length) + allGreetings.length) % allGreetings.length;
+    selectingGreeting.current = true;
+    setJumpingGreeting(false);
+    setEditingOpening(false);
+    try {
+      const ok = await callTool('story_app_select_greeting', { index: wrapped });
+      if (ok) {
+        setStatusMsg(`已切换至第 ${wrapped + 1}/${allGreetings.length} 个开场白`);
+      }
+    } finally {
+      selectingGreeting.current = false;
+    }
+  }
+
+  async function swipeReply(direction: -1 | 1) {
+    if (!data || !cardKey || swiping.current || pendingSend || sendingRef.current) return;
+    swiping.current = true;
+    setRollingBack(true);
+    try {
+      if (data.pendingSwipe) {
+        if (await restoreSwipe(data)) setStatusMsg('已恢复原回复');
+        return;
+      }
+      const result = await callTool('story_app_swipe_reply', {
+        cardId: cardKey,
+        chatSlot: slotKey,
+        turnId: data.storyTurns.at(-1)?.turnId ?? null,
+        direction: direction === -1 ? 'left' : 'right',
+      });
+      if (!result?.swipe?.changed) return;
+      if (result.swipe.prompt) {
+        await sendTextToChat(result.swipe.prompt, undefined, result);
+      } else {
+        setStatusMsg(`已切换至第 ${(result.swipe.index ?? 0) + 1}/${result.swipe.count} 条回复候选`);
+      }
+    } finally {
+      swiping.current = false;
+      setRollingBack(false);
+    }
+  }
+
+  useEffect(() => {
+    if (
+      tab !== 'chat' ||
+      !data ||
+      !activeCard ||
+      !canMessage ||
+      pendingSend ||
+      rollingBack ||
+      editingOpening ||
+      editingTurnId ||
+      jumpingGreeting
+    ) {
+      return;
+    }
+    const latest = data.storyTurns.at(-1);
+    const restore = data.pendingSwipe;
+    const canCycle = Boolean(currentOpening) && data.storyTurns.length === 0 && allGreetings.length > 1;
+    function onKeyDown(event: KeyboardEvent) {
+      if (sendingRef.current || swiping.current || selectingGreeting.current || composerTextRef.current) return;
+      const direction = readerArrowAction(event, composerRef.current);
+      if (!direction) return;
+      if (restore && direction !== -1) return;
+      if (!restore && (latest ? false : !canCycle)) return;
+      event.preventDefault();
+      if (latest || restore) void swipeReply(direction);
+      else void selectGreeting(gIdx + direction);
+    }
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  });
+
   if (!data) {
     return (
       <div className="app-shell">
@@ -2220,19 +2577,7 @@ export function AppView() {
               </button>
             )}
 
-            {hiddenTurnsCount === 0 && activeCard && (activeCard.allGreetings?.[activeCard.activeGreetingIndex ?? 0] || activeCard.firstMessage) && (() => {
-              const allGreetings = activeCard.allGreetings && activeCard.allGreetings.length > 0
-                ? activeCard.allGreetings
-                : [activeCard.firstMessage];
-              const gIdx = Math.max(0, Math.min(allGreetings.length - 1, activeCard.activeGreetingIndex ?? 0));
-              const currentOpening = allGreetings[gIdx] || activeCard.firstMessage;
-              const selectGreeting = async (targetIdx: number) => {
-                const wrapped = ((targetIdx % allGreetings.length) + allGreetings.length) % allGreetings.length;
-                setJumpingGreeting(false);
-                setEditingOpening(false);
-                await callTool('story_app_select_greeting', { index: wrapped });
-                setStatusMsg(`已切换至第 ${wrapped + 1}/${allGreetings.length} 个开场白`);
-              };
+            {hiddenTurnsCount === 0 && activeCard && currentOpening && (() => {
               return (
                 <div
                   id="story-floor-0"
@@ -2403,18 +2748,103 @@ export function AppView() {
             })()}
 
             {visibleStoryTurns.map((t, idx, arr) => {
-              const isEditing = editingTurnId === t.turnId;
+              const isEditing = editingNarrativeId === t.turnId;
+              const editingPlayer = playerEdit?.turnId === t.turnId;
+              const later = arr.length - idx - 1;
               const depth = arr.length - 1 - idx;
+              const userDisplayName = data.config.userName || 'User';
+              const userText = t.userMessage ?? '';
               return (
                 <React.Fragment key={t.turnId}>
-                  {t.userMessage && (
-                    <div className="user-bubble">
-                      <span className="muted">{data.config.userName || 'User'}：</span>
-                      {t.userMessage}
-                    </div>
-                  )}
+                  {t.userMessage &&
+                    (editingPlayer && playerEdit ? (
+                      <div className="user-bubble" ref={playerEditor}>
+                        <div className="muted">
+                          {userDisplayName} · 第 #{t.index} 楼
+                        </div>
+                        <textarea
+                          className="textarea"
+                          aria-label="我的发言"
+                          autoFocus
+                          rows={4}
+                          value={playerEdit.text}
+                          disabled={rollingBack}
+                          onChange={(e) => setPlayerEdit({ ...playerEdit, text: e.target.value, confirm: false })}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Escape' && !e.nativeEvent.isComposing) setPlayerEdit(null);
+                          }}
+                        />
+                        {playerEdit.confirm && (
+                          <div role="alert" style={{ color: '#fcd34d', fontSize: 12 }}>
+                            ⚠️ 将撤回本楼和后续 {later} 楼，确认后立即重新生成。
+                          </div>
+                        )}
+                        <div className="row">
+                          <span className="muted">
+                            {composerText.trim()
+                              ? '请先保存或清空底部输入框草稿。'
+                              : '修改并重Roll 会撤回原回复，并用新指令重新演绎。'}
+                          </span>
+                          <div className="floor-actions floor-actions-visible">
+                            <button className="btn btn-xs" disabled={rollingBack} onClick={() => setPlayerEdit(null)}>
+                              取消
+                            </button>
+                            <button
+                              className="btn btn-xs btn-primary"
+                              disabled={
+                                !canMessage ||
+                                rollingBack ||
+                                Boolean(pendingSend) ||
+                                !playerEdit.text.trim() ||
+                                Boolean(composerText.trim())
+                              }
+                              onClick={() => void submitPlayerEdit(t, later)}
+                            >
+                              {playerEdit.confirm ? '确认重Roll' : '修改并重Roll'}
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className={canMessage ? 'user-bubble editable-player-message' : 'user-bubble'}>
+                        {canMessage && (
+                          <button
+                            className="pencil-btn"
+                            title="编辑我的发言并重Roll"
+                            aria-label="编辑我的发言"
+                            disabled={rollingBack || Boolean(pendingSend) || Boolean(editingTurnId) || editingOpening}
+                            onClick={() =>
+                              setPlayerEdit({
+                                turnId: t.turnId,
+                                original: userText,
+                                text: userText,
+                                lastTurnId: data.storyTurns.at(-1)?.turnId ?? t.turnId,
+                                confirm: false,
+                              })
+                            }
+                          >
+                            <svg
+                              width="13"
+                              height="13"
+                              viewBox="0 0 24 24"
+                              fill="none"
+                              stroke="currentColor"
+                              strokeWidth="2"
+                              strokeLinecap="round"
+                              strokeLinejoin="round"
+                            >
+                              <path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z" />
+                              <path d="m15 5 4 4" />
+                            </svg>
+                          </button>
+                        )}
+                        <span className="muted">{userDisplayName}：</span>
+                        {t.userMessage}
+                      </div>
+                    ))}
                   <div
                     id={`story-floor-${t.index}`}
+                    ref={depth === 0 ? latestReplyRef : undefined}
                     className="story-paper"
                     style={
                       highlightedFloor === t.index
@@ -2475,6 +2905,7 @@ export function AppView() {
                           <button
                             className="pencil-btn"
                             title="编辑本层正文"
+                            disabled={Boolean(playerEdit) || rollingBack}
                             onClick={() => {
                               setEditingTurnId(t.turnId);
                               setEditingDraft(t.narrative);
@@ -2555,25 +2986,24 @@ export function AppView() {
                         )}
                         <button
                           className="btn btn-xs"
+                          disabled={Boolean(playerEdit) || rollingBack}
                           onClick={async () => {
-                            await callTool('story_app_rollback_turn', {
+                            const ok = await callTool('story_app_rollback_turn', {
                               turnId: t.turnId,
                               inclusive: true,
                             });
-                            setStatusMsg(`已保留至第 #${t.index} 楼（可点分支续写或从下一章重新推演）`);
+                            if (ok) {
+                              setStatusMsg(`已保留至第 #${t.index} 楼（可点分支续写或从下一章重新推演）`);
+                            }
                           }}
                         >
                           保留至此
                         </button>
                         <button
                           className="btn btn-xs btn-danger"
-                          onClick={async () => {
-                            await callTool('story_app_rollback_turn', {
-                              turnId: t.turnId,
-                              inclusive: false,
-                            });
-                            setStatusMsg(`已删掉第 #${t.index} 楼（可点分支续写重 Roll）`);
-                          }}
+                          disabled={rollingBack || Boolean(pendingSend) || Boolean(playerEdit)}
+                          title="撤回本楼及后续楼层，并将原指令填回下方输入框（有未发草稿时自动保护不覆盖）"
+                          onClick={() => void prepareReplay(t)}
                         >
                           重Roll
                         </button>
@@ -2815,11 +3245,15 @@ export function AppView() {
                       onClick={async () => {
                         const prevText = pendingSend;
                         setPendingSend(null);
+                        await callTool('story_app_cancel_pending_turn', { stopAutoRun: true });
+                        if (data.pendingSwipe && (await restoreSwipe(data))) {
+                          setStatusMsg('已取消重 Roll，恢复原回复（如需立刻中断生成可顺手点主聊天的停止按钮）');
+                          return;
+                        }
                         if (prevText && !composerTextRef.current.trim()) {
                           composerTextRef.current = prevText;
                           setComposerText(prevText);
                         }
-                        await callTool('story_app_cancel_pending_turn', { stopAutoRun: true });
                         setStatusMsg('已取消本轮回复（写手不会写入本楼，原文已回填输入框；如需立刻中断生成可顺手点主聊天的停止按钮）');
                       }}
                     >
@@ -3504,7 +3938,7 @@ export function AppView() {
                     : '左侧尚未建立对话：请先在左侧发送第一句，再重开本面板即可启用直聊'
                 }
                 value={composerText}
-                disabled={!canMessage}
+                disabled={!canMessage || rollingBack}
                 onChange={(e) => {
                   composerTextRef.current = e.target.value;
                   setComposerText(e.target.value);
@@ -3512,14 +3946,15 @@ export function AppView() {
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                     e.preventDefault();
-                    sendTextToChat(composerTextRef.current);
+                    if (playerEdit || rollingBack) return;
+                    sendTextToChat(composerRef.current?.value ?? composerTextRef.current);
                   }
                 }}
               />
               <button
                 id="send_but"
                 className="btn btn-primary composer-send"
-                disabled={!canMessage}
+                disabled={!canMessage || Boolean(pendingSend) || Boolean(playerEdit) || rollingBack}
                 style={{ opacity: composerText.trim() ? 1 : 0.65 }}
                 onClick={() => sendTextToChat(composerRef.current?.value ?? composerTextRef.current)}
               >
@@ -3831,27 +4266,22 @@ export function AppView() {
                 >
                   📍 跳楼
                 </button>
+                {data.pendingSwipe && !pendingSend && !rollingBack && canMessage && (
+                  <button
+                    className="btn btn-xs"
+                    style={{ whiteSpace: 'nowrap', padding: '3px 7px' }}
+                    onClick={() => void swipeReply(-1)}
+                    title="恢复方向键重Roll前的原回复候选"
+                  >
+                    ← 恢复原回复
+                  </button>
+                )}
                 <button
                   className="btn btn-xs"
                   style={{ whiteSpace: 'nowrap', padding: '3px 7px' }}
-                  disabled={Boolean(pendingSend) || (data.storyTurns?.length ?? 0) === 0}
-                  onClick={async () => {
-                    const turns = data.storyTurns ?? [];
-                    const last = turns[turns.length - 1];
-                    if (!last) return;
-                    const promptToReplay = last.userMessage?.trim();
-                    await callTool('story_app_rollback_turn', {
-                      turnId: last.turnId,
-                      inclusive: false,
-                    });
-                    if (promptToReplay) {
-                      setComposerText(promptToReplay);
-                      setStatusMsg(`已撤回第 #${last.index} 楼并将原指令填回输入框，按 Enter 即可重发`);
-                    } else {
-                      setStatusMsg(`已撤回第 #${last.index} 楼，请在下方输入新指令`);
-                    }
-                  }}
-                  title="撤回最新一楼并将原指令填回输入框，方便微调后按 Enter 手动重发"
+                  disabled={rollingBack || Boolean(pendingSend) || Boolean(playerEdit) || (data.storyTurns?.length ?? 0) === 0}
+                  onClick={() => void prepareReplay(data.storyTurns.at(-1))}
+                  title="撤回最新一楼并将原指令填回输入框（输入框已有草稿时自动保护不覆盖）"
                 >
                   ↻ 重Roll
                 </button>
@@ -4010,10 +4440,12 @@ export function AppView() {
                 <CharacterCardLibrary
                   cards={data.cards}
                   activeId={data.config.activeCardId}
-                  avatarRefresh={0}
-                  activateDisabled={false}
-                  deleteDisabled={false}
+                  avatarRefresh={cardAvatarRefresh}
+                  activateDisabled={Boolean(pendingSend)}
+                  deleteDisabled={Boolean(pendingSend)}
+                  replaceDisabled={Boolean(pendingSend)}
                   onSelect={(id) => callTool('story_app_update_config', { activeCardId: id })}
+                  onReplace={(id, name, file) => void handleCardReplace(id, name, file)}
                   onDelete={(id) => callTool('story_app_delete_asset', { kind: 'card', id })}
                   requestFavorites={async (change) => {
                     const app = appRef.current;
@@ -5871,6 +6303,7 @@ export function AppView() {
                         proseFontSize: 14,
                         proseLineHeight: 1.7,
                         maxReadingWidth: 0,
+                        scrollToReplyStart: false,
                       });
                     }}
                   >
@@ -5969,6 +6402,25 @@ export function AppView() {
                     <option value={860}>书卷标准 (860px)</option>
                     <option value={1000}>书卷宽版 (1000px)</option>
                   </select>
+                </div>
+                <div className="row">
+                  <label htmlFor="reply-start" className="muted">新回复定位到正文开头</label>
+                  <label className="st-switch">
+                    <input
+                      id="reply-start"
+                      type="checkbox"
+                      checked={Boolean(data.config.scrollToReplyStart)}
+                      onChange={(e) =>
+                        callTool('story_app_update_config', {
+                          scrollToReplyStart: e.target.checked,
+                        })
+                      }
+                    />
+                    <span className="st-slider" />
+                  </label>
+                </div>
+                <div className="muted" style={{ fontSize: 11 }}>
+                  开启后，收到新回复或重 Roll 结果时自动从本楼正文首行开始阅读（短回复下方自动补齐留白）。
                 </div>
               </div>
 
