@@ -119,8 +119,13 @@ export function installPanelBridge(frame: HTMLIFrameElement) {
     'eventOnce', 'eventEmit', 'eventEmitAndWait', 'eventMakeLast', 'eventMakeFirst',
     'eventRemoveListener', 'eventClearEvent', 'eventClearListener', 'eventClearAll', 'injectPrompts',
     'uninjectPrompts', 'generate', 'generateRaw', 'formatAsTavernRegexedString', 'getWorldbookNames',
-    'getCharWorldbookNames', 'getCharLorebooks', 'getLorebookSettings', 'getTavernHelperVersion', 'getTavernVersion',
+    'getCharWorldbookNames', 'getCharLorebooks', 'getCurrentCharPrimaryLorebook', 'getLorebookSettings', 'getTavernHelperVersion', 'getTavernVersion',
+    'registerMacroLike', 'unregisterMacroLike',
     'getWorldbook', 'replaceWorldbook', 'updateWorldbookWith', 'createWorldbookEntries', 'deleteWorldbookEntries',
+    'createWorldbook', 'deleteWorldbook', 'rebindCharWorldbooks', 'createLorebook', 'deleteLorebook', 'setCurrentCharLorebooks',
+    'isCharacterTavernRegexesEnabled', 'getTavernRegexes', 'replaceTavernRegexes', 'updateTavernRegexesWith',
+    'getPresetNames', 'getLoadedPresetName', 'getPreset', 'replacePreset', 'updatePresetWith',
+    'createPreset', 'createOrReplacePreset', 'loadPreset', 'deletePreset', 'renamePreset',
     'getCurrentCharacterName', 'getCharData',
   ]) {
     if (name in host) continue;
@@ -292,6 +297,75 @@ export function normalizeSandboxMessageOps(raw: unknown): SandboxMessageOp[] {
   return out;
 }
 
+export type SandboxHelperControlOp =
+  | 'regexGet'
+  | 'regexReplace'
+  | 'worldbookCreate'
+  | 'worldbookDelete'
+  | 'worldbookRebind'
+  | 'presetGet'
+  | 'presetReplace'
+  | 'presetLoad'
+  | 'presetDelete'
+  | 'presetRename';
+
+export interface SandboxHelperControlRequest {
+  op: SandboxHelperControlOp;
+  payload: Record<string, unknown>;
+}
+
+export interface SandboxHelperControlResponse {
+  ok: boolean;
+  data?: Record<string, unknown>;
+  error?: string;
+}
+
+export type SandboxHelperControlHandler = (
+  req: SandboxHelperControlRequest,
+) => Promise<SandboxHelperControlResponse>;
+
+export function replyToHelperControl(
+  targetWindow: Window | null | undefined,
+  msg: Record<string, unknown>,
+  handler?: SandboxHelperControlHandler,
+): void {
+  const requestId = typeof msg.requestId === 'string' ? msg.requestId : '';
+  const widgetId = typeof msg.widgetId === 'string' ? msg.widgetId : '';
+  const op = typeof msg.op === 'string' ? (msg.op as SandboxHelperControlOp) : null;
+  const payload =
+    msg.payload && typeof msg.payload === 'object' && !Array.isArray(msg.payload)
+      ? (msg.payload as Record<string, unknown>)
+      : {};
+  if (!requestId || !op || !targetWindow) return;
+
+  const send = (res: SandboxHelperControlResponse) => {
+    try {
+      targetWindow.postMessage(
+        {
+          widgetId,
+          type: 'tavern:helperControlResult',
+          requestId,
+          ok: res.ok,
+          data: res.data,
+          error: res.error,
+        },
+        '*',
+      );
+    } catch {
+      // ignore closed frame
+    }
+  };
+
+  if (!handler) {
+    send({ ok: false, error: `Host does not support helper control op: ${op}` });
+    return;
+  }
+
+  void handler({ op, payload }).then(send, (err) => {
+    send({ ok: false, error: err instanceof Error ? err.message : String(err) });
+  });
+}
+
 export interface SandboxShimOptions {
   widgetId: string;
   cardId?: string;
@@ -321,6 +395,10 @@ export interface SandboxShimOptions {
   charData?: SandboxCharData;
   /** Active display regex scripts backing `formatAsTavernRegexedString()` inside the sandbox */
   regexScripts?: SandboxRegexScript[];
+  /** Available preset names for synchronous `getPresetNames()` */
+  presetNames?: string[];
+  /** Currently active preset name for synchronous `getLoadedPresetName()` */
+  activePresetName?: string | null;
   /** Lightweight mode for per-floor prose beautifiers: omits full storyTurns/greetings serialization */
   liteProseMode?: boolean;
   helperRuntime?: boolean;
@@ -550,7 +628,7 @@ function bindHelperImport(clause: string, expression: (member: string) => string
     remaining = remaining.slice(comma + 1).trim();
   }
   if (remaining.startsWith('*')) {
-    const name = /^\*\s+as\s+(.+)$/.exec(remaining)?.[1];
+    const name = /^\*\s*as\s+(.+)$/.exec(remaining)?.[1];
     if (!name || !importId.test(name)) return undefined;
     bind(name, '*');
   } else if (remaining.startsWith('{') && remaining.endsWith('}')) {
@@ -593,18 +671,23 @@ const INLINE_HELPER_MODULE_RESOLVER = `(module, member) => {
 
 /** Only rewrite module declarations. Cards often embed example scripts in template strings. */
 export function sanitizeHelperScriptForInlineStage(rawContent: string, resolver = '__tavernImport'): string {
-  const content = healRawNewlinesInJsLiterals(rawContent);
+  // Some community cards accidentally paste scripts wrapped in Markdown code fences (```js ... ```).
+  let unwrapped = rawContent;
+  const fenceMatch = /^\s*```(?:[a-zA-Z0-9_-]+)?[ \t]*\r?\n([\s\S]*?)\r?\n[ \t]*```\s*$/.exec(unwrapped);
+  if (fenceMatch) {
+    unwrapped = fenceMatch[1];
+  }
+  const content = healRawNewlinesInJsLiterals(unwrapped);
   const imports: string[] = [];
   let result = '';
   let cursor = 0;
   if (/(?<![\w$.])(?:import|export)\b/.test(content)) {
     const code = stripLiteral(content, { fillChar: '_' });
-    // Must also catch `...;import{...}from'...'` inside minified single-line scripts:
-    // anchoring on line start silently skipped every import after the first one.
+    // Must also catch `...;import{...}from'...'` and `import*as e from'...'` inside minified scripts.
     const tokens = /(?<![\w$.])(?:import|export)\b|[()[\]{}]/gm;
     const dynamicImport = /import\s*\(\s*(['"])([^'"\r\n]+)\1\s*\)/y;
-    const staticImport = /import\s*(?:((?:[$\p{ID_Continue}]+\s*,?\s*)?(?:\{[^}]*\}|\*\s+as\s+[$\p{ID_Continue}]+)?)\s*from\s*)?(['"])([^'"\r\n]*)\2(?:\s*(?:with|assert)\s*\{[^}]*\})?[ \t]*;?/uy;
-    const exportPrefix = /export\s*(?:(\{[^}]*\}[ \t]*;?)|(default\b)\s*|(?=(?:const|let|var|function|async\s+function|class)\b))/y;
+    const staticImport = /import\s*(?:((?:[$\p{ID_Continue}]+\s*,?\s*)?(?:\{[^}]*\}|\*\s*as\s+[$\p{ID_Continue}]+)?)\s*from\s*)?(['"])([^'"\r\n]*)\2(?:\s*(?:with|assert)\s*\{[^}]*\})?[ \t]*;?/uy;
+    const exportPrefix = /export\s*(?:(\{[^}]*\}[ \t]*;?)|(type\s+[$\p{ID_Continue}]+\s*=[^;\r\n]*;?)|(default\b)\s*|(?=(?:const|let|var|function|async\s+function|class)\b))/uy;
     const namedDeclaration = /^(?:(?:async\s+)?function\b\s*\*?\s*|class\s+)(?!extends\b)[$_\p{ID_Start}]/u;
     let depth = 0;
     for (const match of code.matchAll(tokens)) {
@@ -665,9 +748,9 @@ export function sanitizeHelperScriptForInlineStage(rawContent: string, resolver 
             imports.push('throw new Error(' + safeJsonForInlineScript('无效的模块来源 ' + specifier) + ');');
           }
         }
-      } else if (statement[1]) {
+      } else if (statement[1] || statement[2]) {
         replacement = '// [stripped export]\n';
-      } else if (statement[2] && !namedDeclaration.test(code.slice(end))) {
+      } else if (statement[3] && !namedDeclaration.test(code.slice(end))) {
         let binding = '__tavernDefaultExport';
         while (code.includes(binding)) binding += '_';
         replacement = 'const ' + binding + ' = ';
@@ -679,7 +762,24 @@ export function sanitizeHelperScriptForInlineStage(rawContent: string, resolver 
   return ((imports.length ? imports.join('\n') + '\n' : '') + result + content.slice(cursor)).replace(/<\/script(?=[\s/>])/gi, tag => '<\\/' + tag.slice(2));
 }
 
-function buildInlineHelperTags(scripts: InlineHelperScript[]): string {
+export interface HelperStageMacroOptions {
+  userName?: string;
+  charName?: string;
+}
+
+function substituteHelperScriptMacros(content: string, macros?: HelperStageMacroOptions): string {
+  if (!macros || !content.includes('{{')) return content;
+  let out = content;
+  if (typeof macros.userName === 'string' && macros.userName) {
+    out = out.replace(/\{\{user\}\}/gi, () => macros.userName!);
+  }
+  if (typeof macros.charName === 'string' && macros.charName) {
+    out = out.replace(/\{\{char\}\}/gi, () => macros.charName!);
+  }
+  return out;
+}
+
+function buildInlineHelperTags(scripts: InlineHelperScript[], macros?: HelperStageMacroOptions): string {
   const resolved = withHelperScriptIds(scripts);
   // In Tavern Helper each installer receives its own window. Preserve its private teardown slot
   // if two installers use the same literal in our shared stage; parent-window singletons stay shared.
@@ -694,7 +794,7 @@ function buildInlineHelperTags(scripts: InlineHelperScript[]): string {
   const tags = [`<script>window.__TAVERN_SCRIPT_REGISTRY__ = new Map(${safeJsonForInlineScript(metadata)});</script>`];
   for (const [index, script] of resolved.entries()) {
     const match = registrations[index];
-    let content = script.content;
+    let content = substituteHelperScriptMacros(script.content, macros);
     if (match && (slotCounts.get(match[2]) ?? 0) > 1) {
       content = content.slice(0, match.index) + 'const slot = ' + JSON.stringify(match[2] + ':' + script.id) + ';' +
         content.slice(match.index + match[0].length);
@@ -731,8 +831,11 @@ ${body}
   return tags.join('\n');
 }
 
-export function buildHelperScriptsStageHtml(scripts: InlineHelperScript[]): string {
-  return `<div id="tavern-helper-stage" style="min-height:1px;position:relative;"></div>\n${buildInlineHelperTags(scripts)}`;
+export function buildHelperScriptsStageHtml(
+  scripts: InlineHelperScript[],
+  macros?: HelperStageMacroOptions,
+): string {
+  return `<div id="tavern-helper-stage" style="min-height:1px;position:relative;"></div>\n${buildInlineHelperTags(scripts, macros)}`;
 }
 
 // Keep imports native, including Blob modules (exports, top-level await and URL revocation).
@@ -896,7 +999,9 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         ? opts.worldbookNames
         : (opts.worldbooks ?? []).map((b) => b.name),
   )};
-  const CHAR_WORLDBOOK_NAME = ${safeJsonForInlineScript(opts.charWorldbookName ?? null)};
+  let CHAR_WORLDBOOK_NAME = ${safeJsonForInlineScript(opts.charWorldbookName ?? null)};
+  let PRESET_NAMES = ${safeJsonForInlineScript(Array.isArray(opts.presetNames) ? opts.presetNames : [])};
+  let ACTIVE_PRESET_NAME = ${safeJsonForInlineScript(opts.activePresetName ?? '')};
   const CHAR_DATA = ${safeJsonForInlineScript(opts.charData ?? { name: opts.charName || 'Character' })};
   const REGEX_SCRIPTS = ${safeJsonForInlineScript(
     (opts.regexScripts ?? []).map((r) => ({
@@ -1242,11 +1347,13 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   const INJECTED_PROMPTS = new Map();
   let injectedPromptSeq = 0;
   function injectPrompts(prompts){
-    if (!Array.isArray(prompts)) return;
+    const ids = [];
+    if (!Array.isArray(prompts)) return { uninject: () => {} };
     for (let i = 0; i < prompts.length; i++){
       const item = prompts[i];
       if (!item || typeof item !== 'object') continue;
       const id = (typeof item.id === 'string' && item.id.trim()) ? item.id : ('injected-' + (++injectedPromptSeq));
+      ids.push(id);
       INJECTED_PROMPTS.set(id, {
         id,
         content: typeof item.content === 'string' ? item.content : String(item.content ?? ''),
@@ -1257,6 +1364,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         filter: typeof item.filter === 'function' ? item.filter : null,
       });
     }
+    return { uninject: () => uninjectPrompts(ids) };
   }
   function uninjectPrompts(ids){
     if (!Array.isArray(ids)) return;
@@ -2406,6 +2514,226 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   function getCharLorebooks(){
     return getCharWorldbookNames();
   }
+  function getCurrentCharPrimaryLorebook(){
+    return CHAR_WORLDBOOK_NAME || null;
+  }
+  let controlReqSeq = 0;
+  const PENDING_CONTROL_REQS = new Map();
+  function requestHelperControl(op, payload){
+    if (!window.parent || window.parent === window) {
+      return Promise.reject(new Error('Helper control host bridge unavailable: ' + op));
+    }
+    return new Promise(function(resolve, reject){
+      const reqId = 'hc-' + (++controlReqSeq) + '-' + Date.now();
+      const timer = setTimeout(function(){
+        PENDING_CONTROL_REQS.delete(reqId);
+        reject(new Error('Timed out waiting for helper control op: ' + op));
+      }, 15000);
+      PENDING_CONTROL_REQS.set(reqId, function(res){
+        clearTimeout(timer);
+        if (res && res.ok) resolve(res.data || {});
+        else reject(new Error((res && res.error) || ('Helper control op failed: ' + op)));
+      });
+      try {
+        window.parent.postMessage({
+          widgetId: WID,
+          type: 'tavern:helperControl',
+          requestId: reqId,
+          op: op,
+          payload: payload || {},
+        }, '*');
+      } catch(e){
+        clearTimeout(timer);
+        PENDING_CONTROL_REQS.delete(reqId);
+        reject(e);
+      }
+    });
+  }
+
+  // --- Worldbook creation / deletion / rebinding ---
+  async function createWorldbook(name, entries){
+    const target = String(name || '').trim();
+    if (!target) return false;
+    const data = await requestHelperControl('worldbookCreate', {
+      name: target,
+      entries: Array.isArray(entries) ? entries : undefined,
+    });
+    if (Array.isArray(data.worldbookNames)) WORLDBOOK_NAMES = data.worldbookNames.slice();
+    if (data.created) {
+      WORLDBOOK_CACHE.set(target, Array.isArray(entries) ? cloneDeep(entries) : []);
+    }
+    return Boolean(data.created);
+  }
+  async function deleteWorldbook(name){
+    const target = String(name || '').trim();
+    if (!target) return false;
+    const data = await requestHelperControl('worldbookDelete', { name: target });
+    if (Array.isArray(data.worldbookNames)) WORLDBOOK_NAMES = data.worldbookNames.slice();
+    if (data.deleted) {
+      WORLDBOOK_CACHE.delete(target);
+      if (CHAR_WORLDBOOK_NAME === target) CHAR_WORLDBOOK_NAME = null;
+    }
+    return Boolean(data.deleted);
+  }
+  async function rebindCharWorldbooks(charOrBooks, maybeBooks){
+    const books = (typeof charOrBooks === 'string' && maybeBooks && typeof maybeBooks === 'object')
+      ? maybeBooks
+      : (charOrBooks && typeof charOrBooks === 'object' ? charOrBooks : {});
+    const primary = books.primary === null ? null : (typeof books.primary === 'string' ? books.primary : undefined);
+    const additional = Array.isArray(books.additional) ? books.additional.map(String) : undefined;
+    const data = await requestHelperControl('worldbookRebind', { primary, additional });
+    if ('primary' in data) CHAR_WORLDBOOK_NAME = data.primary || null;
+    if (Array.isArray(data.worldbookNames)) WORLDBOOK_NAMES = data.worldbookNames.slice();
+  }
+  function setCurrentCharLorebooks(books){
+    return rebindCharWorldbooks('current', books);
+  }
+
+  // --- Tavern Regex control APIs ---
+  function isCharacterTavernRegexesEnabled(){
+    return true;
+  }
+  function filterRegexesByEnableState(list, enableState){
+    if (enableState === 'enabled') return list.filter(function(r){ return r && r.enabled !== false; });
+    if (enableState === 'disabled') return list.filter(function(r){ return r && r.enabled === false; });
+    return list;
+  }
+  async function getTavernRegexes(option){
+    const opt = (option && typeof option === 'object') ? option : {};
+    const scope = opt.scope || 'all';
+    const enableState = opt.enable_state || 'all';
+    if (scope === 'global' || scope === 'preset' || scope === 'character') {
+      const data = await requestHelperControl('regexGet', { scope: scope });
+      const list = Array.isArray(data.regexes) ? data.regexes : [];
+      return cloneDeep(filterRegexesByEnableState(list, enableState));
+    }
+    const results = await Promise.all([
+      requestHelperControl('regexGet', { scope: 'global' }).catch(() => ({ regexes: [] })),
+      requestHelperControl('regexGet', { scope: 'preset' }).catch(() => ({ regexes: [] })),
+      requestHelperControl('regexGet', { scope: 'character' }).catch(() => ({ regexes: [] })),
+    ]);
+    const merged = []
+      .concat(Array.isArray(results[0].regexes) ? results[0].regexes : [])
+      .concat(Array.isArray(results[1].regexes) ? results[1].regexes : [])
+      .concat(Array.isArray(results[2].regexes) ? results[2].regexes : []);
+    return cloneDeep(filterRegexesByEnableState(merged, enableState));
+  }
+  async function replaceTavernRegexes(regexes, option){
+    if (!Array.isArray(regexes)) throw new Error('replaceTavernRegexes requires an array');
+    const opt = (option && typeof option === 'object') ? option : {};
+    const scope = opt.scope || 'all';
+    if (scope === 'global' || scope === 'preset' || scope === 'character') {
+      const data = await requestHelperControl('regexReplace', { scope: scope, regexes: regexes });
+      return cloneDeep(Array.isArray(data.regexes) ? data.regexes : regexes);
+    }
+    const grouped = { global: [], preset: [], character: [] };
+    for (let i = 0; i < regexes.length; i++) {
+      const r = regexes[i];
+      if (!r || typeof r !== 'object') continue;
+      const sc = r.scope === 'global' || r.scope === 'preset' || r.scope === 'character' ? r.scope : 'character';
+      grouped[sc].push(r);
+    }
+    const saved = [];
+    for (const sc of ['global', 'preset', 'character']) {
+      if (grouped[sc].length > 0 || regexes.some(function(r){ return r && r.scope === sc; })) {
+        const data = await requestHelperControl('regexReplace', { scope: sc, regexes: grouped[sc] });
+        if (Array.isArray(data.regexes)) saved.push(...data.regexes);
+      }
+    }
+    return cloneDeep(saved);
+  }
+  async function updateTavernRegexesWith(updater, option){
+    if (typeof updater !== 'function') throw new Error('updateTavernRegexesWith requires an updater function');
+    const current = await getTavernRegexes(option);
+    const updated = await updater(cloneDeep(current));
+    const nextList = Array.isArray(updated) ? updated : current;
+    return replaceTavernRegexes(nextList, option);
+  }
+
+  // --- Preset control APIs ---
+  function getPresetNames(){
+    return PRESET_NAMES.slice();
+  }
+  function getLoadedPresetName(){
+    return ACTIVE_PRESET_NAME || '';
+  }
+  async function getPreset(name){
+    const target = String(name || 'in_use').trim() || 'in_use';
+    const data = await requestHelperControl('presetGet', { name: target });
+    if (!data.found || !data.preset) return null;
+    return cloneDeep(data.preset);
+  }
+  async function replacePreset(name, preset, createIfMissing){
+    const target = String(name || 'in_use').trim() || 'in_use';
+    if (!preset || typeof preset !== 'object') throw new Error('replacePreset requires a preset object');
+    const data = await requestHelperControl('presetReplace', {
+      name: target,
+      preset: preset,
+      createIfMissing: Boolean(createIfMissing),
+    });
+    if (Array.isArray(data.presetNames)) PRESET_NAMES = data.presetNames.slice();
+    return Boolean(data.ok);
+  }
+  async function updatePresetWith(name, updater){
+    if (typeof updater !== 'function') throw new Error('updatePresetWith requires an updater function');
+    const target = String(name || 'in_use').trim() || 'in_use';
+    const current = await getPreset(target);
+    if (!current) return null;
+    const draft = cloneDeep(current);
+    const updated = await updater(draft);
+    const nextObj = (updated && typeof updated === 'object') ? updated : draft;
+    await replacePreset(target, nextObj, false);
+    return cloneDeep(nextObj);
+  }
+  async function createPreset(name, preset){
+    const target = String(name || '').trim();
+    if (!target || PRESET_NAMES.includes(target)) return false;
+    return replacePreset(target, preset || {}, true);
+  }
+  function createOrReplacePreset(name, preset){
+    const target = String(name || '').trim();
+    if (!target) return Promise.resolve(false);
+    return replacePreset(target, preset || {}, true);
+  }
+  async function loadPreset(name){
+    const target = String(name || '').trim();
+    if (!target) return false;
+    const data = await requestHelperControl('presetLoad', { name: target });
+    if (data.ok && typeof data.name === 'string') ACTIVE_PRESET_NAME = data.name;
+    return Boolean(data.ok);
+  }
+  async function deletePreset(name){
+    const target = String(name || '').trim();
+    if (!target) return false;
+    const data = await requestHelperControl('presetDelete', { name: target });
+    if (Array.isArray(data.presetNames)) PRESET_NAMES = data.presetNames.slice();
+    if (data.ok && ACTIVE_PRESET_NAME === target) ACTIVE_PRESET_NAME = '';
+    return Boolean(data.ok);
+  }
+  async function renamePreset(oldName, newName){
+    const from = String(oldName || '').trim();
+    const to = String(newName || '').trim();
+    if (!from || !to) return false;
+    const data = await requestHelperControl('presetRename', { oldName: from, newName: to });
+    if (Array.isArray(data.presetNames)) PRESET_NAMES = data.presetNames.slice();
+    if (data.ok && ACTIVE_PRESET_NAME === from) ACTIVE_PRESET_NAME = to;
+    return Boolean(data.ok);
+  }
+  const REGISTERED_MACRO_LIKES = [];
+  function registerMacroLike(regex, replace){
+    const entry = { regex, replace };
+    REGISTERED_MACRO_LIKES.push(entry);
+    return {
+      unregister: () => unregisterMacroLike(regex),
+    };
+  }
+  function unregisterMacroLike(regex){
+    for (let i = REGISTERED_MACRO_LIKES.length - 1; i >= 0; i--) {
+      if (REGISTERED_MACRO_LIKES[i].regex === regex || String(REGISTERED_MACRO_LIKES[i].regex) === String(regex)) {
+        REGISTERED_MACRO_LIKES.splice(i, 1);
+      }
+    }
+  }
   function getLorebookSettings(){
     return {
       selected_global_lorebooks: WORLDBOOK_NAMES.slice(),
@@ -2770,6 +3098,9 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     getWorldbookNames,
     getCharWorldbookNames,
     getCharLorebooks,
+    getCurrentCharPrimaryLorebook,
+    registerMacroLike,
+    unregisterMacroLike,
     getLorebookSettings,
     getTavernHelperVersion,
     getTavernVersion,
@@ -2778,6 +3109,26 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     updateWorldbookWith,
     createWorldbookEntries,
     deleteWorldbookEntries,
+    createWorldbook,
+    deleteWorldbook,
+    rebindCharWorldbooks,
+    createLorebook: createWorldbook,
+    deleteLorebook: deleteWorldbook,
+    setCurrentCharLorebooks,
+    isCharacterTavernRegexesEnabled,
+    getTavernRegexes,
+    replaceTavernRegexes,
+    updateTavernRegexesWith,
+    getPresetNames,
+    getLoadedPresetName,
+    getPreset,
+    replacePreset,
+    updatePresetWith,
+    createPreset,
+    createOrReplacePreset,
+    loadPreset,
+    deletePreset,
+    renamePreset,
     getLorebookEntries: getWorldbook,
     setLorebookEntries: replaceWorldbook,
     createLorebookEntries: createWorldbookEntries,
@@ -3145,8 +3496,23 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         map: function(fn){ return wrap(arr.map(function(el, i){ return fn.call(el, i, el); }).filter(function(x){ return x !== null && x !== undefined; })); },
         find: function(sel){
           const out = [];
-          for (const el of arr) { if (el && el.querySelectorAll) out.push(...Array.from(el.querySelectorAll(sel))); }
+          for (const el of arr) {
+            if (el && el.querySelectorAll) {
+              try { out.push(...Array.from(el.querySelectorAll(sel))); } catch {}
+            }
+          }
           return wrap(Array.from(new Set(out)));
+        },
+        filter: function(selOrFn){
+          if (typeof selOrFn === 'function') {
+            return wrap(arr.filter(function(el, i){ return Boolean(selOrFn.call(el, i, el)); }));
+          }
+          if (typeof selOrFn === 'string') {
+            return wrap(arr.filter(function(el){
+              try { return Boolean(el && el.matches && el.matches(selOrFn)); } catch { return false; }
+            }));
+          }
+          return wrap([]);
         },
         children: function(sel){
           const out = [];
@@ -3327,10 +3693,24 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
           }
           return obj;
         },
+        appendTo: function(target){
+          const targets = toEls(target);
+          if (targets.length > 0) {
+            for (const el of arr) { targets[0].appendChild(el); }
+          }
+          return obj;
+        },
         prepend: function(content){
           for (const el of arr) {
             if (typeof content === 'string') el.insertAdjacentHTML('afterbegin', content);
             else for (const child of toEls(content).reverse()) el.insertBefore(child, el.firstChild);
+          }
+          return obj;
+        },
+        prependTo: function(target){
+          const targets = toEls(target);
+          if (targets.length > 0) {
+            for (const el of arr.slice().reverse()) { targets[0].insertBefore(el, targets[0].firstChild); }
           }
           return obj;
         },
@@ -3691,6 +4071,9 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   window.getWorldbookNames = getWorldbookNames;
   window.getCharWorldbookNames = getCharWorldbookNames;
   window.getCharLorebooks = getCharLorebooks;
+  window.getCurrentCharPrimaryLorebook = getCurrentCharPrimaryLorebook;
+  window.registerMacroLike = registerMacroLike;
+  window.unregisterMacroLike = unregisterMacroLike;
   window.getLorebookSettings = getLorebookSettings;
   window.getTavernHelperVersion = getTavernHelperVersion;
   window.getTavernVersion = getTavernVersion;
@@ -3699,6 +4082,26 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   window.updateWorldbookWith = updateWorldbookWith;
   window.createWorldbookEntries = createWorldbookEntries;
   window.deleteWorldbookEntries = deleteWorldbookEntries;
+  window.createWorldbook = createWorldbook;
+  window.deleteWorldbook = deleteWorldbook;
+  window.rebindCharWorldbooks = rebindCharWorldbooks;
+  window.createLorebook = createWorldbook;
+  window.deleteLorebook = deleteWorldbook;
+  window.setCurrentCharLorebooks = setCurrentCharLorebooks;
+  window.isCharacterTavernRegexesEnabled = isCharacterTavernRegexesEnabled;
+  window.getTavernRegexes = getTavernRegexes;
+  window.replaceTavernRegexes = replaceTavernRegexes;
+  window.updateTavernRegexesWith = updateTavernRegexesWith;
+  window.getPresetNames = getPresetNames;
+  window.getLoadedPresetName = getLoadedPresetName;
+  window.getPreset = getPreset;
+  window.replacePreset = replacePreset;
+  window.updatePresetWith = updatePresetWith;
+  window.createPreset = createPreset;
+  window.createOrReplacePreset = createOrReplacePreset;
+  window.loadPreset = loadPreset;
+  window.deletePreset = deletePreset;
+  window.renamePreset = renamePreset;
   window.getLorebookEntries = getWorldbook;
   window.setLorebookEntries = replaceWorldbook;
   window.createLorebookEntries = createWorldbookEntries;
@@ -3762,6 +4165,16 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       const done = emitLocal(msg.event, Array.isArray(msg.args) ? msg.args : []);
       postH();
       if (done && typeof done.then === 'function') done.then(postH, postH);
+      return;
+    }
+    if (msg.type === 'tavern:helperControlResult' && typeof msg.requestId === 'string') {
+      if (evt.source !== window.parent && evt.source !== window) return;
+      if (msg.widgetId && msg.widgetId !== WID) return;
+      const resolve = PENDING_CONTROL_REQS.get(msg.requestId);
+      if (resolve) {
+        PENDING_CONTROL_REQS.delete(msg.requestId);
+        resolve(msg);
+      }
       return;
     }
     if (msg.type === 'tavern:apiProxyResponse' || msg.type === 'tavern:scriptButtonClick' || msg.type === 'tavern:prepareGeneration') {

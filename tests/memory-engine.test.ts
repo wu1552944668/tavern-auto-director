@@ -123,6 +123,19 @@ describe('memory-engine & sliding-window history', () => {
       expect(output).toContain('这是第5轮的长篇正文内容');
       expect(output).not.toContain('<memory_summary>');
 
+      const fromPreset = store.formatForForkResume(
+        [
+          { ...makeTurn(1), narrative: '旧正文<summary>到站</summary><details><summary>目录</summary></details>' },
+          makeTurn(2),
+        ],
+        '角色',
+        '玩家',
+        { memoryPlugin: { enabled: true, usePresetSummary: true, recentFullFloors: 2 } },
+      );
+      expect(fromPreset).toContain('- [Turn #1] 到站');
+      expect(fromPreset).not.toMatch(/旧正文|目录|玩家第1轮/);
+      expect(fromPreset).toContain('玩家第2轮行动指令');
+
       // Test editTurnSummary persistence
       const saved = store.appendTurn('card-a', {
         userMessage: 'hi',
@@ -187,6 +200,25 @@ describe('memory-engine & sliding-window history', () => {
     });
     expect(onBundle.systemMessage).toContain('[Memory Summary Contract]');
     expect(onBundle.systemMessage).toContain('180');
+
+    const presetOnly = {
+      ...onCfg.memoryPlugin,
+      usePresetSummary: true,
+      customPrompt: 'EXTRA_SUMMARY',
+    };
+    for (const isWriterSubagent of [true, false]) {
+      const { systemMessage } = assembleSessionStart({
+        config: { ...onCfg, memoryPlugin: presetOnly },
+        card,
+        preset: null,
+        lorebooks: [],
+        session: { ...session, isWriterSubagent },
+      });
+      expect(systemMessage).toContain('仅按预设');
+      expect(systemMessage).not.toMatch(/EXTRA_SUMMARY|<memory_summary>/);
+    }
+    expect(buildMemoryPromptInstruction({ ...presetOnly, enabled: false })).toBe('');
+    expect(buildMemoryPromptInstruction({ ...presetOnly, usePresetSummary: false })).toContain('EXTRA_SUMMARY');
   });
 
   it('preserves boundary userMessage on odd recentFullFloors and never overwrites edited summary on prose edit', () => {
@@ -300,6 +332,19 @@ describe('memory-engine & sliding-window history', () => {
       recentMessages: ['再继续'],
     });
     expect(pre2.systemMessage).not.toContain('[Memory Summary Contract]');
+
+    const switchSource = (usePresetSummary: boolean) =>
+      assemblePreInvocation({
+        config: { ...cfgMemOn, memoryPlugin: { ...cfgMemOn.memoryPlugin, usePresetSummary } },
+        card,
+        preset: null,
+        lorebooks: [],
+        session,
+        recentMessages: ['继续'],
+      }).systemMessage;
+    expect(switchSource(true)).toContain('仅按预设');
+    expect(switchSource(true)).not.toContain('仅按预设');
+    expect(switchSource(false)).toContain('<memory_summary>');
   });
 
   it('uses SillyTavern message-level depth (0,2,4... for AI) for promptOnly regex scripts', () => {

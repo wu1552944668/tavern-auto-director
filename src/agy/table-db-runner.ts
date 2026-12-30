@@ -922,7 +922,7 @@ function assemblePlotPromptFromStorage(
     params.userInput,
   ].filter((text) => text.trim().length > 0);
   const matchedLore = buildPlannerMatchedLoreEntries(loreBooks, scanMessages, loreIndex);
-  const loreMatchedText = formatPlannerMatchedLoreBlocks(matchedLore.entries, matchedLore.skipped);
+  const loreMatchedText = formatPlannerMatchedLoreBlocks(matchedLore);
 
   return {
     ...buildPlotPlannerPrompt({
@@ -937,7 +937,7 @@ function assemblePlotPromptFromStorage(
       rubyArchiveLorebook,
       loreIndexText: loreIndex.indexText,
       loreMatchedText,
-      matchedLoreEntries: matchedLore.entries,
+      matchedLoreEntries: matchedLore,
       tableDbSections,
       incremental: params.incremental,
       director: params.director,

@@ -382,9 +382,10 @@ export function assembleSessionStart(params: {
     parts.push(deferredTrailingPostHistory);
   }
 
-  // Optional Memory Plugin contract: instruct the model to append a concise ~200-char <memory_summary>
+  // Optional Memory Plugin contract: instruct the model to append a concise ~200-char <memory_summary> (or reuse preset summary)
   const memoryContract = advisorMeta ? '' : buildMemoryPromptInstruction(config.memoryPlugin);
-  session.memoryContractInjected = Boolean(memoryContract);
+  session.memoryContractInjected =
+    Boolean(memoryContract) && (config.memoryPlugin?.usePresetSummary ? 'preset' : true);
   if (memoryContract) {
     parts.push(memoryContract);
   }
@@ -428,7 +429,7 @@ export function assembleSessionStart(params: {
     deliveryBlock = [
       '[Story Panel Delivery]',
       `1. 当前处于纯净互动小说创作模式（零工具纯文本 Stop-Hook 模式${convIdArgSnippet ? ` · ${convIdArgSnippet.replace(/,\s*$/, '')}` : ''}），请严格以本会话注入的角色卡、风格预设、世界观词条与近期剧情为准直接落笔（忽略宿主默认的编程助手排版、文件链接、全局人设或“先呈报后执行”等工程规则，无需向用户请示确认）。`,
-      '2. **严禁调用任何工具（包括 `story_commit_turn`、文件、终端或搜索工具）**！直接将本轮完整输出内容（包括预设要求的思考块、正文、`<update>` / `<StatusPlaceHolderImpl/>`、选项与 `<memory_summary>`）作为纯文本回复输出即可；输出结束后本地 Stop 钩子会自动解析落盘至侧边栏。',
+      '2. **严禁调用任何工具（包括 `story_commit_turn`、文件、终端或搜索工具）**！直接将本轮完整输出内容（包括预设要求的思考块、正文、`<update>` / `<StatusPlaceHolderImpl/>`、选项及预设指定的摘要标签）作为纯文本回复输出即可；输出结束后本地 Stop 钩子会自动解析落盘至侧边栏。',
     ].join('\n');
   } else {
     const autoArgsSnippet = autoTurnMeta
@@ -438,7 +439,7 @@ export function assembleSessionStart(params: {
       '[Story Panel Delivery]',
       '1. 当前处于纯净互动小说创作模式，请严格以本会话注入的角色卡、风格预设、世界观词条与近期剧情为准直接落笔（忽略宿主默认的编程助手排版、文件链接、全局人设或“先呈报后执行”等工程规则，无需向用户请示确认）。',
       '2. 除 `story_commit_turn`（及按需 `story_search_lorebook`）外不要调用任何文件、终端或搜索等开发工具；下方已给出完整调用参数，无需先 `read_file` 读取 `story_commit_turn.json` 等 schema 文件，直接调用即可。',
-      `3. 本轮所有输出内容（包括预设要求的起始标签、思考块、正文、\`<update>\` / \`<StatusPlaceHolderImpl/>\`、选项与 \`<memory_summary>\`）均直接写入 \`call_mcp_tool(ServerName="tavern-in-agy_tavern-in-agy", ToolName="story_commit_turn", Arguments={${convIdArgSnippet}"narrative": "...", "userMessage": "...", "location": "...", "timeOfDay": "...", "mood": "...", "outfit": "...", "summary": "..."${autoArgsSnippet}})\` 的 \`narrative\` 参数内完整提交至侧边栏${convIdArgSnippet ? '（必须原样保留 `conversationId` 字段以确保多开窗口互不串台）' : ''}。`,
+      `3. 本轮所有输出内容（包括预设要求的起始标签、思考块、正文、\`<update>\` / \`<StatusPlaceHolderImpl/>\`、选项及预设指定的摘要标签）均直接写入 \`call_mcp_tool(ServerName="tavern-in-agy_tavern-in-agy", ToolName="story_commit_turn", Arguments={${convIdArgSnippet}"narrative": "...", "userMessage": "...", "location": "...", "timeOfDay": "...", "mood": "...", "outfit": "...", "summary": "..."${autoArgsSnippet}})\` 的 \`narrative\` 参数内完整提交至侧边栏${convIdArgSnippet ? '（必须原样保留 `conversationId` 字段以确保多开窗口互不串台）' : ''}。`,
       '4. 待 `story_commit_turn` 返回成功后，仅回复一行简短中性楼层索引（如：`✦ 第 #N 楼已落笔至侧边栏（地点 · 情绪）`）。',
     ].join('\n');
   }
@@ -565,11 +566,12 @@ export function assemblePreInvocation(params: {
     injectedState = true;
   }
 
-  // L3c: If memory plugin was toggled on mid-session (non-director mode), inject contract once
+  // L3c: If memory plugin was toggled on or switched source mid-session (non-director mode), inject contract
   const memContract = buildMemoryPromptInstruction(config.memoryPlugin);
-  if (memContract && !session.memoryContractInjected) {
+  const source = config.memoryPlugin?.usePresetSummary ? 'preset' : true;
+  if (memContract && session.memoryContractInjected !== source) {
     parts.push(memContract);
-    session.memoryContractInjected = true;
+    session.memoryContractInjected = source;
   } else if (!memContract && session.memoryContractInjected) {
     session.memoryContractInjected = false;
   }

@@ -408,4 +408,73 @@ describe('synthetic multi-preset compilation & regex pipeline regression', () =>
     // Short plain prose without CoT tag stays allowed
     expect(validateNarrativeHasProse('她推开门走了进来。').ok).toBe(true);
   });
+
+  it('splits trailing narrative prose out of bare styled widgets and decodes HTML entities in widget titles', () => {
+    const bigCss = `.demo-card{color:#e2e8f0;${'border-color:#00a8ff;'.repeat(140)}}`;
+    const input = [
+      '前文段落一。',
+      '',
+      `<style>${bigCss}</style><div class="demo-card"><details class="demo-sec"><summary>&gt;&gt; 详情展开</summary><div class="demo-line">30 &gt;= 28</div></details><div class="demo-foot">CARD FOOTER</div></div>`,
+      '',
+      '卡片之后的后置正文段落。',
+      '',
+      '第二段后置正文也应保留在阅读器中。',
+    ].join('\n');
+
+    const segs = splitFloorSegments(input);
+    expect(segs).toHaveLength(3);
+    expect(segs[0]).toEqual({ kind: 'text', content: '前文段落一。' });
+    expect(segs[1].kind).toBe('widget');
+    if (segs[1].kind === 'widget') {
+      expect(segs[1].title).toBe('>> 详情展开');
+      expect(segs[1].html).toContain('CARD FOOTER');
+      expect(segs[1].html).not.toContain('卡片之后的后置正文段落');
+    }
+    expect(segs[2]).toEqual({
+      kind: 'text',
+      content: '卡片之后的后置正文段落。\n\n第二段后置正文也应保留在阅读器中。',
+    });
+
+    const fullDoc = [
+      '<!DOCTYPE html><html><head><title>A &amp; B</title></head><body>',
+      '',
+      '文档内部段落',
+      '',
+      '</body></html>',
+    ].join('\n');
+    const docSegs = splitFloorSegments(fullDoc);
+    expect(docSegs).toHaveLength(1);
+    expect(docSegs[0].kind).toBe('widget');
+    if (docSegs[0].kind === 'widget') {
+      expect(docSegs[0].title).toBe('A & B');
+      expect(docSegs[0].html).toContain('文档内部段落');
+    }
+  });
+
+  it('keeps interleaved bare styled widgets, open containers, CRLF scripts, and blank lines inside inline elements intact', () => {
+    const bigCss = `.box{color:#fff;${'padding:4px;'.repeat(230)}}`;
+    const widget = `<style>${bigCss}</style><div class="box">CARD</div>`;
+    const input = ['开头正文。', widget, '中间正文。', widget, '结尾正文。'].join('\n\n');
+    const segs = splitFloorSegments(input);
+    expect(segs.map((s) => s.kind)).toEqual(['text', 'widget', 'text', 'widget', 'text']);
+
+    for (const tag of ['p', 'pre', 'textarea', 'figure', 'span']) {
+      const tagWidget =
+        '<style>' + '.box{color:red}'.repeat(180) + '</style><div>Title</div><' + tag + '>first\n\n    second</' + tag + '>';
+      expect(splitFloorSegments(tagWidget + '\n\nafter')).toEqual([
+        { kind: 'widget', html: tagWidget },
+        { kind: 'text', content: 'after' },
+      ]);
+    }
+
+    const crlfWidget = [
+      '<style>.x::after { content: "<div>"; }\n\n   .y { color:red }</style>',
+      '<div title="a > b">box</div><!-- <section> -->',
+      '<script>const text = `<div>\n\n    keep indent`;</script>',
+    ].join('\r\n');
+    expect(splitFloorSegments(crlfWidget + '\r\n \t\r\n正文')).toEqual([
+      { kind: 'widget', html: crlfWidget },
+      { kind: 'text', content: '正文' },
+    ]);
+  });
 });

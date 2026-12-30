@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { parseLorebookJson, scanLorebooks } from '../src/core/lorebook-engine.js';
+import { buildPlannerLoreIndex, buildPlannerMatchedLoreText } from '../src/core/plot-planner.js';
 import { assembleSessionStart } from '../src/core/prompt-assembler.js';
 import type { CharacterCard, Preset, SessionRuntime, TavernConfig } from '../src/core/types.js';
 
@@ -52,6 +53,37 @@ describe('lorebook-engine', () => {
       },
     },
   };
+
+  it('keeps all ordinary matches without spending the separate table budget', () => {
+    const entries = [1, 2].map((uid) => ({
+      uid,
+      key: ['port'],
+      order: 3 - uid,
+      content: String(uid).repeat(3000),
+    }));
+    const ordinary = parseLorebookJson({ token_budget: 24, entries }, 'Port', 'ordinary');
+    const table = parseLorebookJson({ token_budget: 2048, entries }, 'Cargo', 'table-db-cargo');
+    const options = { recentMessages: ['port'], currentTurn: 1, cooldownTurns: 0, injectedLorebookTurns: {} };
+    const result = scanLorebooks([ordinary, table], options);
+    expect(result.triggered.map((x) => x.entryKey)).toEqual(['ordinary:1', 'table-db-cargo:1', 'ordinary:2']);
+    expect(result.estimatedTokens).toBe(3600);
+    expect(ordinary.tokenBudget).toBe(24);
+    expect(scanLorebooks([ordinary], { ...options, tokenBudgetOverride: 2048 }).triggered).toHaveLength(1);
+  });
+
+  it('includes full planner matches even beyond the title index, without expanding unrelated entries', () => {
+    const content = '海'.repeat(8500) + '灯塔尽头';
+    const other = Array.from({ length: 160 }, (_, uid) => ({ uid, key: ['forest'], content: '未命中的森林' }));
+    const book = parseLorebookJson({
+      entries: [{ uid: 200, key: ['port'], content }, ...other, { uid: 201, key: ['port'], content: '另一座灯塔' }],
+    });
+    const index = buildPlannerLoreIndex([book]);
+    expect(index.listed).toBeLessThan(index.total);
+    const text = buildPlannerMatchedLoreText([book], ['port'], index);
+    expect(text).toContain(content);
+    expect(text).toContain('另一座灯塔');
+    expect(text).not.toContain('未命中的森林');
+  });
 
   it('separates constant entries, matches regex/recursive entries, and applies cooldown', () => {
     const book = parseLorebookJson(rawBook);

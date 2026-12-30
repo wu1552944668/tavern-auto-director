@@ -423,8 +423,10 @@ export interface StoryTurn {
 }
 
 export interface MemoryPluginConfig {
-  /** Master toggle for per-turn summary prompt injection & sliding-window history compression */
+  /** Enable sliding-window history with per-turn summaries. */
   enabled: boolean;
+  /** Let the preset alone decide whether and how to write a summary (e.g. `<summary>` in Meowssiah). */
+  usePresetSummary?: boolean;
   /** Number of latest floors (each user input = 1 floor, each assistant narrative = 1 floor) sent in full prose */
   recentFullFloors: number;
   /** Target character length hint for the per-turn summary (default 200) */
@@ -859,8 +861,8 @@ export interface SessionRuntime {
   lastIssuedCommitId?: string;
   lastDeltaPullTurnId?: string;
   pendingDirectorScriptPrompts?: Array<{ id?: string; position?: string; depth?: number; role?: string; content: string }>;
-  /** Tracks whether [Memory Summary Contract] has already been injected in this session */
-  memoryContractInjected?: boolean;
+  /** Older sessions store true for the built-in or custom summary instruction, 'preset' when reusing preset summary. */
+  memoryContractInjected?: boolean | 'preset';
   /** Stream-scoped MVU signature (`${cardId}#${slotId}|${hash}`) of blocks applied by latest story_commit_turn */
   lastCommittedMvuSignature?: string;
   /** Stream-scoped signature of MVU blocks already applied by PreInvocation fallback */

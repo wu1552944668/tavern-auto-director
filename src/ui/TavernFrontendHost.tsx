@@ -7,7 +7,9 @@ import {
   buildSandboxedSrcDoc,
   normalizeSandboxMessageOps,
   parseSlashCommandToMessage,
+  replyToHelperControl,
   type SandboxCharData,
+  type SandboxHelperControlHandler,
   type SandboxMessageMutator,
   type SandboxRegexScript,
   type SandboxScopedVariables,
@@ -48,7 +50,10 @@ interface TavernFrontendHostProps {
   hideImages?: boolean;
   onRestartHelperRuntime?: () => void;
   onApiProxy?: SandboxApiProxy;
+  onHelperControl?: SandboxHelperControlHandler;
   onExportFile?: SandboxExportHandler;
+  presetNames?: string[];
+  activePresetName?: string | null;
   storyTurns: Array<{ index: number; userMessage?: string; narrative: string; statData?: Record<string, unknown> }>;
   regexScripts?: SandboxRegexScript[];
   onSendSlashOrMessage: (text: string) => void;
@@ -71,7 +76,10 @@ export function TavernFrontendHost({
   hideImages = false,
   onRestartHelperRuntime,
   onApiProxy,
+  onHelperControl,
   onExportFile,
+  presetNames,
+  activePresetName,
   storyTurns,
   regexScripts,
   onSendSlashOrMessage,
@@ -101,6 +109,8 @@ export function TavernFrontendHost({
       if (!msg || typeof msg !== 'object' || msg.widgetId !== widgetId) return;
       if (msg.type === 'tavern:apiProxy') {
         void replyToApiProxy(evt.source as Window, msg, onApiProxy);
+      } else if (msg.type === 'tavern:helperControl') {
+        replyToHelperControl(evt.source as Window, msg, onHelperControl);
       } else if (msg.type === 'tavern:exportFile' && typeof msg.filename === 'string' && typeof msg.content === 'string') {
         void onExportFile?.({
           filename: msg.filename,
@@ -177,7 +187,7 @@ export function TavernFrontendHost({
     };
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
-  }, [widgetId, onSendSlashOrMessage, onUpdateStatData, onGetWorldbook, onReplaceWorldbook, onMutateMessages, onScriptError, onApiProxy, onExportFile]);
+  }, [widgetId, onSendSlashOrMessage, onUpdateStatData, onGetWorldbook, onReplaceWorldbook, onMutateMessages, onScriptError, onApiProxy, onHelperControl, onExportFile]);
 
   // Push live stat updates to mounted iframe without remounting
   useEffect(() => {
@@ -227,6 +237,8 @@ export function TavernFrontendHost({
         worldbookNames: frontend.worldbookNames,
         charWorldbookName: frontend.charWorldbookName,
         charData: frontend.charData,
+        presetNames,
+        activePresetName,
         regexScripts,
       }),
       hideImages,

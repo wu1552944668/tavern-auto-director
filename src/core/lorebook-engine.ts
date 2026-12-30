@@ -301,12 +301,16 @@ export function scanLorebooks(
   // Sort by ST order descending (higher order = higher priority)
   candidates.sort((a, b) => b.entry.order - a.entry.order);
 
-  const budget =
+  // Ordinary lorebooks keep imported token_budget for round-trip export; by default inject all matching ordinary entries
+  // unless the caller explicitly specifies tokenBudgetOverride. TableDB virtual lorebooks keep their dedicated budget.
+  const tableDbBooks = lorebooks.filter((b) => b.id.startsWith('table-db-'));
+  const tableDbBudget =
     options.tokenBudgetOverride ??
-    Math.max(512, ...lorebooks.map((b) => b.tokenBudget || 2048));
+    Math.max(2048, ...(tableDbBooks.length > 0 ? tableDbBooks.map((b) => b.tokenBudget || 16384) : [16384]));
 
   const triggered: TriggeredLorebookEntry[] = [];
-  let usedTokens = 0;
+  let usedStandardTokens = 0;
+  let usedTableDbTokens = 0;
 
   for (const item of candidates) {
     const lastTurn = options.injectedLorebookTurns[item.entryKey];
@@ -320,12 +324,23 @@ export function scanLorebooks(
     }
 
     const cost = estimateTokens(item.entry.content);
-    if (triggered.length > 0 && usedTokens + cost > budget) {
-      continue;
+    if (item.bookId.startsWith('table-db-')) {
+      if (usedTableDbTokens > 0 && usedTableDbTokens + cost > tableDbBudget) {
+        continue;
+      }
+      usedTableDbTokens += cost;
+    } else {
+      if (
+        options.tokenBudgetOverride !== undefined &&
+        usedStandardTokens > 0 &&
+        usedStandardTokens + cost > options.tokenBudgetOverride
+      ) {
+        continue;
+      }
+      usedStandardTokens += cost;
     }
 
     triggered.push(item);
-    usedTokens += cost;
   }
 
   return {
@@ -333,6 +348,6 @@ export function scanLorebooks(
     constantAfter,
     triggered,
     skippedByCooldown,
-    estimatedTokens: usedTokens,
+    estimatedTokens: usedStandardTokens + usedTableDbTokens,
   };
 }

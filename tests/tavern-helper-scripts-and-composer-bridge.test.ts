@@ -10,9 +10,12 @@ import {
 } from '../src/core/card-parser';
 import { TavernStorage } from '../src/core/storage';
 import {
+  buildHelperScriptsStageHtml,
   buildSandboxedSrcDoc,
   installPanelBridge,
+  replyToHelperControl,
   sanitizeHelperScriptForInlineStage,
+  type SandboxHelperControlHandler,
 } from '../src/ui/sandbox-shim';
 
 function extractMainShimScript(doc: string): string {
@@ -396,5 +399,261 @@ describe('sandbox #send_textarea and #send_but DOM/jQuery bridge', () => {
     expect(healed).toContain('const ratio = (10 + 20) /\n    5;');
     // Compiles cleanly in V8 without `Invalid regular expression: missing /`
     expect(() => new vm.Script(`(async function(){\n${healed}\n})()`)).not.toThrow();
+  });
+});
+
+describe('helper script sanitization, macros, ACU/ERA aliases & injectPrompts handle', () => {
+  it('strips markdown code fences, minified namespace imports, and export type declarations', () => {
+    const fenced = "```javascript\nimport { registerMvuSchema } from 'mvu_zod';\nexport const S = 1;\nexport type S = typeof S;\n```";
+    const out1 = sanitizeHelperScriptForInlineStage(fenced, '__imp');
+    expect(out1).not.toContain('```');
+    expect(out1).not.toContain('export type');
+    expect(out1).toContain('const registerMvuSchema = __imp("mvu_zod", "registerMvuSchema");');
+    expect(() => new Function(`async function t(){ ${out1} }`)).not.toThrow();
+
+    const minified = "import*as e from'https://testingcf.jsdelivr.net/npm/pinia/+esm';console.log(e);";
+    const out2 = sanitizeHelperScriptForInlineStage(minified, '__imp');
+    expect(out2).not.toMatch(/\bimport\s*\*/);
+    expect(out2).toContain('await window.__tavernImportModule("https://testingcf.jsdelivr.net/npm/pinia/+esm")');
+    expect(() => new Function(`async function t(){ ${out2} }`)).not.toThrow();
+  });
+
+  it('substitutes {{user}} and {{char}} macros in helper script stage', () => {
+    const html = buildHelperScriptsStageHtml(
+      [{ id: 's1', name: 'Schema', content: 'const S = { {{user}}: 1, name: "{{char}}" };' }],
+      { userName: 'Alice', charName: 'Bob' },
+    );
+    expect(html).toContain('const S = { Alice: 1, name: "Bob" };');
+    expect(html).not.toContain('{{user}}');
+    expect(html).not.toContain('{{char}}');
+  });
+
+  it('exposes getCurrentCharPrimaryLorebook, registerMacroLike, injectPrompts().uninject, and fallback jQuery helpers', () => {
+    const srcDoc = buildSandboxedSrcDoc('<div></div>', {
+      widgetId: 'w-compat',
+      charName: 'CharA',
+      userName: 'UserA',
+      statData: {},
+      charWorldbookName: 'MainBook',
+      worldbookNames: ['MainBook', 'ExtraBook'],
+    });
+    const script = extractMainShimScript(srcDoc);
+    const sandboxWindow: Record<string, unknown> = {
+      parent: { postMessage() {} },
+      document: {
+        nodeType: 9,
+        readyState: 'complete',
+        body: { scrollHeight: 100 },
+        documentElement: { scrollHeight: 100 },
+        createElement: () => ({ nodeType: 1, appendChild() {}, insertBefore() {}, setAttribute() {}, addEventListener() {} }),
+        getElementById: () => null,
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        addEventListener: () => {},
+      },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      setTimeout,
+      clearTimeout,
+      Event: class MockEvent {
+        type: string;
+        constructor(type: string) { this.type = type; }
+      },
+      console,
+    };
+    sandboxWindow.window = sandboxWindow;
+    const ctx = vm.createContext({
+      ...sandboxWindow,
+      globalThis: sandboxWindow,
+      self: sandboxWindow,
+      parent: sandboxWindow.parent,
+      document: sandboxWindow.document,
+    });
+    vm.runInContext(script, ctx);
+
+    const th = sandboxWindow.TavernHelper as Record<string, any>;
+    expect(th.getCurrentCharPrimaryLorebook()).toBe('MainBook');
+    expect((sandboxWindow.getCurrentCharPrimaryLorebook as () => string | null)()).toBe('MainBook');
+
+    const macroHandle = th.registerMacroLike(/\{\{ERA:(.+?)\}\}/g, () => 'ok');
+    expect(typeof macroHandle?.unregister).toBe('function');
+    expect(() => macroHandle.unregister()).not.toThrow();
+
+    const injectHandle = th.injectPrompts([{ id: 'p1', content: 'hello' }]);
+    expect(typeof injectHandle?.uninject).toBe('function');
+    expect(() => injectHandle.uninject()).not.toThrow();
+
+    const jq = sandboxWindow.$ as (sel: unknown) => Record<string, any>;
+    const wrapped = jq([]);
+    expect(typeof wrapped.appendTo).toBe('function');
+    expect(typeof wrapped.prependTo).toBe('function');
+    expect(typeof wrapped.filter).toBe('function');
+  });
+
+  it('bridges regex, worldbook create/delete/rebind, and preset control APIs via tavern:helperControl', async () => {
+    const srcDoc = buildSandboxedSrcDoc('<div></div>', {
+      widgetId: 'w-ctrl',
+      charName: 'CharA',
+      userName: 'UserA',
+      statData: {},
+      charWorldbookName: 'MainBook',
+      worldbookNames: ['MainBook'],
+      presetNames: ['DefaultPreset'],
+      activePresetName: 'DefaultPreset',
+    });
+    const script = extractMainShimScript(srcDoc);
+
+    const listeners: Array<(evt: unknown) => void> = [];
+    const savedRegexes: Record<string, Array<Record<string, unknown>>> = {
+      global: [{ id: 'g1', script_name: 'G1', enabled: true, scope: 'global' }],
+      preset: [{ id: 'p1', script_name: 'P1', enabled: false, scope: 'preset' }],
+      character: [{ id: 'c1', script_name: 'C1', enabled: true, scope: 'character' }],
+    };
+    const presets: Record<string, Record<string, unknown>> = {
+      DefaultPreset: { name: 'DefaultPreset', prompts: [{ identifier: 'main', enabled: true }] },
+    };
+    let activePreset = 'DefaultPreset';
+    const books = new Set<string>(['MainBook']);
+
+    const controlHandler: SandboxHelperControlHandler = async ({ op, payload }) => {
+      if (op === 'regexGet') {
+        const sc = String(payload.scope || 'character');
+        return { ok: true, data: { regexes: savedRegexes[sc] ?? [] } };
+      }
+      if (op === 'regexReplace') {
+        const sc = String(payload.scope || 'character');
+        savedRegexes[sc] = Array.isArray(payload.regexes) ? (payload.regexes as Array<Record<string, unknown>>) : [];
+        return { ok: true, data: { regexes: savedRegexes[sc] } };
+      }
+      if (op === 'worldbookCreate') {
+        const name = String(payload.name || '');
+        const created = !books.has(name);
+        books.add(name);
+        return { ok: true, data: { created, worldbookNames: [...books] } };
+      }
+      if (op === 'worldbookDelete') {
+        const name = String(payload.name || '');
+        const deleted = books.delete(name);
+        return { ok: true, data: { deleted, worldbookNames: [...books] } };
+      }
+      if (op === 'worldbookRebind') {
+        const primary = payload.primary === null ? null : String(payload.primary || 'MainBook');
+        return { ok: true, data: { primary, worldbookNames: [...books] } };
+      }
+      if (op === 'presetGet') {
+        const name = String(payload.name || 'in_use') === 'in_use' ? activePreset : String(payload.name);
+        const found = Boolean(presets[name]);
+        return { ok: true, data: { found, preset: found ? presets[name] : null } };
+      }
+      if (op === 'presetReplace') {
+        const name = String(payload.name || 'in_use') === 'in_use' ? activePreset : String(payload.name);
+        presets[name] = (payload.preset ?? {}) as Record<string, unknown>;
+        return { ok: true, data: { ok: true, presetNames: Object.keys(presets) } };
+      }
+      if (op === 'presetLoad') {
+        activePreset = String(payload.name || '');
+        return { ok: true, data: { ok: true, name: activePreset } };
+      }
+      if (op === 'presetRename') {
+        const from = String(payload.oldName || '');
+        const to = String(payload.newName || '');
+        presets[to] = presets[from];
+        delete presets[from];
+        if (activePreset === from) activePreset = to;
+        return { ok: true, data: { ok: true, presetNames: Object.keys(presets) } };
+      }
+      if (op === 'presetDelete') {
+        const name = String(payload.name || '');
+        delete presets[name];
+        return { ok: true, data: { ok: true, presetNames: Object.keys(presets) } };
+      }
+      return { ok: false, error: 'unsupported' };
+    };
+
+    const parentWindow: Record<string, unknown> = {
+      postMessage(msg: unknown) {
+        if (msg && typeof msg === 'object' && (msg as Record<string, unknown>).type === 'tavern:helperControl') {
+          replyToHelperControl(
+            {
+              postMessage(reply: unknown) {
+                for (const fn of listeners) fn({ source: parentWindow, data: reply });
+              },
+            } as unknown as Window,
+            msg as Record<string, unknown>,
+            controlHandler,
+          );
+        }
+      },
+    };
+
+    const sandboxWindow: Record<string, unknown> = {
+      parent: parentWindow,
+      document: {
+        nodeType: 9,
+        readyState: 'complete',
+        body: { scrollHeight: 100 },
+        documentElement: { scrollHeight: 100 },
+        createElement: () => ({ nodeType: 1, appendChild() {}, insertBefore() {}, setAttribute() {}, addEventListener() {} }),
+        getElementById: () => null,
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        addEventListener: () => {},
+      },
+      addEventListener(type: string, fn: (evt: unknown) => void) {
+        if (type === 'message') listeners.push(fn);
+      },
+      removeEventListener: () => {},
+      setTimeout,
+      clearTimeout,
+      Event: class MockEvent {
+        type: string;
+        constructor(type: string) { this.type = type; }
+      },
+      console,
+    };
+    sandboxWindow.window = sandboxWindow;
+    const ctx = vm.createContext({
+      ...sandboxWindow,
+      globalThis: sandboxWindow,
+      self: sandboxWindow,
+      parent: parentWindow,
+      document: sandboxWindow.document,
+    });
+    vm.runInContext(script, ctx);
+
+    const th = sandboxWindow.TavernHelper as Record<string, any>;
+    expect(th.isCharacterTavernRegexesEnabled()).toBe(true);
+
+    // 1. Regex get/update/replace
+    const enabledOnly = await th.getTavernRegexes({ scope: 'all', enable_state: 'enabled' });
+    expect(enabledOnly).toHaveLength(2);
+    const updatedChar = await th.updateTavernRegexesWith(
+      (list: Array<Record<string, unknown>>) => [...list, { id: 'c2', script_name: 'C2', enabled: true, scope: 'character' }],
+      { scope: 'character' },
+    );
+    expect(updatedChar).toHaveLength(2);
+    expect(savedRegexes.character).toHaveLength(2);
+
+    // 2. Worldbook create / rebind / delete
+    expect(await th.createWorldbook('SideLore', [])).toBe(true);
+    expect(await th.createWorldbook('SideLore', [])).toBe(false);
+    expect(th.getWorldbookNames()).toContain('SideLore');
+    await th.rebindCharWorldbooks('current', { primary: 'SideLore', additional: ['MainBook'] });
+    expect(th.getCurrentCharPrimaryLorebook()).toBe('SideLore');
+    expect(await th.deleteWorldbook('SideLore')).toBe(true);
+    expect(th.getCurrentCharPrimaryLorebook()).toBeNull();
+
+    // 3. Preset get / update / create / load / rename / delete
+    expect(th.getPresetNames()).toEqual(['DefaultPreset']);
+    expect(th.getLoadedPresetName()).toBe('DefaultPreset');
+    const updatedPreset = await th.updatePresetWith('in_use', (p: Record<string, unknown>) => ({ ...p, tag: 'v2' }));
+    expect(updatedPreset?.tag).toBe('v2');
+    expect(await th.createPreset('AltPreset', { name: 'AltPreset' })).toBe(true);
+    expect(await th.loadPreset('AltPreset')).toBe(true);
+    expect(th.getLoadedPresetName()).toBe('AltPreset');
+    expect(await th.renamePreset('AltPreset', 'AltPresetV2')).toBe(true);
+    expect(th.getLoadedPresetName()).toBe('AltPresetV2');
+    expect(await th.deletePreset('AltPresetV2')).toBe(true);
+    expect(th.getPresetNames()).toEqual(['DefaultPreset']);
   });
 });

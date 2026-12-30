@@ -24,6 +24,7 @@ import { MvuZodRuntimeHost } from './MvuZodRuntimeHost';
 import { FloorRenderer } from './FloorRenderer';
 import {
   isProseBeautifierScript,
+  type SandboxHelperControlHandler,
   type SandboxMessageMutator,
   type SandboxMessageOp,
   type SandboxMessageResult,
@@ -1509,6 +1510,174 @@ export function AppView() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [enabledHelperSig]);
 
+  const presetNames = useMemo(
+    () => (data?.presets ?? []).map((p) => p.name),
+    [data?.presets],
+  );
+  const activePresetName = activePreset?.name ?? null;
+  const floorCardContext = useMemo(
+    () => ({
+      cardId: activeCard?.id,
+      chatSlot: data?.activeChatSlot,
+      charData: activeCard?.charData ?? cardFrontend?.charData,
+      customExtensions:
+        cardFrontend && activeCard && cardFrontend.cardId === activeCard.id
+          ? cardFrontend.customExtensions
+          : undefined,
+      presetNames,
+      activePresetName,
+    }),
+    [
+      activeCard?.id,
+      data?.activeChatSlot,
+      activeCard?.charData,
+      cardFrontend,
+      presetNames,
+      activePresetName,
+    ],
+  );
+
+  const handleHelperControl = useCallback<SandboxHelperControlHandler>(async ({ op, payload }) => {
+    const app = appRef.current;
+    if (!app) return { ok: false, error: '侧栏尚未连接后端服务' };
+
+    const withConv = (args: Record<string, unknown>) =>
+      windowConvIdRef.current ? { ...args, conversationId: windowConvIdRef.current } : args;
+
+    const scheduleBootstrapSync = () => {
+      void callAppTool(app, 'story_app_bootstrap', withConv({}))
+        .then((res) => {
+          const next = res?.structuredContent as BootstrapData | undefined;
+          if (!res?.isError && next && next.config) {
+            setData((prev) => (prev ? { ...prev, ...next } : next));
+          }
+        })
+        .catch(() => {});
+    };
+
+    try {
+      if (op === 'regexGet') {
+        const res = await callAppTool(
+          app,
+          'story_app_get_regexes',
+          withConv({
+            scope: payload.scope,
+            targetName: typeof payload.targetName === 'string' ? payload.targetName : undefined,
+          }),
+        );
+        const sc = (res?.structuredContent ?? {}) as Record<string, unknown>;
+        return res?.isError ? { ok: false, error: '读取正则失败' } : { ok: true, data: sc };
+      }
+      if (op === 'regexReplace') {
+        const res = await callAppTool(
+          app,
+          'story_app_replace_regexes',
+          withConv({
+            scope: payload.scope,
+            targetName: typeof payload.targetName === 'string' ? payload.targetName : undefined,
+            regexes: Array.isArray(payload.regexes) ? payload.regexes : [],
+            receiptOnly: true,
+          }),
+        );
+        const sc = (res?.structuredContent ?? {}) as Record<string, unknown>;
+        if (res?.isError) return { ok: false, error: '保存正则失败' };
+        if (sc.changed) scheduleBootstrapSync();
+        return { ok: true, data: sc };
+      }
+      if (op === 'worldbookCreate') {
+        const res = await callAppTool(
+          app,
+          'story_app_create_worldbook',
+          withConv({
+            name: String(payload.name ?? ''),
+            entries: Array.isArray(payload.entries) ? payload.entries : undefined,
+          }),
+        );
+        const sc = (res?.structuredContent ?? {}) as Record<string, unknown>;
+        if (res?.isError) return { ok: false, error: '创建世界书失败' };
+        if (sc.created) scheduleBootstrapSync();
+        return { ok: true, data: sc };
+      }
+      if (op === 'worldbookDelete') {
+        const res = await callAppTool(
+          app,
+          'story_app_delete_worldbook',
+          withConv({
+            name: String(payload.name ?? ''),
+          }),
+        );
+        const sc = (res?.structuredContent ?? {}) as Record<string, unknown>;
+        if (res?.isError) return { ok: false, error: '删除世界书失败' };
+        if (sc.deleted) scheduleBootstrapSync();
+        return { ok: true, data: sc };
+      }
+      if (op === 'worldbookRebind') {
+        const res = await callAppTool(
+          app,
+          'story_app_rebind_char_worldbooks',
+          withConv({
+            primary: payload.primary === null ? null : (typeof payload.primary === 'string' ? payload.primary : undefined),
+            additional: Array.isArray(payload.additional) ? payload.additional.map(String) : undefined,
+          }),
+        );
+        const sc = (res?.structuredContent ?? {}) as Record<string, unknown>;
+        if (res?.isError) return { ok: false, error: '重绑世界书失败' };
+        scheduleBootstrapSync();
+        return { ok: true, data: sc };
+      }
+      if (op === 'presetGet') {
+        const res = await callAppTool(app, 'story_app_get_preset_full', {
+          name: String(payload.name ?? 'in_use'),
+        });
+        const sc = (res?.structuredContent ?? {}) as Record<string, unknown>;
+        return res?.isError ? { ok: false, error: '读取预设失败' } : { ok: true, data: sc };
+      }
+      if (op === 'presetReplace') {
+        const res = await callAppTool(app, 'story_app_replace_preset', {
+          name: String(payload.name ?? 'in_use'),
+          preset: payload.preset && typeof payload.preset === 'object' ? payload.preset : {},
+          createIfMissing: Boolean(payload.createIfMissing),
+          receiptOnly: true,
+        });
+        const sc = (res?.structuredContent ?? {}) as Record<string, unknown>;
+        if (res?.isError) return { ok: false, error: '保存预设失败' };
+        if (sc.changed) scheduleBootstrapSync();
+        return { ok: true, data: sc };
+      }
+      if (op === 'presetLoad') {
+        const res = await callAppTool(app, 'story_app_load_preset_by_name', {
+          name: String(payload.name ?? ''),
+        });
+        const sc = (res?.structuredContent ?? {}) as Record<string, unknown>;
+        if (res?.isError) return { ok: false, error: '切换预设失败' };
+        scheduleBootstrapSync();
+        return { ok: true, data: { ok: true, name: String(payload.name ?? ''), ...sc } };
+      }
+      if (op === 'presetDelete') {
+        const res = await callAppTool(app, 'story_app_delete_preset_by_name', {
+          name: String(payload.name ?? ''),
+        });
+        const sc = (res?.structuredContent ?? {}) as Record<string, unknown>;
+        if (res?.isError) return { ok: false, error: '删除预设失败' };
+        scheduleBootstrapSync();
+        return { ok: true, data: { ok: true, ...sc } };
+      }
+      if (op === 'presetRename') {
+        const res = await callAppTool(app, 'story_app_rename_preset', {
+          oldName: String(payload.oldName ?? ''),
+          newName: String(payload.newName ?? ''),
+        });
+        const sc = (res?.structuredContent ?? {}) as Record<string, unknown>;
+        if (res?.isError) return { ok: false, error: '重命名预设失败' };
+        scheduleBootstrapSync();
+        return { ok: true, data: { ok: true, ...sc } };
+      }
+      return { ok: false, error: `未知控制操作: ${String(op)}` };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  }, []);
+
   const lastStatSaveJsonRef = useRef<string>('');
   const handleSilentStatUpdate = useCallback((nextStat: Record<string, unknown>) => {
     const serialized = stableStringify(nextStat ?? {});
@@ -1864,6 +2033,9 @@ export function AppView() {
       <MvuZodRuntimeHost
         runtimeRevision={runtimeRevision}
         onReadyChange={setRuntimeReady}
+        onHelperControl={handleHelperControl}
+        presetNames={presetNames}
+        activePresetName={activePresetName}
         frontend={cardFrontend && activeCard && cardFrontend.cardId === activeCard.id ? cardFrontend : null}
         statData={data.statData ?? {}}
         userName={data.config.userName || 'User'}
@@ -2123,6 +2295,8 @@ export function AppView() {
                     />
                   ) : (
                     <FloorRenderer
+                      cardContext={floorCardContext}
+                      onHelperControl={handleHelperControl}
                       key={`opening-${activeCard.id}-${gIdx}`}
                       narrative={currentOpening
                         .replace(/\{\{char\}\}|<char>/gi, activeCard.name)
@@ -2452,6 +2626,8 @@ export function AppView() {
                       />
                     ) : (
                       <FloorRenderer
+                        cardContext={floorCardContext}
+                        onHelperControl={handleHelperControl}
                         narrative={t.narrative}
                         messageId={t.index}
                         depth={depth}
@@ -5066,7 +5242,9 @@ export function AppView() {
                     <div>
                       <strong>🧠 记忆插件（滑动窗口 + 逐楼小总结）</strong>
                       <div className="muted" style={{ marginTop: 2 }}>
-                        开启后，每轮正文末尾要求模型附带约 {memCfg.summaryLengthHint} 字 <code>&lt;memory_summary&gt;</code>；发送上下文时仅最新 {memCfg.recentFullFloors} 楼喂完整正文，更早楼层全部只喂小总结。
+                        {memCfg.usePresetSummary
+                          ? `开启后直接复用当前预设输出的小总结（如 <summary> 场记卡），不再要求额外输出 <memory_summary>；仅最新 ${memCfg.recentFullFloors} 楼喂完整正文。`
+                          : `开启后，每轮正文末尾要求模型附带约 ${memCfg.summaryLengthHint} 字 <memory_summary>；发送上下文时仅最新 ${memCfg.recentFullFloors} 楼喂完整正文，更早楼层全部只喂小总结。`}
                       </div>
                     </div>
                     <button
@@ -5081,6 +5259,28 @@ export function AppView() {
                       {memCfg.enabled ? '● 总开关：已开启' : '○ 总开关：已关闭'}
                     </button>
                   </div>
+
+                  <label
+                    className="row"
+                    style={{ alignItems: 'center', justifyContent: 'flex-start', gap: 8, marginTop: 8, cursor: 'pointer', fontSize: 12 }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={Boolean(memCfg.usePresetSummary)}
+                      onChange={(e) =>
+                        patchMemory(
+                          { usePresetSummary: e.target.checked },
+                          e.target.checked
+                            ? '已开启「复用预设小总结」：将直接使用预设自带的 <summary> 场记卡'
+                            : '已切换回内置 <memory_summary> 总结契约',
+                        )
+                      }
+                    />
+                    <span>
+                      <strong>直接复用预设自带小总结</strong>
+                      <span className="muted">（如小猫之神预设已自带 <code>&lt;summary&gt;</code> 场记卡时勾选，省 Token 零重复）</span>
+                    </span>
+                  </label>
 
                   <div className="mem-stats-bar">
                     <span>
@@ -5337,6 +5537,9 @@ export function AppView() {
                     frontend={cardFrontend}
                     helperRuntimeReady={runtimeReady}
                     hideImages={hideImages}
+                    onHelperControl={handleHelperControl}
+                    presetNames={presetNames}
+                    activePresetName={activePresetName}
                     onRestartHelperRuntime={() => setRuntimeRevision((revision) => revision + 1)}
                     statData={data.statData ?? {}}
                     userName={data.config.userName || 'User'}

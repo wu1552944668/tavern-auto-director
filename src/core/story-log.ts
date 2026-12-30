@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type {
@@ -158,8 +159,15 @@ export class StoryLogStore {
 
   deleteSlot(storyKey: string): void {
     const p = this.filePath(storyKey);
-    if (fs.existsSync(p)) {
+    try {
+      fs.unlinkSync(p + '.swipes');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+    try {
       fs.unlinkSync(p);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     }
   }
 
@@ -185,7 +193,7 @@ export class StoryLogStore {
     const existing = this.readTurns(storyKey);
     const turn: StoryTurn = {
       ...input,
-      turnId: `turn-${Date.now()}-${existing.length + 1}`,
+      turnId: `turn-${randomUUID()}`,
       index: existing.length + 1,
       createdAt: new Date().toISOString(),
     };

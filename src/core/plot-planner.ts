@@ -13,8 +13,8 @@ import type { DirectorStallInfo } from './story-director.js';
 
 /** One world-book entry whose full text is shown to the planner this turn. */
 export interface PlannerMatchedLoreEntry {
-  /** World-book index id shown to the planner (`L001` …). */
-  id: string;
+  /** Only entries listed in the title index carry an `L001` id; unindexed matches still provide full text. */
+  id?: string;
   /** Rendered block (`### L001 标题\n正文`). */
   text: string;
   /** `${bookId}:${uid}#${content digest}` — identifies the entry text for cross-turn dedupe. */
@@ -87,8 +87,6 @@ const LORE_OPEN_RE = /<\s*lore\b[^>]*>([^\n<]*)/gi;
 export const PLANNER_LORE_MAX_PROMOTIONS = 6;
 const LORE_INDEX_MAX_ENTRIES = 150;
 const LORE_INDEX_MAX_CHARS = 8_000;
-const LORE_MATCHED_MAX_ENTRY_CHARS = 800;
-const LORE_MATCHED_MAX_CHARS = 8_000;
 
 export function extractRecalledChronicleCodes(text: string): string[] {
   if (!text) return [];
@@ -222,15 +220,15 @@ export function buildPlannerLoreIndex(
 
 /**
  * Structured full-text blocks for the entries the same keyword scan the writer uses would activate
- * for these messages (constants plus matches), capped per entry and in total.
+ * for these messages (constants plus matches), including full text even when beyond the 150-entry title index.
  */
 export function buildPlannerMatchedLoreEntries(
   books: ReadonlyArray<Lorebook | null | undefined>,
   scanMessages: ReadonlyArray<string>,
   index: PlannerLoreIndex,
-): { entries: PlannerMatchedLoreEntry[]; skipped: number } {
+): PlannerMatchedLoreEntry[] {
   const usable = books.filter((b): b is Lorebook => Boolean(b));
-  if (usable.length === 0 || index.total === 0) return { entries: [], skipped: 0 };
+  if (usable.length === 0 || index.total === 0) return [];
 
   const idByKey = new Map<string, string>();
   for (const entry of index.entries.values()) {
@@ -245,45 +243,24 @@ export function buildPlannerMatchedLoreEntries(
   });
   const active = [...scan.constantBefore, ...scan.constantAfter, ...scan.triggered];
 
-  const entries: PlannerMatchedLoreEntry[] = [];
-  let used = 0;
-  let skipped = 0;
-  for (const item of active) {
-    const id = idByKey.get(`${item.bookId}:${item.entry.uid}`);
-    if (!id) continue;
-    const body = item.entry.content.trim().slice(0, LORE_MATCHED_MAX_ENTRY_CHARS);
-    const text = `### ${id} ${item.entry.comment.trim() || '未命名词条'}${item.entry.constant ? '（常驻）' : ''}\n${body}`;
-    if (used + text.length > LORE_MATCHED_MAX_CHARS) {
-      skipped += 1;
-      continue;
-    }
-    used += text.length;
-    entries.push({ id, text, token: `${item.bookId}:${item.entry.uid}#${shortDigest(text)}` });
-  }
-  return { entries, skipped };
+  return active.map(({ entry, entryKey }) => {
+    const id = idByKey.get(entryKey);
+    const title = entry.comment.trim() || '未命名词条';
+    const text = `### ${id ? id + ' ' : ''}${title}${entry.constant ? '（常驻）' : ''}\n${entry.content.trim()}`;
+    return { id, text, token: `${entryKey}#${shortDigest(text)}` };
+  });
 }
 
-/** Joins matched-lore blocks into the text a full (fresh planner) task prompt shows. */
-export function formatPlannerMatchedLoreBlocks(
-  entries: ReadonlyArray<PlannerMatchedLoreEntry>,
-  skipped = 0,
-): string {
-  const sections = entries.map((e) => e.text);
-  if (skipped > 0) sections.push(`（另有 ${skipped} 条命中词条因长度上限未展开，见索引）`);
-  return sections.join('\n\n');
+export function formatPlannerMatchedLoreBlocks(entries: ReadonlyArray<PlannerMatchedLoreEntry>): string {
+  return entries.map((e) => e.text).join('\n\n');
 }
 
-/**
- * Full text of the entries the same keyword scan the writer uses would activate for these messages
- * (constants plus matches), capped per entry and in total. Everything else stays index-only.
- */
 export function buildPlannerMatchedLoreText(
   books: ReadonlyArray<Lorebook | null | undefined>,
   scanMessages: ReadonlyArray<string>,
   index: PlannerLoreIndex,
 ): string {
-  const { entries, skipped } = buildPlannerMatchedLoreEntries(books, scanMessages, index);
-  return formatPlannerMatchedLoreBlocks(entries, skipped);
+  return formatPlannerMatchedLoreBlocks(buildPlannerMatchedLoreEntries(books, scanMessages, index));
 }
 
 /** Maps ids the planner named back to entries; unknown ids and duplicates are dropped. */

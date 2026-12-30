@@ -18,6 +18,7 @@ import {
   type PendingForkContext,
   type PeriodicAnalyzerSecrets,
   type Preset,
+  type RegexScript,
   type SessionRuntime,
   type SessionSnapshot,
   type StoryDirectorState,
@@ -331,6 +332,21 @@ export class TavernStorage {
 
   saveGlobalHelperScripts(scripts: TavernHelperScript[]): TavernHelperScript[] {
     const p = this.subPath('global-helpers.json');
+    try {
+      writeJsonAtomic(p, scripts);
+    } finally {
+      this.invalidateCache(p);
+    }
+    return scripts;
+  }
+
+  getGlobalRegexScripts(): RegexScript[] {
+    const raw = this.readJsonCached<unknown>(this.subPath('global-regexes.json'));
+    return Array.isArray(raw) ? (raw as RegexScript[]) : [];
+  }
+
+  saveGlobalRegexScripts(scripts: RegexScript[]): RegexScript[] {
+    const p = this.subPath('global-regexes.json');
     try {
       writeJsonAtomic(p, scripts);
     } finally {
