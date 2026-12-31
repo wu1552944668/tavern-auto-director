@@ -60,27 +60,39 @@ export function normalizeInlineHtmlForHideImages(html: string, hideImages?: bool
   if (!hideImages || !html) return html;
   return html
     .replace(/<style\b[^>]*>[\s\S]*?<\/style\s*>/gi, '')
-    .replace(/\bstyle\s*=\s*(?:"([^"]*)"|'([^']*)')/gi, (_full, dq?: string, sq?: string) => {
-      const rawStyle = dq ?? sq ?? '';
-      const kept: string[] = [];
-      for (const rawDecl of rawStyle.split(';')) {
-        const decl = rawDecl.trim();
-        if (!decl) continue;
-        const colonIdx = decl.indexOf(':');
-        if (colonIdx <= 0) continue;
-        const prop = decl.slice(0, colonIdx).trim();
-        let val = decl.slice(colonIdx + 1).replace(/\s*!important\b/gi, '').trim();
-        if (VISUAL_STYLE_PROP_RE.test(prop)) continue;
-        if (/url\s*\(|linear-gradient|radial-gradient/i.test(val)) continue;
-        if (BORDER_SHORTHAND_PROP_RE.test(prop)) {
-          val = val.replace(
-            /#[0-9a-f]{3,8}\b|rgba?\s*\([^)]*\)|hsla?\s*\([^)]*\)/gi,
-            'rgba(255,255,255,0.16)',
-          );
-        }
-        kept.push(`${prop}: ${val}`);
+    .replace(/<img\b(?:[^<>"']|"[^"]*"|'[^']*')*>/gi, '')
+    .replace(/<([a-zA-Z][\w:-]*)\b((?:[^<>"']|"[^"]*"|'[^']*')*)>/g, (_tagFull, tagName: string, attrs: string) => {
+      if (!attrs) return `<${tagName}>`;
+      let cleanedAttrs = attrs;
+      if (tagName.toLowerCase() === 'font') {
+        cleanedAttrs = cleanedAttrs.replace(/\s+color\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
       }
-      return kept.length > 0 ? `style="${kept.join('; ')}"` : '';
+      cleanedAttrs = cleanedAttrs.replace(
+        /\s*style\s*=\s*(?:"([^"]*)"|'([^']*)')/gi,
+        (_full, dq?: string, sq?: string) => {
+          const rawStyle = dq ?? sq ?? '';
+          const kept: string[] = [];
+          for (const rawDecl of rawStyle.split(';')) {
+            const decl = rawDecl.trim();
+            if (!decl) continue;
+            const colonIdx = decl.indexOf(':');
+            if (colonIdx <= 0) continue;
+            const prop = decl.slice(0, colonIdx).trim();
+            let val = decl.slice(colonIdx + 1).replace(/\s*!important\b/gi, '').trim();
+            if (VISUAL_STYLE_PROP_RE.test(prop)) continue;
+            if (/url\s*\(|linear-gradient|radial-gradient/i.test(val)) continue;
+            if (BORDER_SHORTHAND_PROP_RE.test(prop)) {
+              val = val.replace(
+                /#[0-9a-f]{3,8}\b|rgba?\s*\([^)]*\)|hsla?\s*\([^)]*\)/gi,
+                'rgba(255,255,255,0.16)',
+              );
+            }
+            kept.push(`${prop}: ${val}`);
+          }
+          return kept.length > 0 ? ` style="${kept.join('; ')}"` : '';
+        },
+      );
+      return `<${tagName}${cleanedAttrs}>`;
     });
 }
 
@@ -123,33 +135,6 @@ interface FloorRendererProps {
   onReplaceWorldbook?: (bookName: string, entries: SandboxWorldbookEntry[], allowEmpty?: boolean) => void;
   onSelectGreeting?: (index: number) => void;
   onMutateMessages?: SandboxMessageMutator;
-}
-
-function renderProseText(text: string, keyPrefix: string) {
-  const paragraphs = text
-    .split(/\n+/)
-    .map((p) => p.trim())
-    .filter(Boolean);
-
-  return (
-    <div key={keyPrefix} className="story-prose">
-      {paragraphs.map((p, i) => {
-        const isDialogue =
-          (p.startsWith('「') && p.endsWith('」')) ||
-          (p.startsWith('『') && p.endsWith('』')) ||
-          (p.startsWith('“') && p.endsWith('”')) ||
-          p.startsWith('>');
-        if (isDialogue) {
-          return (
-            <blockquote key={i} className="story-quote">
-              {p.replace(/^>\s*/, '')}
-            </blockquote>
-          );
-        }
-        return <p key={i}>{p}</p>;
-      })}
-    </div>
-  );
 }
 
 /**
@@ -757,7 +742,6 @@ export function FloorRenderer({
               />
             );
           }
-          if (!enableRegex) return renderProseText(seg.content, `txt-${idx}`);
           return (
             <div
               key={`txt-${idx}`}

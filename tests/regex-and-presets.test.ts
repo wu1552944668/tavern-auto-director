@@ -5,7 +5,12 @@ import { evaluateMacros } from '../src/core/macro-engine.js';
 import { compilePreset, parsePresetJson } from '../src/core/preset-parser.js';
 import { applyRegexScripts, foldUnknownCustomTags, splitFloorSegments, validateNarrativeHasProse } from '../src/core/regex-engine.js';
 import { applyMvuUpdates } from '../src/core/mvu-engine.js';
-import { buildSandboxedSrcDoc, parseSlashCommandAction, parseSlashCommandToMessage } from '../src/ui/sandbox-shim.js';
+import {
+  buildSandboxedSrcDoc,
+  parseSlashCommandAction,
+  parseSlashCommandToMessage,
+  proseTextToStMesHtml,
+} from '../src/ui/sandbox-shim.js';
 import { applyHideImagesToSrcDoc, normalizeInlineHtmlForHideImages } from '../src/ui/FloorRenderer.js';
 import { renderEjsTemplate } from '../src/core/ejs-engine.js';
 
@@ -476,5 +481,43 @@ describe('synthetic multi-preset compilation & regex pipeline regression', () =>
       { kind: 'widget', html: crlfWidget },
       { kind: 'text', content: '正文' },
     ]);
+  });
+
+  it('renders SillyTavern inline colored <span>, HTML character entities (&#x300E;), and fenced status blocks cleanly while neutralizing XSS', () => {
+    const greetingSample = [
+      '艾琳露出微笑：<span style=\'color: #FF3333\'>&#x300E;可是我们之间的契约…？&#x300F;</span>她眨了眨眼。',
+      '',
+      '```json',
+      '&#x300E;初次见面&#x300F;',
+      '[Day 1|6:30pm | 教室走廊 | 晴朗]',
+      '角色姓名: [诺兰 & 艾琳]',
+      '```',
+    ].join('\n');
+
+    const renderedNormal = proseTextToStMesHtml(greetingSample, true);
+    // Inline colored span stays real HTML, entities decoded to 『...』
+    expect(renderedNormal).toContain("<span style='color: #FF3333'><q>『可是我们之间的契约…？』</q></span>");
+    expect(renderedNormal).not.toContain('&lt;span');
+    expect(renderedNormal).not.toContain('&#x300E;');
+    // Multi-line fenced block preserves line breaks, strips `json`, and decodes entities
+    expect(renderedNormal).toContain('<pre class="story-codeblock"><code class="language-json">『初次见面』\n[Day 1|6:30pm | 教室走廊 | 晴朗]\n角色姓名: [诺兰 &amp; 艾琳]</code></pre>');
+
+    // In hideImages mode, inline color style is cleanly stripped to <span> without leaving escaped `<span >`
+    const renderedHideImg = normalizeInlineHtmlForHideImages(renderedNormal, true);
+    expect(renderedHideImg).toContain('<span><q>『可是我们之间的契约…？』</q></span>');
+    expect(renderedHideImg).not.toContain('#FF3333');
+    expect(renderedHideImg).not.toContain('&lt;span');
+
+    // XSS payloads (direct and entity-encoded) are strictly neutralized
+    const xss = proseTextToStMesHtml(
+      '<script>alert(1)</script><span onclick="evil()" style="color:expression(alert(1))">&#x3c;img src=x onerror=alert(1)&#x3e;</span><img src="javascript:alert(1)" onerror="evil()">',
+      true,
+    );
+    expect(xss).not.toContain('<script>');
+    expect(xss).not.toContain('onclick');
+    expect(xss).not.toContain('onerror="evil()"');
+    expect(xss).not.toContain('javascript:');
+    expect(xss).not.toContain('expression(');
+    expect(xss).toContain('<span>&lt;img src=x onerror=alert(1)&gt;</span><img>');
   });
 });

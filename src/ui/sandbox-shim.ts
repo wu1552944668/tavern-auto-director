@@ -492,20 +492,156 @@ function escapeHtmlBasic(s: string): string {
     .replace(/"/g, '&quot;');
 }
 
+const NAMED_HTML_ENTITIES: Record<string, string> = {
+  nbsp: '\u00a0',
+  ensp: '\u2002',
+  emsp: '\u2003',
+  thinsp: '\u2009',
+  quot: '"',
+  apos: "'",
+  amp: '&',
+  lt: '<',
+  gt: '>',
+  ndash: '–',
+  mdash: '—',
+  hellip: '…',
+  ldquo: '“',
+  rdquo: '”',
+  lsquo: '‘',
+  rsquo: '’',
+  laquo: '«',
+  raquo: '»',
+  bull: '•',
+  middot: '·',
+  hearts: '♥',
+  spades: '♠',
+  clubs: '♣',
+  diams: '♦',
+  times: '×',
+  divide: '÷',
+  plusmn: '±',
+  deg: '°',
+  copy: '©',
+  reg: '®',
+  trade: '™',
+};
+
+function decodeHtmlCharRefs(input: string): string {
+  if (!input || !input.includes('&')) return input;
+  return input
+    .replace(/&#x([0-9a-fA-F]{1,6});/g, (m, hex: string) => {
+      const code = parseInt(hex, 16);
+      if (
+        Number.isFinite(code) &&
+        ((code >= 0x20 && code <= 0xd7ff) || (code >= 0xe000 && code <= 0x10ffff) || code === 0x09 || code === 0x0a)
+      ) {
+        return String.fromCodePoint(code);
+      }
+      return m;
+    })
+    .replace(/&#(\d{1,7});/g, (m, dec: string) => {
+      const code = parseInt(dec, 10);
+      if (
+        Number.isFinite(code) &&
+        ((code >= 0x20 && code <= 0xd7ff) || (code >= 0xe000 && code <= 0x10ffff) || code === 0x09 || code === 0x0a)
+      ) {
+        return String.fromCodePoint(code);
+      }
+      return m;
+    })
+    .replace(/&([a-zA-Z]{2,8});/g, (m, name: string) => {
+      const hit = NAMED_HTML_ENTITIES[name.toLowerCase()];
+      return hit !== undefined ? hit : m;
+    });
+}
+
+const SAFE_INLINE_PROSE_TAG_RE =
+  /<\/?(?:span|font|b|strong|i|em|u|s|strike|del|ins|mark|small|sub|sup|ruby|rt|rp|q|cite|abbr|br|wbr|img)\b(?:[^<>"']|"[^"]*"|'[^']*')*>/gi;
+
+function sanitizeInlineProseTag(rawTag: string): string {
+  return rawTag
+    .replace(/[\s/]+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+    .replace(/\s*(?:href|src|xlink:href)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi, (full, d?: string, s?: string, u?: string) => {
+      const decoded = decodeHtmlCharRefs(d ?? s ?? u ?? '').replace(/[\u0000-\u0020]+/g, '').toLowerCase();
+      if (decoded.startsWith('javascript:') || decoded.startsWith('vbscript:') || decoded.startsWith('data:text/html')) {
+        return '';
+      }
+      return full;
+    })
+    .replace(/\s*style\s*=\s*(?:"([^"]*)"|'([^']*)')/gi, (full, dq?: string, sq?: string) => {
+      const css = dq ?? sq ?? '';
+      if (/@import|javascript:|expression\s*\(/i.test(css)) return '';
+      return full;
+    })
+    .replace(/\s+>/g, '>');
+}
+
 export function proseTextToStMesHtml(text: string, separateLines = false): string {
-  // Code spans can contain literal HTML comments. Escape every input fragment before adding markup.
-  const formatText = (part: string) => escapeHtmlBasic(part)
+  if (!text) return '';
+
+  // 1. Extract multi-line fenced code/status blocks (```json ... ``` / ~~~ ... ~~~) first so
+  //    line breaks are preserved and the opening info language string (`json`) is never leaked.
+  const fencedBlocks: string[] = [];
+  const withoutFences = text.replace(
+    /(?:^|\r?\n)[ \t]{0,3}(`{3,}|~{3,})[ \t]*([^\r\n`~]*)\r?\n([\s\S]*?)(?:\r?\n[ \t]{0,3}\1[ \t]*(?=\r?\n|$)|$)/g,
+    (_full, _fence: string, rawLang: string, rawBody: string) => {
+      const lang = rawLang.trim().split(/\s+/)[0]?.replace(/[^a-zA-Z0-9_-]/g, '') ?? '';
+      const decodedBody = decodeHtmlCharRefs(rawBody.replace(/\r\n/g, '\n').replace(/^\n+|\n+$/g, ''));
+      const langAttr = lang ? ` class="language-${lang}"` : '';
+      const idx = fencedBlocks.length;
+      fencedBlocks.push(`<pre class="story-codeblock"><code${langAttr}>${escapeHtmlBasic(decodedBody)}</code></pre>`);
+      return `\n\n\u0000TAVERN_FENCE_${idx}\u0000\n\n`;
+    },
+  );
+
+  // 2. Preserve sanitized SillyTavern inline HTML tags (<span style=...>, <font color=...>, <ruby>, <br>, etc.)
+  //    and decode HTML character entities (e.g. &#x300E; -> 『) BEFORE escaping untrusted `<` / `>`.
+  const inlineTags: string[] = [];
+  const formatPlainChunk = (plain: string) =>
+    escapeHtmlBasic(decodeHtmlCharRefs(plain))
       .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
       .replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>')
       .replace(/“[^”\n]+”|「[^」\n]+」|『[^』\n]+』/g, '<q>$&</q>');
+
+  const formatText = (part: string) => {
+    if (!part) return '';
+    let out = '';
+    let cur = 0;
+    for (const m of part.matchAll(SAFE_INLINE_PROSE_TAG_RE)) {
+      const idx = m.index ?? 0;
+      if (idx > cur) {
+        out += formatPlainChunk(part.slice(cur, idx));
+      }
+      const tagTokenIdx = inlineTags.length;
+      inlineTags.push(sanitizeInlineProseTag(m[0]));
+      out += `\u0000TAVERN_ITAG_${tagTokenIdx}\u0000`;
+      cur = idx + m[0].length;
+    }
+    if (cur < part.length) {
+      out += formatPlainChunk(part.slice(cur));
+    }
+    return out;
+  };
+
   let escaped = '';
   let offset = 0;
-  for (const token of text.matchAll(/<!--[\s\S]*?-->|(?<!`)(`+)(?!`)([\s\S]*?)(?<!`)\1(?!`)/g)) {
-    escaped += formatText(text.slice(offset, token.index));
-    if (token[1]) escaped += '<code>' + escapeHtmlBasic(token[2].replace(/\r?\n/g, ' ')) + '</code>';
-    offset = token.index + token[0].length;
+  for (const token of withoutFences.matchAll(
+    /\u0000TAVERN_FENCE_\d+\u0000|<!--[\s\S]*?-->|(?<!`)(`+)(?!`)([\s\S]*?)(?<!`)\1(?!`)/g,
+  )) {
+    escaped += formatText(withoutFences.slice(offset, token.index));
+    if (token[0].startsWith('\u0000TAVERN_FENCE_')) {
+      escaped += token[0];
+    } else if (token[1]) {
+      escaped += '<code>' + escapeHtmlBasic(decodeHtmlCharRefs(token[2].replace(/\r?\n/g, ' '))) + '</code>';
+    }
+    offset = (token.index ?? 0) + token[0].length;
   }
-  escaped += formatText(text.slice(offset));
+  escaped += formatText(withoutFences.slice(offset));
+  escaped = escaped.replace(
+    /\u0000TAVERN_ITAG_(\d+)\u0000/g,
+    (_m, idxStr: string) => inlineTags[Number(idxStr)] ?? '',
+  );
+
   const lines = escaped.split(/\r?\n/);
   const blocks: string[] = [];
   let para: string[] = [];
@@ -521,6 +657,13 @@ export function proseTextToStMesHtml(text: string, separateLines = false): strin
     const trimmed = rawLine.trim();
     if (!trimmed) {
       flushPara();
+      continue;
+    }
+    const fenceMatch = /^\u0000TAVERN_FENCE_(\d+)\u0000$/.exec(trimmed);
+    if (fenceMatch) {
+      flushPara();
+      const blockHtml = fencedBlocks[Number(fenceMatch[1])];
+      if (blockHtml) blocks.push(blockHtml);
       continue;
     }
     if (/^[-*_]{3,}$/.test(trimmed)) {
@@ -561,6 +704,8 @@ export function buildProseBeautifierSrcDoc(
 #chat .mes_text p { margin: 0 0 0.85em 0; }
 #chat .mes_text p:last-child { margin-bottom: 0; }
 #chat .mes_text q { quotes: none; color: #99c69b; }
+#chat .mes_text span[style] q, #chat .mes_text font[color] q { color: inherit; }
+#chat .mes_text pre.story-codeblock { margin: 0.75em 0; padding: 10px 12px; border-radius: 8px; background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.12); white-space: pre-wrap; word-break: break-word; font-family: inherit; font-size: 0.94em; line-height: 1.65; }
 </style>
 <div id="chat">
   <div class="mes" mesid="${mesId}" is_user="false" ch_name="${safeChar}">

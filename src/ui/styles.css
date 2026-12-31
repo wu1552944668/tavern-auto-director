@@ -599,6 +599,35 @@ body {
   margin-bottom: 0;
 }
 
+.story-prose q {
+  quotes: none;
+}
+
+.story-prose q::before,
+.story-prose q::after {
+  content: none;
+}
+
+.story-prose pre.story-codeblock {
+  margin: 0.75em 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--ink-border);
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: inherit;
+  font-size: calc(var(--prose-font-size) * 0.94);
+  line-height: 1.65;
+  color: var(--ink-text);
+}
+
+.story-prose pre.story-codeblock code {
+  font-family: inherit;
+  background: transparent;
+  padding: 0;
+}
+
 .story-quote {
   margin: 0.7em 0;
   padding: 2px 0 2px 12px;
