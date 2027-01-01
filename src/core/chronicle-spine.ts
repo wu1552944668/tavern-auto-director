@@ -1,3 +1,4 @@
+import { blankSpans, findProtectedSpans, removeSpans, type TextSpan } from './text-ranges.js';
 import type { StoryChronicleSnapshot, StoryDirectorState } from './types.js';
 
 export const DEFAULT_CHRONICLE_TEMPLATE = [
@@ -35,7 +36,7 @@ export const CHRONICLE_PRINCIPLES_PROMPT = [
   '• {人物间关系进展}',
 ].join('\n');
 
-const CHRONICLE_BLOCK_RE = /<\s*chronicle\b[^>]*>([\s\S]*?)<\/\s*chronicle\s*>/i;
+const CHRONICLE_BLOCK_RE = /<\s*chronicle\b[^>]*>((?:(?!<\s*chronicle\b)[\s\S])*?)<\/\s*chronicle\s*>/gi;
 
 /**
  * Sanitizes a chronicle text to enforce Principle #6 (zero XML tags inside pure-text narrative)
@@ -65,13 +66,29 @@ export function extractAndStripChronicleBlock(rawText: string): {
   chronicle?: string;
 } {
   if (!rawText) return { strippedText: '' };
-  const match = rawText.match(CHRONICLE_BLOCK_RE);
-  if (match) {
-    const chronicle = sanitizeChronicleSpineText(match[1]);
-    const strippedText = rawText.replace(CHRONICLE_BLOCK_RE, '').replace(/\n{3,}/g, '\n\n').trim();
+  const protectedSpans = findProtectedSpans(rawText, {
+    cotBlocks: true,
+    fencedCode: true,
+    inlineCode: true,
+  });
+  const scannable = blankSpans(rawText, protectedSpans);
+  const spans: TextSpan[] = [];
+  let lastChronicle = '';
+  for (const m of scannable.matchAll(CHRONICLE_BLOCK_RE)) {
+    const start = m.index ?? 0;
+    const end = start + m[0].length;
+    spans.push({ start, end });
+    const openEnd = scannable.indexOf('>', start) + 1;
+    const closeIdx = scannable.lastIndexOf('<', end - 1);
+    const inner = openEnd > 0 && closeIdx >= openEnd ? rawText.slice(openEnd, closeIdx) : (m[1] ?? '');
+    const sanitized = sanitizeChronicleSpineText(inner);
+    if (sanitized) lastChronicle = sanitized;
+  }
+  if (spans.length > 0) {
+    const strippedText = removeSpans(rawText, spans).replace(/\n{3,}/g, '\n\n').trim();
     return {
       strippedText,
-      ...(chronicle ? { chronicle } : {}),
+      ...(lastChronicle ? { chronicle: lastChronicle } : {}),
     };
   }
   return { strippedText: rawText };

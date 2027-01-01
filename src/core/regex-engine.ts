@@ -145,7 +145,7 @@ const PAIRED_COT_BLOCK_RE =
 const UNCLOSED_COT_TAIL_RE =
   /<(?:[a-z0-9_-]*(?:think|thought|reason|scratchpad)[a-z0-9_-]*|cot|report_nya)(~?)(?:\s[^>]*)?>[\s\S]*$/i;
 const META_BLOCK_RE =
-  /<(update|updatevariable|memory_summary|char_state_update|characters)(?:\s[^>]*)?>[\s\S]*?<\/\1\s*>|<StatusPlaceHolderImpl\s*\/>|<!--[\s\S]*?-->/gi;
+  /<(update|updatevariable|memory_summary|char_state_update|character_matrix_delta|characters)(?:\s[^>]*)?>(?:(?!<\1\b)[\s\S])*?<\/\1\s*>|<StatusPlaceHolderImpl\s*\/>|<!--[\s\S]*?-->/gi;
 
 /**
  * Validates that a model output containing a CoT tag (`<think_nya>`, `<think>`, etc.) actually

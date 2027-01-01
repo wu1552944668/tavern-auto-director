@@ -43,9 +43,9 @@ export const DEFAULT_DIRECTOR_STALL_FLOORS = 15;
 
 const DIRECTOR_HISTORY_MAX = 20;
 const RECEIPT_MAX = 12;
-const DIRECTOR_BLOCK_RE = /<\s*director\b[^>]*>([\s\S]*?)<\/\s*director\s*>/i;
-const PLOT_BLOCK_RE = /<\s*plot\b[^>]*>([\s\S]*?)<\/\s*plot\s*>/i;
-const SPARK_BLOCK_RE = /<\s*spark\b[^>]*>[\s\S]*?<\/\s*spark\s*>/gi;
+const DIRECTOR_BLOCK_RE = /<\s*director\b[^>]*>((?:(?!<\s*director\b)[\s\S])*?)<\/\s*director\s*>/i;
+const PLOT_BLOCK_RE = /<\s*plot\b[^>]*>((?:(?!<\s*plot\b)[\s\S])*?)<\/\s*plot\s*>/i;
+const SPARK_BLOCK_RE = /<\s*spark\b[^>]*>(?:(?!<\s*spark\b)[\s\S])*?<\/\s*spark\s*>/gi;
 
 /** Lower bound a `minSpacing` setting imposes on the gap between two director runs (0 = none). */
 export function directorSpacingFloor(minSpacing: unknown): number {

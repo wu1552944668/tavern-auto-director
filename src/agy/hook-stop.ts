@@ -157,7 +157,10 @@ export async function handleStopHook(
     extractedMem.matchedTag === 'memory_summary' ? extractedMem.strippedText : cleanedText;
   const { strippedText: rawPersistedNarrative, updates: charUpdates } =
     extractAndStripCharacterStateUpdates(afterMem);
-  let persistedNarrative = rawPersistedNarrative;
+  // Post-strip invariant: never allow metadata stripping to accidentally destroy validated story prose
+  let persistedNarrative = validateNarrativeHasProse(rawPersistedNarrative).ok
+    ? rawPersistedNarrative
+    : afterMem;
   if (config.rewriteEngine?.enabled && config.rewriteEngine.applyOnCommit !== false) {
     const rewriteDoc = storage.getRewriteDocument();
     if (rewriteDoc) {

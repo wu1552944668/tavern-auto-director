@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { blankSpans, findProtectedSpans, removeSpans, type TextSpan } from './text-ranges.js';
 import type {
   CharacterNodeState,
   PhasedStageItem,
@@ -484,7 +485,8 @@ export function mergeCharacterMatrix(
   return base;
 }
 
-const CHAR_BLOCK_TAG_RE = /<\s*(?:characters|char_state_update|character_matrix_delta)\b[^>]*>([\s\S]*?)<\/\s*(?:characters|char_state_update|character_matrix_delta)\s*>/gi;
+const CHAR_BLOCK_TAG_RE =
+  /<\s*(characters|char_state_update|character_matrix_delta)\b[^>]*>((?:(?!<\s*(?:characters|char_state_update|character_matrix_delta)\b)[\s\S])*?)<\/\s*\1\s*>/gi;
 
 function mapFieldKey(rawKey: string): keyof PartialCharacterNodeUpdate | null {
   const k = rawKey.replace(/[\s🩺💭🕸️🏔️🎯🌧️☕🔒🤝🎭🎲*•\-]/g, '').toLowerCase();
@@ -644,18 +646,37 @@ export function extractAndStripCharacterStateUpdates(rawText: string): {
   updates: PartialCharacterNodeUpdate[];
 } {
   if (!rawText) return { strippedText: '', updates: [] };
+  // Blank out CoT blocks (<think_nya>, <think>, etc.), fenced code blocks, and inline backtick code spans
+  // so a literal checklist mention like ``⑦ 确认格式：... → `<char_state_update>` `` inside <think_nya>
+  // can NEVER bridge across </think_nya> and swallow the entire story prose!
+  const protectedSpans = findProtectedSpans(rawText, {
+    cotBlocks: true,
+    fencedCode: true,
+    inlineCode: true,
+  });
+  const scannable = blankSpans(rawText, protectedSpans);
+
   const updates: PartialCharacterNodeUpdate[] = [];
-  for (const m of rawText.matchAll(CHAR_BLOCK_TAG_RE)) {
-    const parsed = parseCharacterUpdatesFromBlockBody(m[1]);
+  const spansToStrip: TextSpan[] = [];
+  for (const m of scannable.matchAll(CHAR_BLOCK_TAG_RE)) {
+    const start = m.index ?? 0;
+    const end = start + m[0].length;
+    const tagLower = (m[1] ?? '').toLowerCase();
+    const openEnd = scannable.indexOf('>', start) + 1;
+    const closeTagIdx = scannable.lastIndexOf('<', end - 1);
+    const body = openEnd > 0 && closeTagIdx >= openEnd ? rawText.slice(openEnd, closeTagIdx) : (m[2] ?? '');
+    const parsed = parseCharacterUpdatesFromBlockBody(body);
     updates.push(...parsed);
+    // Always strip explicit <char_state_update> / <character_matrix_delta> blocks even if empty;
+    // only strip <characters> when it actually contained character state fields.
+    if (parsed.length > 0 || tagLower !== 'characters') {
+      spansToStrip.push({ start, end });
+    }
   }
-  if (updates.length === 0) {
-    const strippedEmpty = rawText
-      .replace(/<\s*(?:char_state_update|character_matrix_delta)\b[^>]*>[\s\S]*?<\/\s*(?:char_state_update|character_matrix_delta)\s*>/gi, '')
-      .trimEnd();
-    return { strippedText: strippedEmpty, updates: [] };
+  if (spansToStrip.length === 0) {
+    return { strippedText: rawText.trimEnd(), updates };
   }
-  const strippedText = rawText.replace(CHAR_BLOCK_TAG_RE, '').trimEnd();
+  const strippedText = removeSpans(rawText, spansToStrip).trimEnd();
   return { strippedText, updates };
 }
 

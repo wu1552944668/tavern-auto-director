@@ -216,4 +216,33 @@ describe('4-pillar dynamic character status & historical floor snapshot inspecto
     expect(appSource).not.toContain('<strong>基础状态栏</strong>');
     expect(appSource).not.toContain('多周目存档管理（');
   });
+
+  it('never swallows </think_nya> or story prose when <char_state_update> is mentioned inside <think_nya> or backticks', () => {
+    const fullWriterReply = [
+      '<think_nya>',
+      '喵呜~ 先核对分镜与标签顺序：',
+      '⑦ 确认格式：`<think_nya>` → `<game>` → `<summary>` → `<comment>` → `<memory_summary>` → `<char_state_update>`',
+      '</think_nya>',
+      '<game>',
+      '后楼梯间的幽绿应急灯在水泥墙面上投下冷冽的光斑。京子收起手机，推开防火门走进道具间，挂烫机腾起的白雾正缓缓漫过穿衣镜边缘。',
+      '</game>',
+      '<summary>京子核对时间线后进入道具间协助试装定妆。</summary>',
+      '<char_state_update>',
+      '[星野爱]',
+      '身体状态: 换上复古酒红洋装，腰侧别有收腰别针',
+      '</char_state_update>',
+    ].join('\n');
+
+    const { strippedText, updates } = extractAndStripCharacterStateUpdates(fullWriterReply);
+    expect(updates).toHaveLength(1);
+    expect(updates[0]).toMatchObject({
+      name: '星野爱',
+      physicalState: '换上复古酒红洋装，腰侧别有收腰别针',
+    });
+    // Both </think_nya> and the entire <game> prose stay 100% intact!
+    expect(strippedText).toContain('</think_nya>');
+    expect(strippedText).toContain('后楼梯间的幽绿应急灯在水泥墙面上投下冷冽的光斑');
+    expect(strippedText).toContain('<summary>京子核对时间线后进入道具间协助试装定妆。</summary>');
+    expect(strippedText).not.toContain('腰侧别有收腰别针');
+  });
 });

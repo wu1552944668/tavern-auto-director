@@ -1146,7 +1146,10 @@ server.registerTool(
       extractedMem.matchedTag === 'memory_summary' ? extractedMem.strippedText : cleanedNarrative;
     const { strippedText: rawPersistedNarrative, updates: tagCharUpdates } =
       extractAndStripCharacterStateUpdates(afterMemNarrative);
-    let persistedNarrative = rawPersistedNarrative;
+    // Post-strip invariant: never allow metadata stripping to accidentally destroy validated story prose
+    let persistedNarrative = validateNarrativeHasProse(rawPersistedNarrative).ok
+      ? rawPersistedNarrative
+      : afterMemNarrative;
     if (config.rewriteEngine?.enabled && config.rewriteEngine.applyOnCommit !== false) {
       const rewriteDoc = storage.getRewriteDocument();
       if (rewriteDoc) {
